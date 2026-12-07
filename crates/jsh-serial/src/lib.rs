@@ -1,0 +1,377 @@
+//! 串口终端支持：对标 electerm / WindTerm / Tabby 的 Serial 会话。
+//!
+//! 本 crate 提供两层能力：
+//! - 纯数据层 [`SerialConfig`]：串口参数模型、校验与 serde 序列化，可独立单测；
+//! - I/O 层 [`SerialSession`]：基于 `tokio-serial` 5.x 的异步串口读写与端口枚举。
+//!
+//! 所有对外错误统一映射为 [`jsh_core::DomainError`]，与项目其余 crate 保持一致。
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_serial::{
+    available_ports, new as new_serial, DataBits, FlowControl, Parity, SerialPortBuilderExt,
+    SerialStream, StopBits,
+};
+
+use jsh_core::{DomainError, Result};
+
+/// 一次读操作使用的缓冲区大小（字节）。串口数据通常是小包，4 KiB 足够。
+const READ_CHUNK_SIZE: usize = 4096;
+
+/// 串口连接参数。字符串枚举值使用小写，便于直接存入 JSON 配置。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SerialConfig {
+    /// 端口名，例如 `COM3` 或 `/dev/ttyUSB0`。
+    pub port: String,
+    /// 波特率，例如 9600 / 115200。
+    pub baud_rate: u32,
+    /// 数据位（5-8）。
+    pub data_bits: u8,
+    /// 停止位（1 或 2）。
+    pub stop_bits: u8,
+    /// 校验位：`none` / `even` / `odd`。
+    pub parity: String,
+    /// 流控：`none` / `software` / `hardware`。
+    pub flow_control: String,
+}
+
+impl Default for SerialConfig {
+    fn default() -> Self {
+        Self {
+            port: String::new(),
+            baud_rate: 115_200,
+            data_bits: 8,
+            stop_bits: 1,
+            parity: "none".to_string(),
+            flow_control: "none".to_string(),
+        }
+    }
+}
+
+impl SerialConfig {
+    /// 校验参数是否合法；非法参数返回 [`DomainError::UserError`]。
+    pub fn validate(&self) -> Result<()> {
+        if self.port.trim().is_empty() {
+            return Err(DomainError::user("串口端口名不能为空"));
+        }
+        if self.baud_rate == 0 {
+            return Err(DomainError::user("串口波特率必须大于 0"));
+        }
+        if !(5..=8).contains(&self.data_bits) {
+            return Err(DomainError::user(format!(
+                "串口数据位必须为 5-8，当前为 {}",
+                self.data_bits
+            )));
+        }
+        if self.stop_bits != 1 && self.stop_bits != 2 {
+            return Err(DomainError::user(format!(
+                "串口停止位必须为 1 或 2，当前为 {}",
+                self.stop_bits
+            )));
+        }
+        if !matches!(self.parity.as_str(), "none" | "even" | "odd") {
+            return Err(DomainError::user(format!(
+                "串口校验位必须为 none/even/odd，当前为 {}",
+                self.parity
+            )));
+        }
+        if !matches!(self.flow_control.as_str(), "none" | "software" | "hardware") {
+            return Err(DomainError::user(format!(
+                "串口流控必须为 none/software/hardware，当前为 {}",
+                self.flow_control
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// 一个已打开的异步串口会话。
+pub struct SerialSession {
+    stream: SerialStream,
+}
+
+impl std::fmt::Debug for SerialSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SerialSession").finish_non_exhaustive()
+    }
+}
+
+impl SerialSession {
+    /// 按配置打开串口。tokio-serial 5.x 的 `open_native_async` 本身是同步构造，
+    /// 这里保留 async 签名以便上层会话统一调用。
+    pub async fn connect(config: &SerialConfig) -> Result<Self> {
+        config.validate()?;
+
+        let builder = new_serial(config.port.as_str(), config.baud_rate)
+            .data_bits(parse_data_bits(config.data_bits)?)
+            .stop_bits(parse_stop_bits(config.stop_bits)?)
+            .parity(parse_parity(&config.parity)?)
+            .flow_control(parse_flow_control(&config.flow_control)?);
+
+        let stream = builder.open_native_async().map_err(map_serial_error)?;
+        tracing::debug!(
+            port = %config.port,
+            baud_rate = config.baud_rate,
+            "串口已连接"
+        );
+        Ok(Self { stream })
+    }
+
+    /// 写入数据，返回实际写入的字节数。
+    pub async fn write(&mut self, data: &[u8]) -> Result<usize> {
+        self.stream.write(data).await.map_err(map_io_error)
+    }
+
+    /// 读取一次可用数据到缓冲区，返回实际读到的字节（EOF 时为空 Vec）。
+    pub async fn read_chunk(&mut self) -> Result<Vec<u8>> {
+        let mut buf = [0u8; READ_CHUNK_SIZE];
+        let n = self.stream.read(&mut buf).await.map_err(map_io_error)?;
+        Ok(buf[..n].to_vec())
+    }
+
+    /// 冲刷并关闭底层串口连接。 dropping 时也会由 tokio-serial 自动释放句柄。
+    pub async fn close(&mut self) {
+        let _ = self.stream.flush().await;
+        let _ = self.stream.shutdown().await;
+    }
+
+    /// 返回底层流的引用，便于需要 `AsyncRead`/`AsyncWrite` 的调用方组合使用。
+    pub fn stream_mut(&mut self) -> &mut SerialStream {
+        &mut self.stream
+    }
+}
+
+/// 枚举系统当前可用的串口名列表。
+pub fn list_ports() -> Result<Vec<String>> {
+    let ports = available_ports().map_err(map_serial_error)?;
+    Ok(ports.into_iter().map(|p| p.port_name).collect())
+}
+
+// ---- tokio-serial 枚举映射（仅在配置已通过 validate 后调用）----
+
+fn parse_data_bits(bits: u8) -> Result<DataBits> {
+    match bits {
+        5 => Ok(DataBits::Five),
+        6 => Ok(DataBits::Six),
+        7 => Ok(DataBits::Seven),
+        8 => Ok(DataBits::Eight),
+        _ => Err(DomainError::user(format!("不支持的数据位: {bits}"))),
+    }
+}
+
+fn parse_stop_bits(bits: u8) -> Result<StopBits> {
+    match bits {
+        1 => Ok(StopBits::One),
+        2 => Ok(StopBits::Two),
+        _ => Err(DomainError::user(format!("不支持的停止位: {bits}"))),
+    }
+}
+
+fn parse_parity(value: &str) -> Result<Parity> {
+    match value {
+        "none" => Ok(Parity::None),
+        "even" => Ok(Parity::Even),
+        "odd" => Ok(Parity::Odd),
+        _ => Err(DomainError::user(format!("不支持的校验位: {value}"))),
+    }
+}
+
+fn parse_flow_control(value: &str) -> Result<FlowControl> {
+    match value {
+        "none" => Ok(FlowControl::None),
+        "software" => Ok(FlowControl::Software),
+        "hardware" => Ok(FlowControl::Hardware),
+        _ => Err(DomainError::user(format!("不支持的流控: {value}"))),
+    }
+}
+
+// ---- 错误映射：统一落到 jsh_core::DomainError ----
+
+fn map_serial_error(err: tokio_serial::Error) -> DomainError {
+    let detail = err.description;
+    match err.kind {
+        tokio_serial::ErrorKind::InvalidInput => {
+            DomainError::user(format!("串口参数无效: {detail}"))
+        }
+        tokio_serial::ErrorKind::NoDevice => {
+            DomainError::network("serial", format!("串口设备不可用: {detail}"), true)
+        }
+        tokio_serial::ErrorKind::Io(io_kind) => {
+            if io_kind == std::io::ErrorKind::PermissionDenied {
+                DomainError::user(format!("串口访问权限不足: {detail}"))
+            } else {
+                DomainError::network("serial", format!("串口 I/O 错误: {detail}"), true)
+            }
+        }
+        tokio_serial::ErrorKind::Unknown => {
+            DomainError::network("serial", format!("串口未知错误: {detail}"), false)
+        }
+    }
+}
+
+fn map_io_error(err: std::io::Error) -> DomainError {
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => {
+            DomainError::user(format!("串口访问权限不足: {err}"))
+        }
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotConnected => {
+            DomainError::network("serial", format!("串口连接已断开: {err}"), true)
+        }
+        _ => DomainError::network("serial", format!("串口 I/O 错误: {err}"), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_config() -> SerialConfig {
+        SerialConfig {
+            port: "COM3".to_string(),
+            ..SerialConfig::default()
+        }
+    }
+
+    #[test]
+    fn default_config_is_valid_except_port() {
+        let cfg = SerialConfig::default();
+        assert_eq!(cfg.baud_rate, 115_200);
+        assert_eq!(cfg.data_bits, 8);
+        assert_eq!(cfg.stop_bits, 1);
+        assert_eq!(cfg.parity, "none");
+        assert_eq!(cfg.flow_control, "none");
+        // 默认端口为空，需显式指定。
+        assert!(cfg.validate().is_err());
+        assert!(valid_config().validate().is_ok());
+    }
+
+    #[test]
+    fn validate_accepts_various_legal_baud_rates() {
+        for baud in [1200, 9600, 57_600, 115_200, 921_600] {
+            let cfg = SerialConfig {
+                baud_rate: baud,
+                ..valid_config()
+            };
+            assert!(cfg.validate().is_ok(), "baud {baud} 应合法");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_zero_baud_rate() {
+        let cfg = SerialConfig {
+            baud_rate: 0,
+            ..valid_config()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_bad_data_bits() {
+        for bits in [0, 4, 9, 16] {
+            let cfg = SerialConfig {
+                data_bits: bits,
+                ..valid_config()
+            };
+            assert!(cfg.validate().is_err(), "data_bits {bits} 应非法");
+        }
+        for bits in 5..=8 {
+            let cfg = SerialConfig {
+                data_bits: bits,
+                ..valid_config()
+            };
+            assert!(cfg.validate().is_ok(), "data_bits {bits} 应合法");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_bad_stop_bits() {
+        for bits in [0, 3, 5] {
+            let cfg = SerialConfig {
+                stop_bits: bits,
+                ..valid_config()
+            };
+            assert!(cfg.validate().is_err(), "stop_bits {bits} 应非法");
+        }
+        for bits in [1, 2] {
+            let cfg = SerialConfig {
+                stop_bits: bits,
+                ..valid_config()
+            };
+            assert!(cfg.validate().is_ok(), "stop_bits {bits} 应合法");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_bad_parity() {
+        for parity in ["evenn", "NONE", "", "mark"] {
+            let cfg = SerialConfig {
+                parity: parity.to_string(),
+                ..valid_config()
+            };
+            assert!(cfg.validate().is_err(), "parity {parity} 应非法");
+        }
+        for parity in ["none", "even", "odd"] {
+            let cfg = SerialConfig {
+                parity: parity.to_string(),
+                ..valid_config()
+            };
+            assert!(cfg.validate().is_ok(), "parity {parity} 应合法");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_bad_flow_control() {
+        for flow in ["", "auto", "rtscts"] {
+            let cfg = SerialConfig {
+                flow_control: flow.to_string(),
+                ..valid_config()
+            };
+            assert!(cfg.validate().is_err(), "flow_control {flow} 应非法");
+        }
+        for flow in ["none", "software", "hardware"] {
+            let cfg = SerialConfig {
+                flow_control: flow.to_string(),
+                ..valid_config()
+            };
+            assert!(cfg.validate().is_ok(), "flow_control {flow} 应合法");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_empty_port() {
+        let cfg = SerialConfig {
+            port: "   ".to_string(),
+            ..valid_config()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn serde_roundtrip() {
+        let cfg = SerialConfig {
+            port: "/dev/ttyUSB0".to_string(),
+            baud_rate: 57_600,
+            data_bits: 7,
+            stop_bits: 2,
+            parity: "even".to_string(),
+            flow_control: "software".to_string(),
+        };
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let back: SerialConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(cfg, back);
+        assert!(back.validate().is_ok());
+    }
+
+    #[test]
+    fn enum_mapping_helpers() {
+        assert_eq!(parse_data_bits(5).unwrap(), DataBits::Five);
+        assert_eq!(parse_data_bits(8).unwrap(), DataBits::Eight);
+        assert!(parse_data_bits(9).is_err());
+        assert_eq!(parse_stop_bits(2).unwrap(), StopBits::Two);
+        assert_eq!(parse_parity("odd").unwrap(), Parity::Odd);
+        assert_eq!(
+            parse_flow_control("hardware").unwrap(),
+            FlowControl::Hardware
+        );
+    }
+}

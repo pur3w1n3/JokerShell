@@ -1,0 +1,48 @@
+[package]
+name = "jsh-rdp"
+description = "RDP 客户端（IronRDP 全栈：协商/TLS/CredSSP NLA/会话解码）+ 老协议兜底"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+legacy-rdp = []
+
+[dependencies]
+jsh-core = { path = "../jsh-core" }
+jsh-gfx = { path = "../jsh-gfx" }
+ironrdp-pdu = "0.11"
+ironrdp-core = "0.3"
+ironrdp-connector = "0.12"
+ironrdp-session = "0.13"
+ironrdp-graphics = "0.11"
+ironrdp-blocking = "0.12"
+ironrdp-cliprdr = "0.9"
+ironrdp-svc = "0.10"
+ironrdp-dvc = "0.10"
+ironrdp-displaycontrol = "0.10"
+ironrdp-egfx = "0.5"
+# RDPDR 驱动器重定向：静态通道协议 + 原生文件系统后端（Windows 使用受限目录映射）。
+# rdpsnd 只是空后端：MS-RDPEFS Appendix A 要求 rdpdr 与 rdpsnd 一同宣告，
+# 否则部分 Windows 服务器不会真正挂载重定向驱动器。
+ironrdp-rdpdr = "0.9"
+ironrdp-rdpsnd = "0.11"
+native-tls = "0.2"
+x509-cert = "0.3"
+tokio.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+rand.workspace = true
+
+# 原生 RDPDR 文件系统后端：Windows（Win32 + OBJ_DONT_REPARSE）与
+# macOS/Linux（nix 后端，openat/no-follow 路径解析）都支持。
+[target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
+ironrdp-rdpdr-native = "0.9"
+
+[dev-dependencies]
+tokio.workspace = true
+tracing-subscriber.workspace = true
+# 真机测试用 SMB C$ 校验/清理远端文件（证明合成按键确实进入了远端会话）。
+jsh-smb = { path = "../jsh-smb" }

@@ -1,0 +1,21 @@
+[package]
+name = "jsh-mcp"
+description = "MCP 客户端：工具授权、最小权限、调用审计"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jsh-core = { path = "../jsh-core" }
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+rmcp = { version = "0.11", features = [
+    "client",
+    "transport-child-process",
+    "transport-io",
+] }
+tokio.workspace = true
+tracing.workspace = true
+chrono.workspace = true

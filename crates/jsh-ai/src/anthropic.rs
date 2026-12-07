@@ -1,0 +1,622 @@
+//! Anthropic (Claude) 供应商：Messages API + SSE 流式。
+//!
+//! 与 OpenAI 兼容协议不同，Anthropic 把 system 提示放在顶层 `system` 字段，
+//! 并用 `event: content_block_delta` / `delta.text` 传递增量文本。
+//! 网络调用带连接/总超时与 SSE 空闲超时，错误统一返回 `DomainError`。
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use jsh_core::{DomainError, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::tools::ToolCallAssembler;
+use crate::{ChatMessage, ChatRequest, LlmProvider, StreamEvent, ToolSpec};
+
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Anthropic 供应商配置（同时兼容前端 camelCase 与旧配置 snake_case）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AnthropicConfig {
+    #[serde(alias = "base_url")]
+    pub base_url: String,
+    #[serde(alias = "api_key")]
+    pub api_key: String,
+    pub model: String,
+    /// 本次响应允许生成的最大 token 数（Anthropic 必填）。
+    #[serde(alias = "max_tokens")]
+    pub max_tokens: u32,
+}
+
+impl Default for AnthropicConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.anthropic.com/v1".into(),
+            api_key: String::new(),
+            model: "claude-3-5-sonnet-latest".into(),
+            max_tokens: 4096,
+        }
+    }
+}
+
+/// 按字符安全截断，避免 `&str[..byte_len]` 在多字节字符中间 panic。
+fn truncate_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// 只在收到完整空行分隔的 SSE 块后才做 UTF-8 解码，避免跨 chunk 切断多字节字符。
+#[derive(Default)]
+struct SseDecoder {
+    raw: Vec<u8>,
+}
+
+impl SseDecoder {
+    fn push(&mut self, bytes: &[u8]) {
+        self.raw.extend_from_slice(bytes);
+    }
+
+    fn next_block(&mut self) -> Option<String> {
+        let lf = self
+            .raw
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .map(|p| p + 2);
+        let crlf = self
+            .raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4);
+        let end = match (lf, crlf) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        let block: Vec<u8> = self.raw.drain(..end).collect();
+        Some(String::from_utf8_lossy(&block).into_owned())
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if self.raw.is_empty() {
+            return None;
+        }
+        let block = std::mem::take(&mut self.raw);
+        Some(String::from_utf8_lossy(&block).into_owned())
+    }
+}
+
+/// 记录 Done，避免重复追加。
+fn mark_done(events: &mut Vec<StreamEvent>) {
+    if !events.iter().any(|e| matches!(e, StreamEvent::Done)) {
+        events.push(StreamEvent::Done);
+    }
+}
+
+/// 解析一个 SSE 块。返回 `true` 表示遇到错误帧，应停止读取。
+///
+/// 工具调用是 `content_block_start`（tool_use）+ 若干
+/// `input_json_delta`（partial_json）+ `content_block_stop`，
+/// 在 stop 时按块顺序产出完整调用。
+fn events_from_block(
+    block: &str,
+    events: &mut Vec<StreamEvent>,
+    assembler: &mut ToolCallAssembler,
+) -> bool {
+    let mut event_name = "";
+    for line in block.lines() {
+        if let Some(name) = line.strip_prefix("event:") {
+            event_name = name.trim();
+            continue;
+        }
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            mark_done(events);
+            continue;
+        }
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+
+        // 错误可能以 {"error":{...}} 或 event: error 两种形式出现。
+        if let Some(err) = json.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .or_else(|| err.as_str())
+                .unwrap_or("Anthropic 流式响应返回错误");
+            events.push(StreamEvent::Error(msg.to_string()));
+            return true;
+        }
+
+        // event 行优先，缺失时退回 JSON 的 type 字段。
+        let kind = json["type"].as_str().unwrap_or(event_name);
+        let index = json["index"].as_u64().unwrap_or(0) as usize;
+        match kind {
+            "content_block_start" => {
+                let cb = &json["content_block"];
+                if cb["type"].as_str() == Some("tool_use") {
+                    // 流式下 input 通常为空对象，真正参数在 input_json_delta 里。
+                    let input = &cb["input"];
+                    let initial =
+                        if input.is_object() && input.as_object().is_some_and(|o| !o.is_empty()) {
+                            Some(input.to_string())
+                        } else {
+                            None
+                        };
+                    assembler.push(
+                        index,
+                        cb["id"].as_str(),
+                        cb["name"].as_str(),
+                        initial.as_deref(),
+                        events.len(),
+                    );
+                }
+            }
+            "content_block_delta" => {
+                let dtype = json["delta"]["type"].as_str();
+                if dtype == Some("thinking_delta") {
+                    if let Some(thinking) = json["delta"]["thinking"].as_str() {
+                        if !thinking.is_empty() {
+                            events.push(StreamEvent::Thinking(thinking.to_string()));
+                        }
+                    }
+                } else if let Some(text) = json["delta"]["text"].as_str() {
+                    if !text.is_empty() {
+                        events.push(StreamEvent::Token(text.to_string()));
+                    }
+                } else if dtype == Some("input_json_delta") {
+                    if let Some(partial) = json["delta"]["partial_json"].as_str() {
+                        assembler.push(index, None, None, Some(partial), events.len());
+                    }
+                }
+            }
+            "content_block_stop" => {
+                if let Some(call) = assembler.take(index) {
+                    events.push(StreamEvent::ToolCall(call));
+                }
+            }
+            "message_stop" => mark_done(events),
+            "error" => {
+                let msg = json["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Anthropic 流式响应返回错误");
+                events.push(StreamEvent::Error(msg.to_string()));
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Anthropic 工具声明：`{"name","description","input_schema"}`。
+fn tools_to_wire(tools: &[ToolSpec]) -> serde_json::Value {
+    serde_json::Value::Array(
+        tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.input_schema,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Anthropic Messages API 流式供应商。
+pub struct AnthropicProvider {
+    config: AnthropicConfig,
+    client: reqwest::Client,
+}
+
+impl AnthropicProvider {
+    pub fn new(config: AnthropicConfig) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|e| DomainError::protocol("ai", format!("创建 HTTP 客户端失败: {e}")))?;
+        Ok(Self { config, client })
+    }
+
+    /// Anthropic 把 system 消息抽到顶层，其余映射为 role/content。
+    /// 工具调用/结果按 Messages API 的 content block 协议编码；
+    /// 连续的 tool_result 合并进同一个 user 消息。
+    fn to_wire(messages: &[ChatMessage]) -> (Option<String>, Vec<serde_json::Value>) {
+        let mut systems = Vec::new();
+        let mut wire: Vec<serde_json::Value> = Vec::new();
+        for m in messages {
+            match m {
+                ChatMessage::System(s) => systems.push(s.clone()),
+                ChatMessage::User(s) => {
+                    wire.push(serde_json::json!({"role": "user", "content": s}))
+                }
+                ChatMessage::UserWithImages { text, images } => {
+                    let mut content = Vec::with_capacity(images.len() + 1);
+                    for img in images {
+                        content.push(serde_json::json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": img.mime_type,
+                                "data": img.base64,
+                            }
+                        }));
+                    }
+                    if !text.is_empty() {
+                        content.push(serde_json::json!({"type": "text", "text": text}));
+                    }
+                    wire.push(serde_json::json!({"role": "user", "content": content}));
+                }
+                ChatMessage::Assistant(s) => {
+                    wire.push(serde_json::json!({"role": "assistant", "content": s}));
+                }
+                ChatMessage::AssistantToolCalls { text, calls } => {
+                    let mut content = Vec::new();
+                    if !text.is_empty() {
+                        content.push(serde_json::json!({"type": "text", "text": text}));
+                    }
+                    for c in calls {
+                        // Anthropic 要求 tool_use.input 是对象：非法 JSON 时退回空对象，
+                        // 原始参数仍保留在工具结果/UI 中，模型可从错误信息重试。
+                        let input = serde_json::from_str::<serde_json::Value>(&c.arguments)
+                            .ok()
+                            .filter(serde_json::Value::is_object)
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        content.push(serde_json::json!({
+                            "type": "tool_use",
+                            "id": c.id,
+                            "name": c.name,
+                            "input": input,
+                        }));
+                    }
+                    wire.push(serde_json::json!({"role": "assistant", "content": content}));
+                }
+                ChatMessage::ToolResult(r) => {
+                    let block = serde_json::json!({
+                        "type": "tool_result",
+                        "tool_use_id": r.call_id,
+                        "content": r.content,
+                        "is_error": r.is_error,
+                    });
+                    if let Some(last) = wire.last_mut() {
+                        if last["role"] == "user" {
+                            if let Some(arr) = last["content"].as_array_mut() {
+                                arr.push(block);
+                                continue;
+                            }
+                        }
+                    }
+                    wire.push(serde_json::json!({"role": "user", "content": [block]}));
+                }
+            }
+        }
+        let system = if systems.is_empty() {
+            None
+        } else {
+            Some(systems.join("\n"))
+        };
+        (system, wire)
+    }
+}
+
+#[async_trait]
+impl LlmProvider for AnthropicProvider {
+    fn name(&self) -> &str {
+        "anthropic"
+    }
+
+    fn supports_tools(&self) -> bool {
+        true
+    }
+
+    async fn chat_stream(&self, request: &ChatRequest) -> Result<Vec<StreamEvent>> {
+        let url = format!("{}/messages", self.config.base_url.trim_end_matches('/'));
+        let (system, wire) = Self::to_wire(&request.messages);
+        let mut max_tokens = self.config.max_tokens;
+        let thinking_budget = request.thinking_effort.anthropic_budget();
+        if let Some(budget) = thinking_budget {
+            // Anthropic 要求开启 extended thinking 时 max_tokens > budget_tokens。
+            if max_tokens <= budget {
+                max_tokens = budget + 2048;
+            }
+        }
+        let mut body = serde_json::json!({
+            "model": self.config.model,
+            "max_tokens": max_tokens,
+            "messages": wire,
+            "stream": true,
+        });
+        if let Some(budget) = thinking_budget {
+            body["thinking"] = serde_json::json!({
+                "type": "enabled",
+                "budget_tokens": budget,
+            });
+        }
+        if let Some(system) = system {
+            body["system"] = serde_json::json!(system);
+        }
+        if !request.tools.is_empty() {
+            body["tools"] = tools_to_wire(&request.tools);
+            body["tool_choice"] = serde_json::json!({"type": "auto"});
+        }
+
+        let response = self
+            .client
+            .post(&url)
+            .json(&body)
+            .header("x-api-key", &self.config.api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .send()
+            .await
+            .map_err(|e| DomainError::network("ai", format!("请求 Anthropic 失败: {e}"), true))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(DomainError::protocol(
+                "ai",
+                format!(
+                    "Anthropic 返回错误 {status}: {}",
+                    truncate_chars(&text, 200)
+                ),
+            ));
+        }
+
+        let mut stream = response.bytes_stream();
+        let mut events = Vec::new();
+        let mut decoder = SseDecoder::default();
+        let mut assembler = ToolCallAssembler::default();
+        loop {
+            // 空闲保护：服务端长时间不推送数据时不能无限挂起调用方。
+            let chunk = match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
+                Ok(Some(chunk)) => chunk
+                    .map_err(|e| DomainError::network("ai", format!("读取流失败: {e}"), true))?,
+                Ok(None) => break,
+                Err(_) => {
+                    return Err(DomainError::network(
+                        "ai",
+                        "Anthropic 流式响应超时（空闲无数据）",
+                        true,
+                    ))
+                }
+            };
+            decoder.push(&chunk);
+            let mut done = false;
+            while let Some(block) = decoder.next_block() {
+                if events_from_block(&block, &mut events, &mut assembler) {
+                    return Ok(events);
+                }
+                // message_stop 表示响应完整：不必等服务器关闭 SSE 连接
+                //（keep-alive 下会一直挂到空闲超时并丢掉已收到的回答）。
+                if events.iter().any(|e| matches!(e, StreamEvent::Done)) {
+                    done = true;
+                    break;
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        if let Some(block) = decoder.finish() {
+            events_from_block(&block, &mut events, &mut assembler);
+        }
+        mark_done(&mut events);
+        Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ToolCall;
+
+    #[test]
+    fn default_config() {
+        let cfg = AnthropicConfig::default();
+        assert_eq!(cfg.base_url, "https://api.anthropic.com/v1");
+        assert_eq!(cfg.model, "claude-3-5-sonnet-latest");
+        assert!(cfg.max_tokens > 0);
+        assert!(AnthropicProvider::new(cfg).is_ok());
+    }
+
+    #[test]
+    fn to_wire_extracts_system() {
+        let msgs = vec![
+            ChatMessage::System("sys".into()),
+            ChatMessage::User("hi".into()),
+            ChatMessage::Assistant("yo".into()),
+        ];
+        let (system, wire) = AnthropicProvider::to_wire(&msgs);
+        assert_eq!(system.as_deref(), Some("sys"));
+        assert_eq!(wire.len(), 2);
+        assert_eq!(wire[0]["role"], "user");
+        assert_eq!(wire[1]["role"], "assistant");
+    }
+
+    #[test]
+    fn parses_content_block_delta_and_message_stop() {
+        let mut events = Vec::new();
+        let stopped = events_from_block(
+            "event: content_block_delta\n\
+             data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"你\"}}\n\n",
+            &mut events,
+            &mut ToolCallAssembler::default(),
+        );
+        assert!(!stopped);
+        let mut events2 = events.clone();
+        events_from_block(
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            &mut events2,
+            &mut ToolCallAssembler::default(),
+        );
+        assert_eq!(
+            events2,
+            vec![StreamEvent::Token("你".into()), StreamEvent::Done]
+        );
+    }
+
+    #[test]
+    fn handles_done_and_error_events() {
+        let mut events = Vec::new();
+        assert!(!events_from_block(
+            "data: [DONE]\n\n",
+            &mut events,
+            &mut ToolCallAssembler::default()
+        ));
+        assert_eq!(events, vec![StreamEvent::Done]);
+
+        let mut err_events = Vec::new();
+        let stopped = events_from_block(
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n",
+            &mut err_events,
+            &mut ToolCallAssembler::default(),
+        );
+        assert!(stopped);
+        assert_eq!(err_events, vec![StreamEvent::Error("overloaded".into())]);
+    }
+
+    #[test]
+    fn decoder_preserves_utf8_split_across_chunks() {
+        let full = "event: content_block_delta\ndata: {\"delta\":{\"text\":\"中文\"}}\n\n";
+        let bytes = full.as_bytes();
+        let zh_start = bytes
+            .windows("中".len())
+            .position(|w| w == "中".as_bytes())
+            .unwrap();
+        let mut decoder = SseDecoder::default();
+        decoder.push(&bytes[..zh_start + 1]);
+        assert!(decoder.next_block().is_none());
+        decoder.push(&bytes[zh_start + 1..]);
+        let block = decoder.next_block().unwrap();
+        let mut events = Vec::new();
+        events_from_block(&block, &mut events, &mut ToolCallAssembler::default());
+        assert_eq!(events, vec![StreamEvent::Token("中文".to_string())]);
+    }
+
+    /// 解析一串 SSE 块（保持块顺序，工具调用在 content_block_stop 时产出）。
+    fn parse_blocks(blocks: &[&str]) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        let mut assembler = ToolCallAssembler::default();
+        for block in blocks {
+            events_from_block(block, &mut events, &mut assembler);
+        }
+        events
+    }
+
+    #[test]
+    fn tool_use_block_with_input_json_delta_fragments() {
+        let events = parse_blocks(&[
+            "event: content_block_start\n\
+             data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n\
+             data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"我来读取\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n\
+             data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"srv__read_file\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n\
+             data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}\n\n",
+            "event: content_block_delta\n\
+             data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"a.txt\\\"}\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        ]);
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Token("我来读取".into()),
+                StreamEvent::ToolCall(ToolCall {
+                    id: "toolu_1".into(),
+                    name: "srv__read_file".into(),
+                    arguments: "{\"path\":\"a.txt\"}".into(),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn multiple_tool_blocks_and_empty_input() {
+        let events = parse_blocks(&[
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"a\",\"input\":{}}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"b\",\"input\":{}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\":\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        ]);
+        assert_eq!(events.len(), 2);
+        match (&events[0], &events[1]) {
+            (StreamEvent::ToolCall(a), StreamEvent::ToolCall(b)) => {
+                assert_eq!(a.arguments, "{}", "空 input 归一为 {{}}");
+                assert_eq!(b.arguments, "{\"x\":", "非法/未完成 JSON 原样保留");
+            }
+            _ => panic!("应为两个工具调用: {events:?}"),
+        }
+    }
+
+    #[test]
+    fn tools_wire_format_matches_anthropic() {
+        let tools = vec![ToolSpec {
+            name: "srv__stat".into(),
+            description: "查看属性".into(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        }];
+        let wire = tools_to_wire(&tools);
+        assert_eq!(wire[0]["name"], "srv__stat");
+        assert_eq!(wire[0]["input_schema"]["type"], "object");
+    }
+
+    #[test]
+    fn tool_use_and_results_roundtrip_in_wire() {
+        let msgs = vec![
+            ChatMessage::AssistantToolCalls {
+                text: "查一下".into(),
+                calls: vec![
+                    ToolCall {
+                        id: "t1".into(),
+                        name: "srv__a".into(),
+                        arguments: "{\"p\":1}".into(),
+                    },
+                    ToolCall {
+                        id: "t2".into(),
+                        name: "srv__b".into(),
+                        arguments: "not-json".into(),
+                    },
+                ],
+            },
+            ChatMessage::ToolResult(crate::ToolResult {
+                call_id: "t1".into(),
+                name: "srv__a".into(),
+                content: "ok".into(),
+                is_error: false,
+            }),
+            ChatMessage::ToolResult(crate::ToolResult {
+                call_id: "t2".into(),
+                name: "srv__b".into(),
+                content: "boom".into(),
+                is_error: true,
+            }),
+        ];
+        let (_, wire) = AnthropicProvider::to_wire(&msgs);
+        assert_eq!(wire.len(), 2, "连续 tool_result 合并进同一个 user 消息");
+        let blocks = wire[0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "tool_use");
+        assert_eq!(blocks[1]["input"]["p"], 1);
+        assert_eq!(
+            blocks[2]["input"],
+            serde_json::json!({}),
+            "非法参数退回空对象"
+        );
+        let results = wire[1]["content"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["type"], "tool_result");
+        assert_eq!(results[0]["tool_use_id"], "t1");
+        assert_eq!(results[1]["is_error"], true);
+    }
+}

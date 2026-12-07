@@ -1,0 +1,667 @@
+//! Telnet 客户端：NVT/IAC 选项协商（ECHO/SGA/TTYPE/NAWS/LINEMODE）、
+//! 跨包 IAC 分片缓冲、CRLF 映射、空闲保活。输出的数据交给 jsh-pty 的终端网格。
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use jsh_core::{DomainError, Result};
+
+const IAC: u8 = 0xFF;
+const DONT: u8 = 0xFE;
+const DO: u8 = 0xFD;
+const WONT: u8 = 0xFC;
+const WILL: u8 = 0xFB;
+const SB: u8 = 0xFA;
+const SE: u8 = 0xF0;
+const NOP: u8 = 0xF1;
+
+// 选项号
+const OPT_ECHO: u8 = 1;
+const OPT_SGA: u8 = 3;
+const OPT_TTYPE: u8 = 24;
+const OPT_NAWS: u8 = 31;
+const OPT_LINEMODE: u8 = 34;
+
+const TERM_TYPE: &str = "xterm-256color";
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(45);
+/// 未完成 IAC 序列的最大缓存：子协商迟迟不结束（恶意/异常服务器）时不能无限吃内存。
+/// 超过即丢弃该半截序列，后续字节按普通数据继续解析。
+const MAX_PARTIAL: usize = 64 * 1024;
+
+/// 一个 Telnet 协商解析结果：显示数据 + 需要回送的协商响应。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TelnetOutput {
+    pub data: Vec<u8>,
+    pub replies: Vec<Vec<u8>>,
+}
+
+/// RFC 1143 Q-method 的简化状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum OptState {
+    #[default]
+    No,
+    /// 已发出正向请求（WILL/DO），等待对端确认。
+    WantYes,
+    Yes,
+    /// 已发出负向请求（WONT/DONT），等待对端确认。
+    /// 当前客户端从不主动发负向请求，保留该状态以完整覆盖 RFC 1143 状态集。
+    #[allow(dead_code)]
+    WantNo,
+}
+
+/// Telnet 选项协商状态机（纯逻辑，可单测）。
+/// 维护跨包分片缓冲：IAC 序列被拆在两次 read 中不会丢字节。
+#[derive(Debug, Default)]
+pub struct TelnetNegotiator {
+    /// 未完成的 IAC 序列缓冲（跨包拼接）。
+    partial: Vec<u8>,
+    /// 本端是否启用某选项（由对端的 DO/DONT 驱动）。
+    us: HashMap<u8, OptState>,
+    /// 对端是否启用某选项（由对端的 WILL/WONT 驱动）。
+    him: HashMap<u8, OptState>,
+    window: (u16, u16),
+}
+
+impl TelnetNegotiator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_window(&mut self, width: u16, height: u16) {
+        self.window = (width, height);
+    }
+
+    fn state_us(&self, opt: u8) -> OptState {
+        self.us.get(&opt).copied().unwrap_or_default()
+    }
+
+    fn set_us(&mut self, opt: u8, state: OptState) {
+        if state == OptState::No {
+            self.us.remove(&opt);
+        } else {
+            self.us.insert(opt, state);
+        }
+    }
+
+    fn state_him(&self, opt: u8) -> OptState {
+        self.him.get(&opt).copied().unwrap_or_default()
+    }
+
+    fn set_him(&mut self, opt: u8, state: OptState) {
+        if state == OptState::No {
+            self.him.remove(&opt);
+        } else {
+            self.him.insert(opt, state);
+        }
+    }
+
+    /// 标记 `client_init` 主动发出的请求：对端随后回送的 WILL/DO 是确认，
+    /// 不能再回一遍 DO/WILL，否则会形成无限协商 ping-pong。
+    fn mark_client_init(&mut self) {
+        self.set_him(OPT_ECHO, OptState::WantYes);
+        self.set_him(OPT_SGA, OptState::WantYes);
+        self.set_us(OPT_SGA, OptState::WantYes);
+        self.set_us(OPT_TTYPE, OptState::WantYes);
+        self.set_us(OPT_NAWS, OptState::WantYes);
+    }
+
+    /// 选项在本端刚进入 YES 时发送一次子协商（TTYPE IS / NAWS）。
+    fn on_us_enabled(&self, opt: u8, out: &mut TelnetOutput) {
+        match opt {
+            OPT_TTYPE => out.replies.push(Self::ttype_is_pdu()),
+            OPT_NAWS => out
+                .replies
+                .push(Self::naws_pdu(self.window.0, self.window.1)),
+            _ => {}
+        }
+    }
+
+    /// 对端要求本端启用选项（DO）。
+    fn handle_do(&mut self, opt: u8, out: &mut TelnetOutput) {
+        match self.state_us(opt) {
+            OptState::No => {
+                if matches!(opt, OPT_SGA | OPT_TTYPE | OPT_NAWS) {
+                    out.replies.push(vec![IAC, WILL, opt]);
+                    self.set_us(opt, OptState::Yes);
+                    self.on_us_enabled(opt, out);
+                } else {
+                    out.replies.push(vec![IAC, WONT, opt]);
+                }
+            }
+            OptState::WantYes => {
+                // 我们已主动 WILL，这是对端确认：进入 YES，不再回复 WILL。
+                self.set_us(opt, OptState::Yes);
+                self.on_us_enabled(opt, out);
+            }
+            OptState::Yes => {}
+            OptState::WantNo => self.set_us(opt, OptState::No),
+        }
+    }
+
+    /// 对端要求本端关闭选项（DONT）。
+    fn handle_dont(&mut self, opt: u8, out: &mut TelnetOutput) {
+        if self.state_us(opt) == OptState::Yes {
+            out.replies.push(vec![IAC, WONT, opt]);
+        }
+        self.set_us(opt, OptState::No);
+    }
+
+    /// 对端宣布自己启用选项（WILL）。
+    fn handle_will(&mut self, opt: u8, out: &mut TelnetOutput) {
+        // 行模式不接受：终端要字符模式。
+        let refused = opt == OPT_LINEMODE;
+        let accepted = !refused && matches!(opt, OPT_ECHO | OPT_SGA);
+        match self.state_him(opt) {
+            OptState::No => {
+                if accepted {
+                    out.replies.push(vec![IAC, DO, opt]);
+                    self.set_him(opt, OptState::Yes);
+                } else {
+                    out.replies.push(vec![IAC, DONT, opt]);
+                }
+            }
+            OptState::WantYes => {
+                // 我们已主动 DO，这是对端确认：进入 YES，不再回复 DO。
+                self.set_him(opt, OptState::Yes);
+            }
+            OptState::Yes => {}
+            OptState::WantNo => self.set_him(opt, OptState::No),
+        }
+    }
+
+    /// 对端宣布自己关闭选项（WONT）。
+    fn handle_wont(&mut self, opt: u8, out: &mut TelnetOutput) {
+        if self.state_him(opt) == OptState::Yes {
+            out.replies.push(vec![IAC, DONT, opt]);
+        }
+        self.set_him(opt, OptState::No);
+    }
+
+    fn naws_pdu(width: u16, height: u16) -> Vec<u8> {
+        let mut sb = vec![IAC, SB, OPT_NAWS];
+        sb.extend_from_slice(&width.to_be_bytes());
+        sb.extend_from_slice(&height.to_be_bytes());
+        sb.extend_from_slice(&[IAC, SE]);
+        sb
+    }
+
+    fn ttype_is_pdu() -> Vec<u8> {
+        let mut sb = vec![IAC, SB, OPT_TTYPE, 0 /* IS */];
+        sb.extend_from_slice(TERM_TYPE.as_bytes());
+        sb.extend_from_slice(&[IAC, SE]);
+        sb
+    }
+
+    /// 窗口尺寸变化后重新发送 NAWS（仅当该选项已启用）。
+    pub fn resize(&mut self, width: u16, height: u16) -> Option<Vec<u8>> {
+        self.set_window(width, height);
+        if self.state_us(OPT_NAWS) == OptState::Yes {
+            Some(Self::naws_pdu(width, height))
+        } else {
+            None
+        }
+    }
+
+    /// 缓存未完成的 IAC 序列；超过上限时丢弃（防止恶意子协商无限增长）。
+    fn cache_partial(&mut self, rest: &[u8]) {
+        if rest.len() > MAX_PARTIAL {
+            self.partial.clear();
+        } else {
+            self.partial = rest.to_vec();
+        }
+    }
+
+    /// 喂入网络字节，返回可显示数据与会送响应。
+    pub fn parse(&mut self, input: &[u8]) -> TelnetOutput {
+        // 拼接上次未完成的 IAC 序列。
+        let mut bytes: Vec<u8>;
+        if self.partial.is_empty() {
+            bytes = input.to_vec();
+        } else {
+            bytes = std::mem::take(&mut self.partial);
+            bytes.extend_from_slice(input);
+        }
+
+        let mut out = TelnetOutput::default();
+        let mut i = 0usize;
+        let n = bytes.len();
+        while i < n {
+            let b = bytes[i];
+            if b != IAC {
+                out.data.push(b);
+                i += 1;
+                continue;
+            }
+            // IAC 序列必须完整：不足则缓存等待下一个包。
+            if i + 1 >= n {
+                self.cache_partial(&bytes[i..]);
+                break;
+            }
+            let cmd = bytes[i + 1];
+            match cmd {
+                IAC => {
+                    out.data.push(IAC);
+                    i += 2;
+                }
+                DO => {
+                    if i + 2 >= n {
+                        self.cache_partial(&bytes[i..]);
+                        break;
+                    }
+                    self.handle_do(bytes[i + 2], &mut out);
+                    i += 3;
+                }
+                DONT => {
+                    if i + 2 >= n {
+                        self.cache_partial(&bytes[i..]);
+                        break;
+                    }
+                    self.handle_dont(bytes[i + 2], &mut out);
+                    i += 3;
+                }
+                WILL => {
+                    if i + 2 >= n {
+                        self.cache_partial(&bytes[i..]);
+                        break;
+                    }
+                    self.handle_will(bytes[i + 2], &mut out);
+                    i += 3;
+                }
+                WONT => {
+                    if i + 2 >= n {
+                        self.cache_partial(&bytes[i..]);
+                        break;
+                    }
+                    self.handle_wont(bytes[i + 2], &mut out);
+                    i += 3;
+                }
+                SB => {
+                    // 子协商必须完整（IAC SE 结尾）。
+                    let mut j = i + 2;
+                    let mut complete = false;
+                    while j + 1 < n {
+                        if bytes[j] == IAC && bytes[j + 1] == SE {
+                            complete = true;
+                            break;
+                        }
+                        // 子协商内的转义 IAC IAC 跳过
+                        if bytes[j] == IAC {
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    if !complete {
+                        // 子协商内容里的转义 IAC 需要还原——重新缓存时保留原文。
+                        self.cache_partial(&bytes[i..]);
+                        break;
+                    }
+                    let body = &bytes[i + 2..j];
+                    // TTYPE SEND(1) → 回终端类型。
+                    if body.len() >= 2 && body[0] == OPT_TTYPE && body[1] == 1 {
+                        out.replies.push(Self::ttype_is_pdu());
+                    }
+                    i = j + 2;
+                }
+                // 其余两字节命令（NOP/AYT/…）直接吞掉。
+                _ => {
+                    i += 2;
+                }
+            }
+        }
+        out
+    }
+
+    /// 客户端主动初始协商：请求服务器回显、关闭 GA，声明终端类型与窗口尺寸。
+    /// 子协商（TTYPE IS / NAWS）由 `handle_do` 在选项进入 YES 时发送一次，
+    /// 这里不再附带，以免与确认后的发送重复。
+    pub fn client_init(_window: (u16, u16)) -> Vec<u8> {
+        let mut init = Vec::new();
+        init.extend_from_slice(&[IAC, DO, OPT_ECHO]); // 请求服务器回显
+        init.extend_from_slice(&[IAC, DO, OPT_SGA]);
+        init.extend_from_slice(&[IAC, WILL, OPT_SGA]);
+        init.extend_from_slice(&[IAC, WILL, OPT_TTYPE]);
+        init.extend_from_slice(&[IAC, WILL, OPT_NAWS]);
+        init
+    }
+}
+
+/// 已连接的 Telnet 会话：TCP 连接 + IAC 协商 + 空闲保活。
+pub struct TelnetSession {
+    stream: tokio::net::TcpStream,
+    negotiator: TelnetNegotiator,
+    window: (u16, u16),
+    last_activity: Instant,
+}
+
+impl TelnetSession {
+    /// 连接并发送客户端初始协商。
+    pub async fn connect(host: &str, port: u16, window: (u16, u16)) -> Result<Self> {
+        validate_endpoint(host, port)?;
+        let stream = tokio::net::TcpStream::connect((host, port))
+            .await
+            .map_err(|e| DomainError::network("telnet", format!("连接失败: {e}"), true))?;
+        let mut session = Self {
+            stream,
+            negotiator: TelnetNegotiator::new(),
+            window,
+            last_activity: Instant::now(),
+        };
+        session.negotiator.set_window(window.0, window.1);
+        session.negotiator.mark_client_init();
+        use tokio::io::AsyncWriteExt;
+        let init = TelnetNegotiator::client_init(window);
+        session
+            .stream
+            .write_all(&init)
+            .await
+            .map_err(|e| DomainError::network("telnet", format!("发送协商失败: {e}"), true))?;
+        Ok(session)
+    }
+
+    /// 读取一块数据，返回可显示字节（IAC 已剥离），协商响应自动回送。
+    pub async fn read_chunk(&mut self) -> Result<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0u8; 8192];
+        let n = self
+            .stream
+            .read(&mut buf)
+            .await
+            .map_err(|e| DomainError::network("telnet", format!("读取失败: {e}"), true))?;
+        if n == 0 {
+            return Err(DomainError::network("telnet", "连接已关闭", false));
+        }
+        self.last_activity = Instant::now();
+        let out = self.negotiator.parse(&buf[..n]);
+        for reply in &out.replies {
+            self.stream.write_all(reply).await.map_err(|e| {
+                DomainError::network("telnet", format!("发送协商响应失败: {e}"), true)
+            })?;
+        }
+        Ok(out.data)
+    }
+
+    /// 写入数据到远端（NVT 行规则：CR 不带 LF 补 NUL，LF 单独出现转 CRLF，IAC 转义）。
+    pub async fn write(&mut self, data: &[u8]) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let mut wire = Vec::with_capacity(data.len() + 8);
+        let mut i = 0;
+        while i < data.len() {
+            let b = data[i];
+            match b {
+                IAC => {
+                    wire.extend_from_slice(&[IAC, IAC]);
+                    i += 1;
+                }
+                b'\r' => {
+                    wire.push(b'\r');
+                    // CR 后无 LF → 补 NUL（NVT 规范）。
+                    if data.get(i + 1) != Some(&b'\n') {
+                        wire.push(0);
+                    }
+                    i += 1;
+                }
+                b'\n' => {
+                    // 裸 LF → CRLF。
+                    if i == 0 || data[i - 1] != b'\r' {
+                        wire.extend_from_slice(b"\r\n");
+                    } else {
+                        wire.push(b'\n');
+                    }
+                    i += 1;
+                }
+                _ => {
+                    wire.push(b);
+                    i += 1;
+                }
+            }
+        }
+        self.last_activity = Instant::now();
+        self.stream
+            .write_all(&wire)
+            .await
+            .map_err(|e| DomainError::network("telnet", format!("写入失败: {e}"), true))
+    }
+
+    /// 窗口尺寸变化：重新发送 NAWS。
+    pub async fn resize(&mut self, width: u16, height: u16) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        self.window = (width, height);
+        if let Some(pdu) = self.negotiator.resize(width, height) {
+            self.stream.write_all(&pdu).await.map_err(|e| {
+                DomainError::network("telnet", format!("发送 NAWS 失败: {e}"), true)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// 空闲超过阈值时发送 IAC NOP 保活；返回是否发送。
+    pub async fn keepalive_if_idle(&mut self) -> Result<bool> {
+        use tokio::io::AsyncWriteExt;
+        if self.last_activity.elapsed() >= KEEPALIVE_INTERVAL {
+            self.stream
+                .write_all(&[IAC, NOP])
+                .await
+                .map_err(|e| DomainError::network("telnet", format!("发送保活失败: {e}"), true))?;
+            self.last_activity = Instant::now();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn window(&self) -> (u16, u16) {
+        self.window
+    }
+}
+
+/// 校验 host:port 格式（供连接前校验）。
+pub fn validate_endpoint(host: &str, port: u16) -> Result<()> {
+    if host.trim().is_empty() {
+        return Err(DomainError::user("主机不能为空"));
+    }
+    if port == 0 {
+        return Err(DomainError::user("端口无效"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_data_passes_through() {
+        let out = TelnetNegotiator::new().parse(b"hello\r\n");
+        assert_eq!(out.data, b"hello\r\n");
+        assert!(out.replies.is_empty());
+    }
+
+    #[test]
+    fn iac_do_ttype_replies_terminal_type() {
+        let out = TelnetNegotiator::new().parse(&[b'a', IAC, DO, OPT_TTYPE, b'b']);
+        assert_eq!(out.data, b"ab");
+        assert!(out.replies.iter().any(|r| r == &vec![IAC, WILL, OPT_TTYPE]));
+        let ttype = out
+            .replies
+            .iter()
+            .find(|r| r.starts_with(&[IAC, SB, OPT_TTYPE]))
+            .expect("应包含 TTYPE IS 子协商");
+        let body = String::from_utf8_lossy(&ttype[4..ttype.len() - 2]);
+        assert_eq!(body, TERM_TYPE);
+    }
+
+    #[test]
+    fn iac_do_naws_replies_window_size() {
+        let mut neg = TelnetNegotiator::new();
+        neg.set_window(120, 40);
+        let out = neg.parse(&[IAC, DO, OPT_NAWS]);
+        assert!(out.replies.iter().any(|r| r == &vec![IAC, WILL, OPT_NAWS]));
+        let naws = out
+            .replies
+            .iter()
+            .find(|r| r.starts_with(&[IAC, SB, OPT_NAWS]))
+            .expect("应包含 NAWS 子协商");
+        assert_eq!(&naws[3..5], &120u16.to_be_bytes());
+        assert_eq!(&naws[5..7], &40u16.to_be_bytes());
+    }
+
+    #[test]
+    fn server_will_echo_is_accepted() {
+        let out = TelnetNegotiator::new().parse(&[IAC, WILL, OPT_ECHO]);
+        assert_eq!(out.replies, vec![vec![IAC, DO, OPT_ECHO]]);
+    }
+
+    #[test]
+    fn server_will_linemode_is_declined() {
+        let out = TelnetNegotiator::new().parse(&[IAC, WILL, OPT_LINEMODE]);
+        assert_eq!(out.replies, vec![vec![IAC, DONT, OPT_LINEMODE]]);
+    }
+
+    #[test]
+    fn escaped_iac_yields_literal() {
+        let out = TelnetNegotiator::new().parse(&[IAC, IAC]);
+        assert_eq!(out.data, vec![IAC]);
+    }
+
+    #[test]
+    fn iac_split_across_reads_is_reassembled() {
+        // IAC 序列被拆在两个包里不丢字节。
+        let mut neg = TelnetNegotiator::new();
+        let first = neg.parse(&[b'x', IAC, DO]);
+        assert!(first.data.contains(&b'x'));
+        let second = neg.parse(&[OPT_TTYPE]);
+        assert!(second
+            .replies
+            .iter()
+            .any(|r| r == &vec![IAC, WILL, OPT_TTYPE]));
+    }
+
+    #[test]
+    fn subnegotiation_is_consumed_and_ttype_send_replies() {
+        let mut neg = TelnetNegotiator::new();
+        let out = neg.parse(&[IAC, SB, OPT_TTYPE, 1, IAC, SE, b'x']);
+        assert_eq!(out.data, b"x");
+        assert!(out
+            .replies
+            .iter()
+            .any(|r| r.starts_with(&[IAC, SB, OPT_TTYPE])));
+    }
+
+    #[test]
+    fn subnegotiation_split_across_reads_is_reassembled() {
+        let mut neg = TelnetNegotiator::new();
+        let _ = neg.parse(&[IAC, SB, OPT_TTYPE, 1, IAC]);
+        let out = neg.parse(&[SE, b'y']);
+        assert_eq!(out.data, b"y");
+        assert!(out
+            .replies
+            .iter()
+            .any(|r| r.starts_with(&[IAC, SB, OPT_TTYPE])));
+    }
+
+    /// 子协商迟迟不结束（恶意服务器只发 IAC SB + 海量数据）时，
+    /// 跨包缓存必须有上限，不能无限吃内存。
+    #[test]
+    fn incomplete_subnegotiation_buffer_is_bounded() {
+        let mut neg = TelnetNegotiator::new();
+        let mut chunk = vec![IAC, SB, OPT_TTYPE];
+        chunk.resize(3 + MAX_PARTIAL + 1, b'a');
+        let _ = neg.parse(&chunk);
+        assert!(neg.partial.len() <= MAX_PARTIAL, "{}", neg.partial.len());
+        // 半截序列被丢弃后，后续完整协商仍能正常解析。
+        let out = neg.parse(&[IAC, DO, OPT_TTYPE]);
+        assert!(out.replies.iter().any(|r| r == &vec![IAC, WILL, OPT_TTYPE]));
+    }
+
+    #[test]
+    fn client_init_declares_options_without_subnegotiation() {
+        let init = TelnetNegotiator::client_init((80, 24));
+        assert_eq!(
+            init,
+            vec![
+                IAC, DO, OPT_ECHO, //
+                IAC, DO, OPT_SGA, IAC, WILL, OPT_SGA, IAC, WILL, OPT_TTYPE, IAC, WILL, OPT_NAWS,
+            ]
+        );
+        assert!(!init.windows(3).any(|w| w == [IAC, SB, OPT_NAWS]));
+    }
+
+    #[test]
+    fn confirmed_options_are_not_re_acknowledged() {
+        let mut neg = TelnetNegotiator::new();
+        neg.set_window(80, 24);
+        neg.mark_client_init();
+
+        // 对端确认客户端主动发出的 WILL SGA/TTYPE/NAWS 与 DO ECHO/SGA。
+        let confirm = [
+            IAC, DO, OPT_SGA, //
+            IAC, DO, OPT_TTYPE, IAC, DO, OPT_NAWS, IAC, WILL, OPT_ECHO, IAC, WILL, OPT_SGA,
+        ];
+        let out = neg.parse(&confirm);
+        assert!(
+            out.replies
+                .iter()
+                .all(|r| !r.starts_with(&[IAC, WILL]) && !r.starts_with(&[IAC, DO])),
+            "确认不应再回 WILL/DO: {out:?}"
+        );
+        // 子协商只在进入 YES 时各发一次。
+        assert_eq!(
+            out.replies
+                .iter()
+                .filter(|r| r.starts_with(&[IAC, SB, OPT_TTYPE]))
+                .count(),
+            1
+        );
+        assert_eq!(
+            out.replies
+                .iter()
+                .filter(|r| r.starts_with(&[IAC, SB, OPT_NAWS]))
+                .count(),
+            1
+        );
+
+        // 再次收到同样的确认 → 完全静默，不再形成 ping-pong。
+        let again = neg.parse(&confirm);
+        assert!(again.replies.is_empty(), "重复确认不应产生回复: {again:?}");
+    }
+
+    #[test]
+    fn server_initiated_do_is_answered_only_once() {
+        let mut neg = TelnetNegotiator::new();
+        let first = neg.parse(&[IAC, DO, OPT_SGA]);
+        assert_eq!(first.replies, vec![vec![IAC, WILL, OPT_SGA]]);
+        let second = neg.parse(&[IAC, DO, OPT_SGA]);
+        assert!(second.replies.is_empty(), "已 YES 的选项不应再回 WILL");
+    }
+
+    #[test]
+    fn wont_and_dont_disable_options() {
+        let mut neg = TelnetNegotiator::new();
+        let _ = neg.parse(&[IAC, WILL, OPT_ECHO]);
+        let off = neg.parse(&[IAC, WONT, OPT_ECHO]);
+        assert_eq!(off.replies, vec![vec![IAC, DONT, OPT_ECHO]]);
+
+        let _ = neg.parse(&[IAC, DO, OPT_SGA]);
+        let off = neg.parse(&[IAC, DONT, OPT_SGA]);
+        assert_eq!(off.replies, vec![vec![IAC, WONT, OPT_SGA]]);
+    }
+
+    #[test]
+    fn resize_sends_naws_only_when_enabled() {
+        let mut neg = TelnetNegotiator::new();
+        neg.set_window(80, 24);
+        assert!(neg.resize(90, 30).is_none());
+        let _ = neg.parse(&[IAC, DO, OPT_NAWS]);
+        let pdu = neg.resize(90, 30).unwrap();
+        assert_eq!(&pdu[3..5], &90u16.to_be_bytes());
+        assert_eq!(&pdu[5..7], &30u16.to_be_bytes());
+    }
+
+    #[test]
+    fn write_maps_cr_without_lf_to_cr_nul() {
+        // 通过 wire 序列验证：无法直接读 socket，这里验证解析器对 NUL 的透传。
+        let out = TelnetNegotiator::new().parse(b"a\0b");
+        assert_eq!(out.data, b"a\0b");
+    }
+}

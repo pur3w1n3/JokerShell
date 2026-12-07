@@ -1,0 +1,21 @@
+{
+  "abiVersion": 1,
+  "components": {
+    "windows-x86_64": {
+      "sha256": "<windows-x86_64 组件最终哈希>",
+      "backend": "ffmpeg-d3d11va"
+    },
+    "macos-aarch64": {
+      "sha256": "<macos-aarch64 组件最终哈希>",
+      "backend": "ffmpeg-videotoolbox"
+    },
+    "macos-x86_64": {
+      "sha256": "<macos-x86_64 组件最终哈希>",
+      "backend": "ffmpeg-videotoolbox"
+    },
+    "linux-x86_64": {
+      "sha256": "<linux-x86_64 组件最终哈希>",
+      "backend": "ffmpeg-vaapi"
+    }
+  }
+}

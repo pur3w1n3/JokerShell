@@ -1,0 +1,652 @@
+//! 监控面板指标采集（后端）。
+//!
+//! - LOCAL 会话：复用 sysinfo 采集本机指标。
+//! - SSH 会话：在已认证的 SSH 会话上执行**只读** Linux /proc + coreutils 命令，
+//!   解析成与本机相同的 JSON 字段（electerm 风格）。
+//! - 所有指标事件 `metrics` 的 payload 都带 `sid`（number），前端按 sid 索引。
+//! - 无 GUI（MCP / selftest）时未安装 AppHandle，采集任务不会启动。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use jsh_core::SessionId;
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter};
+
+use crate::runtime::{exec_on_handle, SshHandle};
+
+/// GUI 启动时由 bridge 注入；一次性写入，之后只读。
+static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+pub fn install(app: AppHandle) {
+    let _ = APP_HANDLE.set(app);
+}
+
+/// 是否已注入 AppHandle（MCP/selftest 无 GUI 时为 false）。
+pub fn enabled() -> bool {
+    APP_HANDLE.get().is_some()
+}
+
+/// 推送带 sid 的指标事件。sid 由调用方给出，覆盖 payload 中可能存在的同名字段。
+pub fn emit_metrics(sid: SessionId, mut payload: Value) {
+    let Some(app) = APP_HANDLE.get() else {
+        return;
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("sid".to_string(), json!(sid.get()));
+    }
+    let _ = app.emit("metrics", payload);
+}
+
+// ─────────────────────────── 本机采集（sysinfo） ───────────────────────────
+
+struct LocalSampler {
+    sys: sysinfo::System,
+    disks: sysinfo::Disks,
+    nets: sysinfo::Networks,
+    warmed: bool,
+    /// 上次刷新的时刻：sysinfo 的网卡/磁盘计数是「自上次刷新以来的增量」，
+    /// 必须除以真实间隔才是每秒速率（多个调用方共用同一采样器）。
+    last_refresh: Option<std::time::Instant>,
+}
+
+fn local_sampler() -> &'static Mutex<LocalSampler> {
+    static SAMPLER: OnceLock<Mutex<LocalSampler>> = OnceLock::new();
+    SAMPLER.get_or_init(|| {
+        Mutex::new(LocalSampler {
+            sys: sysinfo::System::new_all(),
+            disks: sysinfo::Disks::new_with_refreshed_list(),
+            nets: sysinfo::Networks::new_with_refreshed_list(),
+            warmed: false,
+            last_refresh: None,
+        })
+    })
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / 1024.0 / 1024.0 / 1024.0)
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / 1024.0 / 1024.0)
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn fmt_rate(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB/s", bytes as f64 / 1024.0 / 1024.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB/s", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B/s")
+    }
+}
+
+/// 采集本机指标，字段与 SSH 远端采集保持一致（不含 sid）。
+pub fn collect_local() -> Value {
+    let sampler = local_sampler();
+    let mut guard = sampler.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.warmed {
+        // 首次刷新前留一个短间隔，确保 sysinfo 能算出真实的 CPU 增量。
+        std::thread::sleep(Duration::from_millis(120));
+        guard.warmed = true;
+    }
+    guard.sys.refresh_cpu_usage();
+    guard.sys.refresh_memory();
+    guard.disks.refresh(true);
+    guard.nets.refresh(true);
+    // 增量窗口 = 距上次刷新的真实时间；首次采样没有窗口，速率报 0。
+    let now = std::time::Instant::now();
+    let elapsed = guard
+        .last_refresh
+        .map(|t| now.duration_since(t).as_secs_f64())
+        .filter(|s| *s > 0.0);
+    guard.last_refresh = Some(now);
+    let per_sec = |bytes: u64| -> u64 {
+        match elapsed {
+            Some(secs) => (bytes as f64 / secs).round() as u64,
+            None => 0,
+        }
+    };
+
+    let sys = &guard.sys;
+    let cpu = sys.global_cpu_usage();
+    let total = sys.total_memory();
+    let used = sys.used_memory();
+    let uptime = sysinfo::System::uptime();
+    let up_days = uptime / 86400;
+    let disk_total: u64 = guard.disks.list().iter().map(|d| d.total_space()).sum();
+    let disk_avail: u64 = guard.disks.list().iter().map(|d| d.available_space()).sum();
+    let disk_used = disk_total.saturating_sub(disk_avail);
+    let rx: u64 = guard.nets.values().map(|d| d.received()).sum();
+    let tx: u64 = guard.nets.values().map(|d| d.transmitted()).sum();
+    let rx_total: u64 = guard.nets.values().map(|d| d.total_received()).sum();
+    let tx_total: u64 = guard.nets.values().map(|d| d.total_transmitted()).sum();
+    let per_core: Vec<String> = sys
+        .cpus()
+        .iter()
+        .map(|c| format!("{:.0}", c.cpu_usage()))
+        .collect();
+    let (disk_read, disk_write) = {
+        let mut r = 0u64;
+        let mut w = 0u64;
+        for d in guard.disks.list() {
+            let usage = d.usage();
+            r = r.saturating_add(usage.read_bytes);
+            w = w.saturating_add(usage.written_bytes);
+        }
+        (r, w)
+    };
+    let tz = chrono::Local::now().offset().to_string();
+
+    json!({
+        "sysHost": sysinfo::System::name().unwrap_or_else(|| "LOCAL".into()),
+        "sysOs": sysinfo::System::long_os_version().unwrap_or_else(|| "?".into()),
+        "sysKernel": sysinfo::System::kernel_version().unwrap_or_else(|| "-".into()),
+        "sysUptime": format!("up {up_days}d"),
+        "cpuPct": cpu / 100.0,
+        "cpuText": format!("{cpu:.0}%"),
+        "cpuCores": per_core,
+        "cpuCoreCount": sys.cpus().len(),
+        "memRatio": if total > 0 { used as f64 / total as f64 } else { 0.0 },
+        "memText": format!("{:.1} / {:.1} GB", used as f64 / 1073741824.0, total as f64 / 1073741824.0),
+        "memUsed": format!("{:.2}G", used as f64 / 1073741824.0),
+        "memCached": format!("{:.1}G", 0.0),
+        "memFree": format!("{:.2}G", total.saturating_sub(used) as f64 / 1073741824.0),
+        "diskRatio": if disk_total > 0 { disk_used as f64 / disk_total as f64 } else { 0.0 },
+        "diskText": format!("{:.1} / {:.1} GB", disk_used as f64 / 1073741824.0, disk_total as f64 / 1073741824.0),
+        "diskRead": fmt_rate(per_sec(disk_read)),
+        "diskWrite": fmt_rate(per_sec(disk_write)),
+        "diskFs": guard.disks.list().first().map(|d| d.file_system().to_string_lossy().to_string()).unwrap_or_default(),
+        "netUp": fmt_rate(per_sec(tx)),
+        "netDown": fmt_rate(per_sec(rx)),
+        "netUpTotal": fmt_bytes(tx_total),
+        "netDownTotal": fmt_bytes(rx_total),
+        "timezone": tz,
+    })
+}
+
+/// 全局兼容 fallback：仍每 2s 发一条 **不带 sid** 的 `metrics`（旧前端使用）。
+/// 新前端按 sid 索引，会忽略这些事件；带 sid 的会话级事件由下面的任务发出。
+pub fn start_global_fallback(app: AppHandle) {
+    install(app.clone());
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = app.emit("metrics", collect_local());
+    });
+}
+
+/// LOCAL 会话：每 3s 推送一条带 sid 的本机指标，会话关闭（alive=false）即退出。
+pub fn spawn_local_session_metrics(sid: SessionId, alive: Arc<AtomicBool>) {
+    if !enabled() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(3));
+        ticker.tick().await; // 消费立即触发的第一次 tick
+        loop {
+            if !alive.load(Ordering::Relaxed) {
+                break;
+            }
+            ticker.tick().await;
+            if !alive.load(Ordering::Relaxed) {
+                break;
+            }
+            match tokio::task::spawn_blocking(collect_local).await {
+                Ok(payload) => emit_metrics(sid, payload),
+                Err(e) => tracing::debug!("本机指标采集任务失败 sid={sid}: {e}"),
+            }
+        }
+    });
+}
+
+// ─────────────────────────── SSH 远端采集（只读 /proc） ───────────────────────────
+
+/// 远端命令统一包装：固定 4s 超时，退出码非 0 或空输出视为失败。
+/// 命令字符串全部是写死的只读命令，不含凭证，可安全记录。
+async fn remote_cmd(handle: &SshHandle, command: &str) -> Option<String> {
+    match tokio::time::timeout(Duration::from_secs(4), exec_on_handle(handle, command)).await {
+        Ok(Ok((0, output))) if !output.trim().is_empty() => Some(output),
+        Ok(Ok((code, _))) => {
+            tracing::debug!("远端监控命令退出码 {code}（{command}）");
+            None
+        }
+        Ok(Err(e)) => {
+            tracing::debug!("远端监控命令执行失败（{command}）: {e}");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("远端监控命令超时（{command}）");
+            None
+        }
+    }
+}
+
+/// 不随采样周期变化的静态信息，只在任务开始时取一次。
+#[derive(Default)]
+struct RemoteStatic {
+    host: String,
+    os: String,
+    kernel: String,
+    #[allow(dead_code)]
+    arch: String,
+    cores: usize,
+    timezone: String,
+}
+
+impl RemoteStatic {
+    /// 只支持 Linux /proc；uname 失败或内核非 Linux 时返回 None，避免后续
+    /// 在 Windows OpenSSH（cmd.exe）上执行 `date` 等命令时挂起。
+    async fn load(handle: &SshHandle) -> Option<Self> {
+        let out = remote_cmd(handle, "uname -s -n -r -m 2>/dev/null").await?;
+        let f: Vec<&str> = out.split_whitespace().collect();
+        if f.is_empty() || !f[0].eq_ignore_ascii_case("linux") {
+            return None;
+        }
+        let mut me = Self {
+            host: f
+                .get(1)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "REMOTE".into()),
+            kernel: f.get(2).map(|s| s.to_string()).unwrap_or_default(),
+            arch: f.get(3).map(|s| s.to_string()).unwrap_or_default(),
+            ..Self::default()
+        };
+        if let Some(out) = remote_cmd(
+            handle,
+            "grep PRETTY_NAME= /etc/os-release 2>/dev/null || echo",
+        )
+        .await
+        {
+            me.os = parse_os_pretty(&out);
+        }
+        if let Some(out) = remote_cmd(
+            handle,
+            "nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null",
+        )
+        .await
+        {
+            me.cores = out.trim().parse().unwrap_or(0);
+        }
+        if let Some(out) = remote_cmd(handle, "date +%z 2>/dev/null").await {
+            me.timezone = parse_timezone(&out);
+        }
+        if me.os.is_empty() {
+            me.os = if me.kernel.is_empty() {
+                "?".to_string()
+            } else {
+                me.kernel.clone()
+            };
+        }
+        if me.timezone.is_empty() {
+            me.timezone = "UTC".to_string();
+        }
+        Some(me)
+    }
+}
+
+/// 两次 /proc/stat 采样之间的 CPU 计数（jiffies）。
+#[derive(Clone, Copy)]
+struct CpuLine {
+    total: u64,
+    idle: u64,
+}
+
+struct RemoteSample {
+    cpu: CpuLine,
+    per_core: Vec<CpuLine>,
+    rx: Option<u64>,
+    tx: Option<u64>,
+    /// 采样时刻：网卡计数是累计值，速率必须按真实间隔求差。
+    at: std::time::Instant,
+}
+
+/// SSH 会话：每 3s 在远端执行只读命令采集指标；失败退避到 30s，
+/// 连续失败 5 次后停止任务并记 warn（Windows OpenSSH 等无 /proc 场景）。
+pub fn spawn_ssh_session_metrics(sid: SessionId, handle: Arc<SshHandle>, alive: Arc<AtomicBool>) {
+    if !enabled() {
+        return;
+    }
+    tokio::spawn(async move {
+        let Some(static_info) = RemoteStatic::load(&handle).await else {
+            tracing::warn!(
+                "远端监控采集不可用（仅支持 Linux /proc，可能是 Windows OpenSSH），停止 sid={sid}"
+            );
+            return;
+        };
+
+        let mut last: Option<RemoteSample> = None;
+        let mut failures = 0u32;
+        let mut interval = Duration::from_secs(3);
+        loop {
+            if !alive.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(interval).await;
+            if !alive.load(Ordering::Relaxed) {
+                break;
+            }
+            match collect_remote_once(&handle, &static_info, &mut last).await {
+                Some(payload) => {
+                    emit_metrics(sid, payload);
+                    failures = 0;
+                    interval = Duration::from_secs(3);
+                }
+                None => {
+                    failures += 1;
+                    if failures == 1 {
+                        tracing::warn!(
+                            "远端监控采集失败（sid={sid}），退避到 30s 后重试；命令需 Linux /proc 支持"
+                        );
+                    }
+                    interval = Duration::from_secs(30);
+                    if failures >= 5 {
+                        tracing::warn!("远端监控采集连续失败 {failures} 次，停止任务 sid={sid}");
+                        break;
+                    }
+                }
+            }
+        }
+        tracing::debug!("SSH 指标采集任务结束 sid={sid:?}");
+    });
+}
+
+async fn collect_remote_once(
+    handle: &SshHandle,
+    static_info: &RemoteStatic,
+    last: &mut Option<RemoteSample>,
+) -> Option<Value> {
+    // 第一次 /proc/stat 与 /proc/net/dev 采样。
+    let stat1 = remote_cmd(handle, "cat /proc/stat 2>/dev/null").await?;
+    let net1 = remote_cmd(handle, "cat /proc/net/dev 2>/dev/null").await;
+    let net1_at = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    // 第二次采样，用差值计算 CPU / 网络速率。
+    let stat2 = remote_cmd(handle, "cat /proc/stat 2>/dev/null").await?;
+    let net2 = remote_cmd(handle, "cat /proc/net/dev 2>/dev/null").await;
+    let net2_at = std::time::Instant::now();
+    let meminfo = remote_cmd(handle, "cat /proc/meminfo 2>/dev/null").await?;
+    let df = remote_cmd(handle, "df -Pk / 2>/dev/null").await?;
+    let uptime_raw = remote_cmd(handle, "cat /proc/uptime 2>/dev/null").await?;
+
+    let (agg1, cores1) = parse_cpu_lines(&stat1);
+    let (agg2, cores2) = parse_cpu_lines(&stat2);
+    let net1_parsed = net1.as_deref().map(parse_net_dev);
+    let net_parsed = net2.as_deref().map(parse_net_dev);
+    let (rx, tx) = net_parsed.unwrap_or((0, 0));
+    // 首轮用同一周期内间隔 120ms 的两次采样算即时 CPU/网络速率；
+    // 之后每轮与上一轮采样做差（周期 3s，差值更稳定）。
+    let first_sample = RemoteSample {
+        cpu: agg1?,
+        per_core: cores1,
+        rx: net1_parsed.map(|v| v.0),
+        tx: net1_parsed.map(|v| v.1),
+        at: net1_at,
+    };
+    let current = RemoteSample {
+        cpu: agg2?,
+        per_core: cores2,
+        rx: net_parsed.map(|v| v.0),
+        tx: net_parsed.map(|v| v.1),
+        at: net2_at,
+    };
+    let prev = last.as_ref().unwrap_or(&first_sample);
+    let cpu_pct = cpu_usage(prev.cpu, current.cpu);
+    // 网卡计数是累计值：增量 / 真实间隔 = 每秒速率。
+    let elapsed = current.at.duration_since(prev.at).as_secs_f64().max(0.001);
+    let per_core_pct: Vec<String> = prev
+        .per_core
+        .iter()
+        .zip(current.per_core.iter())
+        .map(|(p, c)| format!("{:.0}", cpu_usage(*p, *c) * 100.0))
+        .collect();
+    let core_count = if current.per_core.is_empty() {
+        static_info.cores.max(1)
+    } else {
+        current.per_core.len()
+    };
+    let (rx_rate, tx_rate) = match (prev.rx, current.rx, prev.tx, current.tx) {
+        (Some(r1), Some(r2), Some(t1), Some(t2)) => (
+            ((r2.saturating_sub(r1)) as f64 / elapsed).round() as u64,
+            ((t2.saturating_sub(t1)) as f64 / elapsed).round() as u64,
+        ),
+        _ => (0, 0),
+    };
+
+    let (mem_total_kb, mem_avail_kb, mem_free_kb, mem_cached_kb) = parse_meminfo(&meminfo);
+    let mem_used_kb = mem_total_kb.saturating_sub(if mem_avail_kb > 0 {
+        mem_avail_kb
+    } else {
+        mem_free_kb
+    });
+    let mem_free_kb = if mem_avail_kb > 0 {
+        mem_avail_kb
+    } else {
+        mem_free_kb
+    };
+    let gb = 1024.0 * 1024.0;
+    let mem_ratio = if mem_total_kb > 0 {
+        mem_used_kb as f64 / mem_total_kb as f64
+    } else {
+        0.0
+    };
+
+    let (disk_fs, disk_total_kb, disk_used_kb, _disk_avail_kb) = parse_df(&df).unwrap_or_default();
+    let disk_ratio = if disk_total_kb > 0 {
+        disk_used_kb as f64 / disk_total_kb as f64
+    } else {
+        0.0
+    };
+    let disk_gb = 1024.0 * 1024.0;
+
+    let uptime_secs = parse_uptime(&uptime_raw);
+    let up_days = uptime_secs / 86400;
+
+    // 保留当前采样供下一轮计算差值。
+    *last = Some(current);
+
+    Some(json!({
+        "sysHost": static_info.host,
+        "sysOs": static_info.os,
+        "sysKernel": if static_info.kernel.is_empty() { "-".to_string() } else { static_info.kernel.clone() },
+        "sysUptime": format!("up {up_days}d"),
+        "cpuPct": cpu_pct,
+        "cpuText": format!("{:.0}%", cpu_pct * 100.0),
+        "cpuCores": per_core_pct,
+        "cpuCoreCount": core_count,
+        "memRatio": mem_ratio,
+        "memText": format!("{:.1} / {:.1} GB", mem_used_kb as f64 / gb, mem_total_kb as f64 / gb),
+        "memUsed": format!("{:.2}G", mem_used_kb as f64 / gb),
+        "memCached": format!("{:.1}G", mem_cached_kb as f64 / gb),
+        "memFree": format!("{:.2}G", mem_free_kb as f64 / gb),
+        "diskRatio": disk_ratio,
+        "diskText": format!("{:.1} / {:.1} GB", disk_used_kb as f64 / disk_gb, disk_total_kb as f64 / disk_gb),
+        "diskRead": "0 B/s",
+        "diskWrite": "0 B/s",
+        "diskFs": disk_fs,
+        "netUp": fmt_rate(tx_rate),
+        "netDown": fmt_rate(rx_rate),
+        "netUpTotal": fmt_bytes(tx),
+        "netDownTotal": fmt_bytes(rx),
+        "timezone": static_info.timezone,
+    }))
+}
+
+// ─────────────────────────── 远端输出解析（纯函数） ───────────────────────────
+
+fn parse_os_pretty(s: &str) -> String {
+    for line in s.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("PRETTY_NAME=") {
+            return rest.trim().trim_matches('"').trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn parse_cpu_lines(stat: &str) -> (Option<CpuLine>, Vec<CpuLine>) {
+    let mut aggregate = None;
+    let mut cores = Vec::new();
+    for line in stat.lines() {
+        let mut it = line.split_whitespace();
+        let name = it.next().unwrap_or("");
+        let values: Vec<u64> = it.filter_map(|v| v.parse::<u64>().ok()).collect();
+        if values.len() < 5 {
+            continue;
+        }
+        let line = CpuLine {
+            total: values.iter().sum(),
+            // /proc/stat: user nice system idle iowait ...
+            idle: values[3] + values[4],
+        };
+        if name == "cpu" {
+            aggregate = Some(line);
+        } else if name
+            .strip_prefix("cpu")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        {
+            cores.push(line);
+        }
+    }
+    (aggregate, cores)
+}
+
+fn cpu_usage(before: CpuLine, after: CpuLine) -> f64 {
+    let dt = after.total.saturating_sub(before.total);
+    let di = after.idle.saturating_sub(before.idle);
+    if dt == 0 {
+        0.0
+    } else {
+        (1.0 - di as f64 / dt as f64).clamp(0.0, 1.0)
+    }
+}
+
+fn parse_meminfo(s: &str) -> (u64, u64, u64, u64) {
+    let (mut total, mut avail, mut free, mut cached) = (0u64, 0u64, 0u64, 0u64);
+    for line in s.lines() {
+        let mut it = line.split_whitespace();
+        let key = it.next().unwrap_or("");
+        let value = it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        match key {
+            "MemTotal:" => total = value,
+            "MemAvailable:" => avail = value,
+            "MemFree:" => free = value,
+            "Cached:" => cached = value,
+            _ => {}
+        }
+    }
+    (total, avail, free, cached)
+}
+
+fn parse_df(s: &str) -> Option<(String, u64, u64, u64)> {
+    let line = s.lines().skip(1).find(|l| !l.trim().is_empty())?;
+    let f: Vec<&str> = line.split_whitespace().collect();
+    if f.len() < 5 {
+        return None;
+    }
+    Some((
+        f[0].to_string(),
+        f[1].parse().ok()?,
+        f[2].parse().ok()?,
+        f[3].parse().ok()?,
+    ))
+}
+
+fn parse_uptime(s: &str) -> u64 {
+    s.split_whitespace()
+        .next()
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|v| v.max(0.0) as u64)
+        .unwrap_or(0)
+}
+
+fn parse_net_dev(s: &str) -> (u64, u64) {
+    let (mut rx, mut tx) = (0u64, 0u64);
+    for line in s.lines() {
+        let mut halves = line.splitn(2, ':');
+        let name = halves.next().unwrap_or("").trim();
+        if name.is_empty() || name == "lo" {
+            continue;
+        }
+        let rest = halves.next().unwrap_or("");
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if fields.len() < 9 {
+            continue;
+        }
+        rx = rx.saturating_add(fields[0].parse().unwrap_or(0));
+        tx = tx.saturating_add(fields[8].parse().unwrap_or(0));
+    }
+    (rx, tx)
+}
+
+fn parse_timezone(s: &str) -> String {
+    let t = s.trim();
+    if t.len() == 5 && (t.starts_with('+') || t.starts_with('-')) {
+        format!("{}:{}", &t[..3], &t[3..])
+    } else {
+        t.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_pretty_is_unquoted() {
+        let out = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 22.04.1 LTS\"\nVERSION_ID=\"22.04\"\n";
+        assert_eq!(parse_os_pretty(out), "Ubuntu 22.04.1 LTS");
+        assert_eq!(parse_os_pretty("no pretty name\n"), "");
+    }
+
+    #[test]
+    fn cpu_stat_parses_aggregate_and_cores() {
+        let stat = "cpu  100 0 50 850 10 0 0 0 0 0\ncpu0 50 0 25 425 5 0 0 0 0 0\ncpu1 50 0 25 425 5 0 0 0 0 0\nintr 123 4 5\n";
+        let (agg, cores) = parse_cpu_lines(stat);
+        let agg = agg.expect("cpu aggregate");
+        assert_eq!(agg.total, 1010);
+        assert_eq!(agg.idle, 860);
+        assert_eq!(cores.len(), 2);
+        assert_eq!(cores[0].total, 505);
+        assert_eq!(cores[1].idle, 430);
+    }
+
+    #[test]
+    fn cpu_usage_from_two_samples() {
+        let before = CpuLine {
+            total: 1000,
+            idle: 900,
+        };
+        let after = CpuLine {
+            total: 1100,
+            idle: 950,
+        };
+        // 有 100 jiffies 增量，其中 50 idle → 50% 占用。
+        assert!((cpu_usage(before, after) - 0.5).abs() < 1e-6);
+        assert_eq!(cpu_usage(before, before), 0.0);
+    }
+
+    #[test]
+    fn meminfo_and_df_parse() {
+        let mem = "MemTotal:       16384256 kB\nMemFree:         1234567 kB\nMemAvailable:    7654321 kB\nCached:          2345678 kB\nBuffers:          123456 kB\n";
+        assert_eq!(parse_meminfo(mem), (16384256, 7654321, 1234567, 2345678));
+        let df = "Filesystem     1024-blocks    Used Available Capacity Mounted on\n/dev/sda1        102400000 51200000  51200000      50% /\n";
+        assert_eq!(
+            parse_df(df),
+            Some(("/dev/sda1".into(), 102400000, 51200000, 51200000))
+        );
+    }
+
+    #[test]
+    fn net_and_uptime_and_tz_parse() {
+        let net = "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo: 99999999 100 0 0 0 0 0 0 99999999 100 0 0 0 0 0 0\n  eth0: 123456789 1000 0 0 0 0 0 0 987654321 900 0 0 0 0 0 0\n";
+        assert_eq!(parse_net_dev(net), (123456789, 987654321));
+        assert_eq!(parse_uptime("12345.67 67890.12\n"), 12345);
+        assert_eq!(parse_timezone("+0800\n"), "+08:00");
+        assert_eq!(parse_timezone("-0500"), "-05:00");
+    }
+}

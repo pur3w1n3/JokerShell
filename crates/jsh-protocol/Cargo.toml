@@ -1,0 +1,14 @@
+[package]
+name = "jsh-protocol"
+description = "Command/Event schema 与事件总线"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jsh-core = { path = "../jsh-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+dashmap.workspace = true

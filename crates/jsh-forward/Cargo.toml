@@ -1,0 +1,15 @@
+[package]
+name = "jsh-forward"
+description = "本地/远程/动态端口转发与 SOCKS5 解析"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jsh-core = { path = "../jsh-core" }
+jsh-ssh = { path = "../jsh-ssh" }
+russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

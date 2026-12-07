@@ -1,0 +1,51 @@
+[package]
+name = "app"
+description = "JokerShell 可执行入口（Tauri 2 桌面壳 + Rust 核心）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jsh-core = { path = "../crates/jsh-core" }
+jsh-protocol = { path = "../crates/jsh-protocol" }
+jsh-pty = { path = "../crates/jsh-pty" }
+jsh-ssh = { path = "../crates/jsh-ssh" }
+jsh-rdp = { path = "../crates/jsh-rdp" }
+jsh-telnet = { path = "../crates/jsh-telnet" }
+jsh-vnc = { path = "../crates/jsh-vnc" }
+jsh-forward = { path = "../crates/jsh-forward" }
+jsh-mcp = { path = "../crates/jsh-mcp" }
+jsh-smb = { path = "../crates/jsh-smb" }
+russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
+jsh-sftp = { path = "../crates/jsh-sftp" }
+jsh-ftp = { path = "../crates/jsh-ftp" }
+jsh-ai = { path = "../crates/jsh-ai" }
+jsh-serial = { path = "../crates/jsh-serial" }
+jsh-session = { path = "../crates/jsh-session" }
+jsh-store = { path = "../crates/jsh-store" }
+# 跨平台文件/文本剪贴板（Windows CF_HDROP、macOS NSPasteboard、Linux X11/Wayland）。
+jsh-clipboard = { path = "../crates/jsh-clipboard" }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+async-trait.workspace = true
+tokio-socks = "0.5"
+sysinfo = "0.37"
+chrono.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+dashmap.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+default = []
+# 生产打包必须启用：让 Tauri 通过 custom-protocol 内嵌 frontendDist 前端资源。
+# 不启用时，即使 --release 编译，Tauri 也认为处于 dev 模式并请求 devUrl(http://localhost:5173)。
+custom-protocol = ["tauri/custom-protocol"]

@@ -1,0 +1,243 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg: #0b1016;
+  --color-panel: #101822;
+  --color-raised: #17212e;
+  --color-input: #0d141c;
+  --color-line: #1e2a38;
+  --color-linehi: #35485e;
+  --color-txt1: #e8eef5;
+  --color-txt2: #9fb0c0;
+  --color-txt3: #6b7c90;
+  --color-accent: var(--accent, #2dd4a7);
+  --color-accentdim: var(--accent-dim, rgba(45, 212, 167, 0.14));
+  --color-onaccent: var(--on-accent, #05201a);
+  --color-ok: #4ade80;
+  --color-warn: #fbbf24;
+  --color-danger: #f87171;
+  /* bg-termbg 辅助块上的固定亮色前景；所有背景预设（含浅色）均写入亮色值 */
+  --color-onterm: #e8eef5;
+  --color-termbg: #0a0e13;
+  /* 文件类型图标语义色：@theme 存深色兜底值，浅色背景由 applyBackground 覆盖为深色变体 */
+  --color-icon-orange: #fb923c;
+  --color-icon-blue: #6cb2f0;
+  --color-icon-indigo: #818cf8;
+  --color-icon-pink: #f472b6;
+  --color-icon-purple: #c39be8;
+  /* 字体：界面正文走系统 UI 字体 + 中文 fallback（Windows 微软雅黑 / macOS 苹方 /
+   Linux Noto CJK）；终端等宽栈与 termThemes.ts 的 DEFAULT_TERM_FONT 保持一致。 */
+  --font-sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei UI",
+    "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "Microsoft YaHei UI",
+    "PingFang SC", "Noto Sans CJK SC", monospace;
+  /* 字号 type scale：全部乘以 --ui-font-scale（设置里的「界面字号」），
+     只缩放文字、不改变间距；未设置时系数为 1，保持原有尺寸。
+     小号元信息最低 11px，替代散落的 text-[9px]/text-[10px] 硬编码。 */
+  --text-2xs: calc(11px * var(--ui-font-scale));
+  --text-2xs--line-height: 1.45;
+  --text-xs: calc(0.75rem * var(--ui-font-scale));
+  --text-xs--line-height: 1.5;
+  --text-sm: calc(0.875rem * var(--ui-font-scale));
+  --text-sm--line-height: 1.5;
+  --text-md: calc(0.9375rem * var(--ui-font-scale));
+  --text-md--line-height: 1.4;
+  --text-base: calc(1rem * var(--ui-font-scale));
+  --text-lg: calc(1.125rem * var(--ui-font-scale));
+  --text-xl: calc(1.25rem * var(--ui-font-scale));
+  /* 统一圆角 token：卡片 12px、弹层 16px、控件 8px。 */
+  --radius-control: 8px;
+  --radius-card: 12px;
+  --radius-dialog: 16px;
+}
+
+/* 运行时换肤：
+   - applyAccent() 在 documentElement 上覆盖下面三个 --accent* 变量，@theme 的强调色令牌通过 var() 读取；
+   - applyBackground() 在 documentElement 上以行内样式直接覆盖 @theme 里的 --color-bg/panel/raised/input/
+     line/linehi/txt1/txt2/txt3/termbg，以及状态色 ok/warn/danger、终端前景 onterm 和图标语义色。
+     构建产物中工具类为 `.bg-bg{background-color:var(--color-bg)}`，行内声明优先级高于 :root，
+     因此无需中间变量即可无刷新换背景。
+   @theme 中的取值即 joker 默认预设（深色系），作为未保存配置/旧配置的兜底值。
+   注意：--color-ok/warn/danger 为语义状态色，必须随背景明暗系切换；--color-onterm 恒为亮色，
+   仅用于深色 bg-termbg 辅助块上的文字（Tailwind 类 text-onterm），浅底主题下不可用 txt1/txt2。 */
+:root {
+  /* 界面字号系数：applyUiFontSize() 按「设置字号 / 13」写入行内样式覆盖。 */
+  --ui-font-scale: 1;
+  --accent: #2dd4a7;
+  --accent-dim: rgba(45, 212, 167, 0.14);
+  --on-accent: #05201a;
+  /* 终端主题前景/背景别名；applyTermThemeTokens() 会按当前终端主题覆盖 */
+  --term-fg: #e8eef5;
+  --term-bg: #0a0e13;
+  /* 全局界面密度（设置 → 界面 → 外观）：applyUiDensity() 在 <html> 上写
+     data-density。组件只用这些 token 表达行高/内边距，紧凑模式集中在此覆盖，
+     不需要逐文件硬编码尺寸。 */
+  --dens-topbar-h: 50px;
+  --dens-tabbar-h: 44px;
+  --dens-tag-h: 2rem;
+  --dens-tag-my: 0.375rem;
+  --dens-toolbar-h: 40px;
+  --dens-file-row: 28px;
+  --dens-pad-x: 16px;
+  --dens-card-pad: 12px;
+  --dens-gap: 16px;
+  --dens-card-h: 64px;
+}
+
+/* 紧凑密度：只收紧间距与行高，不缩放字体，避免文字重叠或按钮被裁切。 */
+:root[data-density="compact"] {
+  --dens-topbar-h: 42px;
+  --dens-tabbar-h: 36px;
+  --dens-tag-h: 1.625rem;
+  --dens-tag-my: 0.1875rem;
+  --dens-toolbar-h: 34px;
+  --dens-file-row: 24px;
+  --dens-pad-x: 12px;
+  --dens-card-pad: 8px;
+  --dens-gap: 10px;
+  --dens-card-h: 56px;
+}
+
+/* 设置弹框内的行距/卡片内边距统一收紧：设置页有成百个 p-3/gap-3 等工具类，
+   逐个改写既易漏又难维护，这里用作用域覆盖集中处理（只影响间距，不改布局结构）。 */
+:root[data-density="compact"] [data-density-surface="settings"] .p-3 {
+  padding: var(--dens-card-pad);
+}
+:root[data-density="compact"] [data-density-surface="settings"] .gap-4 {
+  gap: var(--dens-gap);
+}
+:root[data-density="compact"] [data-density-surface="settings"] .gap-3 {
+  gap: 0.625rem;
+}
+:root[data-density="compact"] [data-density-surface="settings"] .gap-2 {
+  gap: 0.375rem;
+}
+:root[data-density="compact"] [data-density-surface="settings"] .py-2 {
+  padding-block: 0.375rem;
+}
+:root[data-density="compact"] [data-density-surface="settings"] .py-1\.5 {
+  padding-block: 0.25rem;
+}
+
+/* 终端深色块前景工具类兜底：Tailwind 通常按需生成，这里显式声明确保
+   组件（Connections / Workspace / SettingsDialog 的 bg-termbg 区域）使用
+   text-onterm 时一定可用，且取值与 --color-onterm 保持单一来源。 */
+.text-onterm { color: var(--color-onterm); }
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  background: var(--color-bg);
+  color: var(--color-txt1);
+  font-family: var(--font-sans);
+  font-size: calc(13px * var(--ui-font-scale));
+  line-height: 1.5;
+  overflow: hidden;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* 环境光：在纯色底上叠两层极低透明度的强调色光晕，让大面积背景不再发死。
+   面板本身不透明，只有留白区域会透出这层光。 */
+#root {
+  background:
+    radial-gradient(1100px 520px at 88% -12%, color-mix(in srgb, var(--color-accent) 7%, transparent), transparent 62%),
+    radial-gradient(900px 480px at -12% 112%, color-mix(in srgb, var(--color-icon-blue) 5%, transparent), transparent 60%),
+    var(--color-bg);
+}
+
+::selection {
+  background: color-mix(in srgb, var(--color-accent) 26%, transparent);
+  color: var(--color-txt1);
+}
+
+/* 细滚动条：悬停时才提亮，避免在深色面板上形成两条亮带。 */
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--color-linehi) 70%, transparent);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--color-accent) 45%, var(--color-linehi));
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-corner { background: transparent; }
+
+button {
+  cursor: pointer;
+  transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+button:active:not(:disabled) {
+  transform: scale(0.985);
+}
+button:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 42%, transparent);
+}
+button:disabled { cursor: not-allowed; }
+input, textarea { user-select: text; }
+
+/* 输入控件的统一焦点光晕：边框变色之外再加一圈很淡的 accent，键盘/鼠标一致。 */
+input:not([type="checkbox"]):not([type="radio"]):focus,
+textarea:focus,
+select:focus {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 14%, transparent);
+}
+
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
+
+/* 自绘标题栏：拖拽区禁止选中文字，避免拖动窗口时高亮标题 / logo。 */
+[data-tauri-drag-region] { user-select: none; }
+
+/* ── 动效 ─────────────────────────────────────────────────────────────── */
+@keyframes jsh-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes jsh-pop-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.985); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes jsh-slide-in-right {
+  from { opacity: 0; transform: translateX(14px); }
+  to   { opacity: 1; transform: translateX(0); }
+}
+@keyframes jsh-pulse-dot {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 45%, transparent); }
+  50%      { opacity: 0.75; box-shadow: 0 0 0 3px transparent; }
+}
+
+.animate-jsh-fade { animation: jsh-fade-in 0.16s ease-out; }
+.animate-jsh-pop { animation: jsh-pop-in 0.2s cubic-bezier(0.2, 0.8, 0.3, 1); }
+.animate-jsh-toast { animation: jsh-slide-in-right 0.22s cubic-bezier(0.2, 0.8, 0.3, 1); }
+
+/* 模态遮罩：统一暗度 + 轻模糊，弹框面板用 .animate-jsh-pop 入场。 */
+.jsh-overlay {
+  background: color-mix(in srgb, #03070b 66%, transparent);
+  backdrop-filter: blur(8px) saturate(1.1);
+  animation: jsh-fade-in 0.16s ease-out;
+}
+
+/* 卡片/面板的柔和投影：深色主题下兼顾顶部微高光与深层次投影。 */
+.jsh-shadow-panel {
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, #ffffff 6%, transparent),
+    0 20px 56px -18px rgba(0, 0, 0, 0.82);
+}
+
+/* 浮层菜单/弹框玻璃质感：微高光顶边 + 柔和深度。 */
+.jsh-glass-card {
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, #ffffff 7%, transparent),
+    0 22px 54px -16px rgba(0, 0, 0, 0.78);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-jsh-fade,
+  .animate-jsh-pop,
+  .animate-jsh-toast,
+  .jsh-overlay { animation: none; }
+  * { transition-duration: 0.01ms !important; }
+}

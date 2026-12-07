@@ -1,0 +1,197 @@
+name: Release
+
+# 打 tag（v*）即构建 6 个平台并发布到 GitHub Release：
+#   Windows x86_64 / arm64
+#   macOS   x86_64 (Intel) / arm64 (Apple Silicon)
+#   Linux   x86_64 / arm64
+# 也可在 Actions 页手动触发（只产出 workflow artifact，不创建 Release）。
+#
+# 六个 runner 标签均为 GitHub 托管镜像（公共仓库与私有仓库均可用；
+# 私有仓库的 arm64 runner 规格较低：2 vCPU / 8 GB，构建会更慢）。
+# macOS 产物未签名/未公证，首次运行见 Release 说明。
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.platform }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            arch: x86_64
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            platform: windows
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+          - os: macos-15-intel
+            platform: macos
+            arch: x86_64
+            target: x86_64-apple-darwin
+            # Tauri 2 的最低支持版本（Intel）。
+            macos_deployment_target: "10.15"
+          - os: macos-15
+            platform: macos
+            arch: arm64
+            target: aarch64-apple-darwin
+            # Apple Silicon 从 macOS 11.0 开始，低于此值的 arm64 产物无效。
+            macos_deployment_target: "11.0"
+          - os: ubuntu-24.04
+            platform: linux
+            arch: x86_64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config patchelf \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev libssl-dev libxdo-dev libx11-dev libxcb1-dev
+
+      - name: Configure macOS deployment target
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macos_deployment_target }}" >> "$GITHUB_ENV"
+
+      - name: Apply tag version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: node scripts/set-version.mjs "${{ github.ref_name }}"
+
+      - name: Build frontend
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build
+
+      - name: Build release binary
+        run: cargo build --release -p app --features custom-protocol --target ${{ matrix.target }}
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $staging = "staging"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/app.exe" "$staging/JokerShell.exe"
+          Copy-Item README.md, LICENSE "$staging"
+          Compress-Archive -Path "$staging/*" -DestinationPath "JokerShell-${{ matrix.platform }}-${{ matrix.arch }}.zip" -Force
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          staging=staging
+          mkdir -p "$staging"
+          cp "target/${{ matrix.target }}/release/app" "$staging/JokerShell"
+          chmod +x "$staging/JokerShell"
+          cp README.md LICENSE "$staging"
+          tar -czf "JokerShell-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" -C "$staging" JokerShell README.md LICENSE
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JokerShell-${{ matrix.platform }}-${{ matrix.arch }}
+          path: JokerShell-${{ matrix.platform }}-${{ matrix.arch }}.*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate checksums
+        shell: bash
+        run: cd artifacts && sha256sum JokerShell-* > SHA256SUMS.txt
+
+      - name: Create / update Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: JokerShell ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: artifacts/*
+          body: |
+            JokerShell ${{ github.ref_name }} — 本地优先的远程连接工作台（Rust + Tauri 2）。
+
+            ## 下载
+
+            | 平台 | 架构 | 文件 |
+            |---|---|---|
+            | Windows | x86_64 | `JokerShell-windows-x86_64.zip` |
+            | Windows | arm64 | `JokerShell-windows-arm64.zip` |
+            | macOS | Intel (x86_64) | `JokerShell-macos-x86_64.tar.gz` |
+            | macOS | Apple Silicon (arm64) | `JokerShell-macos-arm64.tar.gz` |
+            | Linux | x86_64 | `JokerShell-linux-x86_64.tar.gz` |
+            | Linux | arm64 | `JokerShell-linux-arm64.tar.gz` |
+
+            `SHA256SUMS.txt` 为全部产物的 SHA-256 校验值，可用
+            `sha256sum -c SHA256SUMS.txt`（Windows：`Get-FileHash`）核对。
+
+            每个包都是单文件可执行程序（前端资源已内嵌），解压后直接运行。
+
+            ## 运行要求
+
+            - **Windows**：Windows 10 1803+，需要 WebView2 运行时（Win10/11 通常已预装）。
+            - **macOS**：Intel 需 macOS 10.15+，Apple Silicon 需 macOS 11.0+。产物未签名/未公证，首次运行可能需要：
+              `xattr -d com.apple.quarantine ./JokerShell`，或在 Finder 中右键 → 打开。
+            - **Linux**：需要 WebKitGTK 4.1 / GTK3，以及 libayatana-appindicator3、librsvg2。
+              例如 Ubuntu 24.04：
+              `sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 librsvg2-2`
+
+            > 本轮为 tag 自动构建；真实 RDP/SMB/FTP 目标与 macOS/Linux 桌面行为仍建议按
+            > `docs/DEVELOPMENT.md` 的真机矩阵复测。

@@ -1,0 +1,13 @@
+[package]
+name = "jsh-session"
+description = "L3 会话/标签/连接编排"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jsh-core = { path = "../jsh-core" }
+chrono.workspace = true
+dashmap.workspace = true
+parking_lot.workspace = true

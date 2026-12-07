@@ -1,0 +1,79 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/jsh-core",
+    "crates/jsh-protocol",
+    "crates/jsh-session",
+    "crates/jsh-ssh",
+    "crates/jsh-sftp",
+    "crates/jsh-ftp",
+    "crates/jsh-pty",
+    "crates/jsh-forward",
+    "crates/jsh-rdp",
+    "crates/ironrdp-rdpsec",
+    "crates/jsh-gfx",
+    "crates/jsh-gfx-ffmpeg",
+    "crates/jsh-vnc",
+    "crates/jsh-telnet",
+    "crates/jsh-serial",
+    "crates/jsh-store",
+    "crates/jsh-ai",
+    "crates/jsh-mcp",
+    "crates/jsh-smb",
+    "crates/jsh-clipboard",
+    "app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec", "io"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.9"
+dashmap = "6"
+parking_lot = "0.12"
+async-trait = "0.1"
+unicode-width = "0.2"
+portable-pty = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+
+# JokerShell fork: smb2 + pass-the-hash (NT hash 直接参与 NTLMv2)
+# dcerpc fork: 新增 MS-RRP BaseRegSetValue 写路径（服务端修改：受限管理员开关）
+[patch.crates-io]
+smb2 = { path = "vendor/smb2" }
+dcerpc = { path = "vendor/dcerpc" }
+ironrdp-connector = { path = "vendor/ironrdp-connector" }
+ironrdp-session = { path = "vendor/ironrdp-session" }
+
+# MSVC 下 debug=2（默认）会为每个编译单元生成上百 MB 的 .pdb，
+# 且 clippy(check 模式) / test / build 各占一套哈希目录，target 很快膨胀到几十 GB。
+# 行号表(debug=1)已足够 backtrace；依赖完全去掉调试符号，体积/刷盘量下降一个数量级。
+[profile.dev]
+debug = 1
+incremental = true
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test]
+debug = 1
+
+[profile.test.package."*"]
+debug = 0
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"
+panic = "abort"

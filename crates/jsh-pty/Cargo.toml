@@ -1,0 +1,14 @@
+[package]
+name = "jsh-pty"
+description = "portable-pty 与 vte 终端网格模型"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jsh-core = { path = "../jsh-core" }
+vte = "0.15"
+portable-pty.workspace = true
+unicode-width.workspace = true
+tokio.workspace = true

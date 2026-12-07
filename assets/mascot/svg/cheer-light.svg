@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100%" height="100%" role="img">
+  <rect x="0" y="0" width="100" height="100" rx="14" fill="#F5F7FA"/>
+  <circle cx="24" cy="36" r="13" fill="#C98A3E" stroke="none" stroke-width="1"/>
+  <circle cx="76" cy="36" r="13" fill="#C98A3E" stroke="none" stroke-width="1"/>
+  <circle cx="50" cy="22" r="16" fill="#C98A3E" stroke="none" stroke-width="1"/>
+  <circle cx="30" cy="24" r="11" fill="#C98A3E" stroke="none" stroke-width="1"/>
+  <circle cx="70" cy="24" r="11" fill="#C98A3E" stroke="none" stroke-width="1"/>
+  <circle cx="50" cy="48" r="30" fill="#F6D7B8" stroke="#E3E8EF" stroke-width="1.2"/>
+  <polygon points="32,26 50,2 68,26" fill="#E39A3D" stroke="#E3E8EF" stroke-width="1"/>
+  <circle cx="50" cy="2" r="5" fill="#F2B865" stroke="#E3E8EF" stroke-width="1"/>
+  <polyline points="32,26 68,26" fill="none" stroke="#2F4A6D" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="39" cy="46" r="3.4" fill="#1F2A3A" stroke="none" stroke-width="1"/>
+  <circle cx="61" cy="46" r="3.4" fill="#1F2A3A" stroke="none" stroke-width="1"/>
+  <ellipse cx="35.0" cy="55.5" rx="5.0" ry="2.5" fill="#E9988C" stroke="none" stroke-width="1"/>
+  <ellipse cx="65.0" cy="55.5" rx="5.0" ry="2.5" fill="#E9988C" stroke="none" stroke-width="1"/>
+  <circle cx="50" cy="54" r="4.5" fill="#D9604F" stroke="#E3E8EF" stroke-width="0.8"/>
+  <path d="M 59.40,65.72 A 10.0,6.5 0 0 1 40.60,65.72" fill="none" stroke="#1F2A3A" stroke-width="2.0" stroke-linecap="round"/>
+  <path d="M 18.00,46.00 A 32.0,16.0 0 0 1 82.00,46.00" fill="none" stroke="#2F4A6D" stroke-width="2.5" stroke-linecap="round"/>
+  <ellipse cx="19.0" cy="51.0" rx="3.0" ry="6.0" fill="#2F4A6D" stroke="none" stroke-width="1"/>
+  <polyline points="20,55 33,62" fill="none" stroke="#2F4A6D" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="30,78 70,78 78,98 22,98" fill="#F5F7FA" stroke="#E3E8EF" stroke-width="1"/>
+  <polygon points="38,78 62,78 58,98 42,98" fill="#2F4A6D" stroke="none" stroke-width="1"/>
+  <polygon points="46,79 50,84 54,79 54,89 50,86 46,89" fill="#E39A3D" stroke="none" stroke-width="1"/>
+  <polyline points="22,92 78,92" fill="none" stroke="#2F4A6D" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <polyline points="78,88 78,58" fill="none" stroke="#2F4A6D" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="78,58 96,62 78,68" fill="#E39A3D" stroke="none" stroke-width="1"/>
+</svg>

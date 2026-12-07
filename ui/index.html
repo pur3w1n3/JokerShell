@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>JokerShell — 远程连接工作台</title>
+    <!-- 首屏内联底色：CSS bundle 加载前也不闪白（与 tauri.conf.json backgroundColor 一致）。 -->
+    <style>
+      html, body { margin: 0; background: #0b1016; color: #e8eef5; }
+    </style>
+  </head>
+  <body>
+    <script>
+      window.__errs = [];
+      window.addEventListener("error", function (e) {
+        window.__errs.push(String(e.message) + " @" + e.filename + ":" + e.lineno + ":" + e.colno);
+      });
+      window.addEventListener("unhandledrejection", function (e) {
+        window.__errs.push("rejection: " + String(e.reason && e.reason.stack || e.reason));
+      });
+    </script>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

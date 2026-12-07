@@ -1,0 +1,18 @@
+[package]
+name = "jsh-serial"
+description = "串口终端会话：基于 tokio-serial 的异步串口连接与配置模型"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jsh-core = { path = "../jsh-core" }
+tokio.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio-serial = "5.4"
+
+[dev-dependencies]
+serde_json.workspace = true

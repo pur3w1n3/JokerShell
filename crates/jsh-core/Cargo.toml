@@ -1,0 +1,14 @@
+[package]
+name = "jsh-core"
+description = "JokerShell 领域层：纯逻辑模型、状态机、trait"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+async-trait.workspace = true

@@ -1,0 +1,1445 @@
+//! JokerShell MCP 服务端：把本程序的能力暴露给外部 AI 客户端
+//! （Claude Desktop / Cursor / Cline / VS Code / Continue / Codex / OpenCode 等）。
+//!
+//! 传输：MCP 标准 stdio（换行分隔的 JSON-RPC 2.0 消息）——
+//! 与官方 rmcp 客户端互通（已通过真机 wire 验证）。
+//! 外部客户端配置：`{"mcpServers":{"jokershell":{"command":".../app.exe","args":["--mcp-server"]}}}`
+//!
+//! **鉴权模型（诚实说明）**：stdio 传输没有 token，也不校验 token；能启动本进程的
+//! 本机用户就已拥有进程权限。访问控制靠两层：
+//! 1. 启动参数授权（`--mcp-allow read,write,dangerous` / `--mcp-allow tool:<名称>`）；
+//! 2. 每个工具的风险级别（ReadOnly / Write / Dangerous），默认只放行只读工具。
+//!
+//! HTTP 传输（127.0.0.1 + Bearer token）尚未实现，原 `ServerIdentity` 预留已移除。
+//!
+//! 工具目录见 [`tool_catalog`]；完整能力矩阵见 docs/CAPABILITY-MATRIX.md。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+use jsh_core::{DomainError, Result};
+use serde_json::{json, Value};
+
+use crate::{AuthDecision, ToolDescriptor, ToolPolicy, ToolRisk};
+
+/// 本服务端支持的 MCP 协议版本（新的在前）。
+/// initialize 时：客户端请求的版本在列表内就原样回显，否则回复最新支持版本
+/// （MCP 规范要求的降级行为，客户端可据此决定是否继续）。
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// 返回协商后的协议版本。
+fn negotiate_protocol_version(requested: &str) -> &'static str {
+    SUPPORTED_PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .find(|v| *v == requested)
+        .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0])
+}
+
+/// 取消令牌：客户端发 `notifications/cancelled` 时置位。
+/// 后端在长循环里轮询 `is_cancelled()`，或 `await cancelled()`。
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        // notify_one 会在无等待者时保留一个许可，避免 cancel 与 await 之间的竞态丢通知。
+        self.notify.notify_one();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// 等待取消（已取消时立即返回）。
+    pub async fn cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let notified = self.notify.notified();
+            // 先创建 notified 再复查，避免 cancel 落在检查与 await 之间丢通知。
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// 是否为同一个令牌（在途表清理时避免误删同 id 的新请求）。
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cancelled, &other.cancelled)
+    }
+}
+
+/// 一次工具调用的上下文：取消令牌 + 本机文件系统授权 + 允许的连接标签范围。
+#[derive(Clone, Default)]
+pub struct CallContext {
+    pub cancel: CancelToken,
+    /// 是否显式授权访问任意本机路径（`--mcp-allow local-fs`）。
+    /// 即使为 true，本应用自身数据目录/审计日志仍由 app 侧路径策略拒绝。
+    pub local_fs_unrestricted: bool,
+    /// 允许访问的连接分组/标签（`--mcp-allow tag:<名称>`）；为空表示不按标签限制。
+    pub allowed_tags: Vec<String>,
+}
+
+/// 工具后端：把 MCP 工具调用转成实际命令（由 app 侧接入 EventBus/runtime/store）。
+///
+/// 授权（风险级别 / 工具白名单）已由 [`JshMcpServer`] 完成，后端只负责参数校验与执行。
+#[async_trait::async_trait]
+pub trait Backend: Send + Sync + 'static {
+    async fn call_tool(&self, tool: &str, args: &Value, ctx: &CallContext) -> Result<Value>;
+}
+
+/// 单个工具的完整定义（名称 / 说明 / 风险 / JSON Schema）。
+struct ToolSpec {
+    name: &'static str,
+    description: &'static str,
+    risk: ToolRisk,
+    schema: Value,
+}
+
+fn prop(kind: &str, description: &str) -> Value {
+    json!({ "type": kind, "description": description })
+}
+
+fn prop_default(kind: &str, description: &str, default: Value) -> Value {
+    json!({ "type": kind, "description": description, "default": default })
+}
+
+fn schema(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": true,
+    })
+}
+
+/// 全部工具定义。顺序即 GUI 与 tools/list 的展示顺序。
+///
+/// 能力与风险分级（默认只放行 ReadOnly）：
+/// - 连接 / 会话 / 终端 / 命令 / 文件 / 转发 / 传输 / 设置读取为 ReadOnly；
+/// - 增删改连接、连接/关闭/重连、写终端输入、文件写入、转发增删、设置更新为 Write；
+/// - 命令执行、删除连接/文件、服务端审计面修改为 Dangerous。
+fn tool_specs() -> Vec<ToolSpec> {
+    vec![
+        // ── 连接管理 ──
+        ToolSpec {
+            name: "list_profiles",
+            description: "列出所有已保存的连接配置（id/名称/协议/地址/用户名/分组）。",
+            risk: ToolRisk::ReadOnly,
+            schema: schema(json!({}), &[]),
+        },
+        ToolSpec {
+            name: "get_profile",
+            description: "按 id 读取单个连接配置的详情（不含密码/私钥明文）。",
+            risk: ToolRisk::ReadOnly,
+            schema: schema(json!({ "id": prop("string", "连接 id（数字字符串）") }), &["id"]),
+        },
+        ToolSpec {
+            name: "create_profile",
+            description: "新建连接。connection 字段与 GUI 新建连接表单一致（name/kind/host/port/username/password/authMethod...）；凭证写入凭证后端，不回显。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({
+                    "connection": {
+                        "type": "object",
+                        "description": "NewConnection 表单对象（camelCase）。kind: 0 SSH/1 RDP/2 VNC/3 Telnet/4 FTP/5 SMB/6 串口。",
+                        "additionalProperties": true,
+                    }
+                }),
+                &["connection"],
+            ),
+        },
+        ToolSpec {
+            name: "update_profile",
+            description: "编辑连接。password/keys 留空时保留原凭证；id 不变。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({
+                    "id": prop("string", "连接 id"),
+                    "connection": { "type": "object", "description": "同 create_profile 的 NewConnection 对象", "additionalProperties": true },
+                }),
+                &["id", "connection"],
+            ),
+        },
+        ToolSpec {
+            name: "delete_profile",
+            description: "删除连接配置及其凭证（不可恢复）。",
+            risk: ToolRisk::Dangerous,
+            schema: schema(json!({ "id": prop("string", "连接 id") }), &["id"]),
+        },
+        ToolSpec {
+            name: "connect_profile",
+            description: "按 id 发起连接（异步）。成功后用 list_sessions / read_terminal 查看。",
+            risk: ToolRisk::Write,
+            schema: schema(json!({ "id": prop("string", "连接 id") }), &["id"]),
+        },
+        ToolSpec {
+            name: "reconnect_session",
+            description: "原地重连：复用同一 sid，可省略 profileId/tabId（从当前会话推导）。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({
+                    "sid": prop("string", "会话 id"),
+                    "profileId": prop("string", "可选：连接 id（旧会话已不存在时使用）"),
+                    "tabId": prop("string", "可选：标签 id（旧会话已不存在时使用）"),
+                }),
+                &["sid"],
+            ),
+        },
+        ToolSpec {
+            name: "close_session",
+            description: "关闭会话（SSH 关闭前会按设置做服务端自动清理）。",
+            risk: ToolRisk::Write,
+            schema: schema(json!({ "sid": prop("string", "会话 id") }), &["sid"]),
+        },
+        // ── 会话与终端 ──
+        ToolSpec {
+            name: "list_sessions",
+            description: "列出当前会话（id/连接/名称/协议/状态/是否活动）。",
+            risk: ToolRisk::ReadOnly,
+            schema: schema(json!({}), &[]),
+        },
+        ToolSpec {
+            name: "read_terminal",
+            description: "读取终端纯文本快照（默认活动会话）。tail 只返回末尾 N 行，默认 200、上限 2000。",
+            risk: ToolRisk::ReadOnly,
+            schema: schema(
+                json!({
+                    "sid": prop("string", "可选：会话 id，缺省为当前活动会话"),
+                    "tail": prop_default("integer", "可选：只返回末尾 N 行（1–2000，默认 200）", json!(200)),
+                }),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "send_input",
+            description: "向终端写入原始输入（可含回车）。等同人工敲键盘，可能执行命令。",
+            risk: ToolRisk::Dangerous,
+            schema: schema(
+                json!({
+                    "sid": prop("string", "可选：会话 id，缺省为当前活动会话"),
+                    "data": prop("string", "要写入的原始数据（\\r 回车）"),
+                }),
+                &["data"],
+            ),
+        },
+        ToolSpec {
+            name: "run_command",
+            description: "在会话 shell 中执行一条命令并等待结束：唯一哨兵标记 + 超时 + 输出上限。交互式全屏程序（vim/top）不保证可用。",
+            risk: ToolRisk::Dangerous,
+            schema: schema(
+                json!({
+                    "sid": prop("string", "可选：会话 id，缺省为当前活动会话"),
+                    "command": prop("string", "要执行的命令行"),
+                    "timeoutMs": prop_default("integer", "超时毫秒（默认 30000，上限 120000）", json!(30000)),
+                    "maxOutputBytes": prop_default("integer", "输出上限字节（默认 65536，上限 262144）", json!(65536)),
+                }),
+                &["command"],
+            ),
+        },
+        ToolSpec {
+            name: "resize_terminal",
+            description: "调整终端尺寸（cols × rows）。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({
+                    "sid": prop("string", "会话 id"),
+                    "cols": prop("integer", "列数"),
+                    "rows": prop("integer", "行数"),
+                }),
+                &["sid", "cols", "rows"],
+            ),
+        },
+        // ── 文件 ──
+        ToolSpec {
+            name: "list_directory",
+            description: "列出目录。sid 指定会话时优先用该会话的 SFTP / SMB；无会话则读本机目录。path 缺省为 /。",
+            risk: ToolRisk::ReadOnly,
+            schema: schema(
+                json!({
+                    "path": prop_default("string", "目录路径", json!("/")),
+                    "sid": prop("string", "可选：会话 id（远程目录）"),
+                }),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "stat_path",
+            description: "读取文件/目录元信息（大小、是否目录）。",
+            risk: ToolRisk::ReadOnly,
+            schema: schema(
+                json!({
+                    "path": prop("string", "路径"),
+                    "sid": prop("string", "可选：会话 id"),
+                }),
+                &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "read_file",
+            description: "读取文本文件（默认上限 256 KB，最大 1 MB）。二进制文件返回明确错误。本机路径默认仅限工作根目录（JSH_MCP_LOCAL_ROOT 或进程当前目录），--mcp-allow local-fs 可放开；JokerShell 自身 data/ 与日志始终拒绝。",
+            risk: ToolRisk::ReadOnly,
+            schema: schema(
+                json!({
+                    "path": prop("string", "路径"),
+                    "sid": prop("string", "可选：会话 id（远程文件）"),
+                    "maxBytes": prop_default("integer", "读取上限字节（默认 262144，上限 1048576）", json!(262144)),
+                }),
+                &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "write_file",
+            description: "覆盖写入文本文件（创建或截断）。内容上限 1 MB。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({
+                    "path": prop("string", "路径"),
+                    "content": prop("string", "文件内容"),
+                    "sid": prop("string", "可选：会话 id（远程文件）"),
+                }),
+                &["path", "content"],
+            ),
+        },
+        ToolSpec {
+            name: "make_directory",
+            description: "新建目录（单层，父目录必须存在）。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({
+                    "path": prop("string", "目录路径"),
+                    "sid": prop("string", "可选：会话 id"),
+                }),
+                &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "rename_path",
+            description: "重命名/移动文件或目录。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({
+                    "from": prop("string", "原路径"),
+                    "to": prop("string", "新路径"),
+                    "sid": prop("string", "可选：会话 id"),
+                }),
+                &["from", "to"],
+            ),
+        },
+        ToolSpec {
+            name: "delete_path",
+            description: "删除文件；目录会递归删除（不可恢复）。",
+            risk: ToolRisk::Dangerous,
+            schema: schema(
+                json!({
+                    "path": prop("string", "路径"),
+                    "sid": prop("string", "可选：会话 id"),
+                }),
+                &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "upload_file",
+            description: "上传本地文件到远端目录并等待完成（SFTP 传输队列或 FTP 会话）。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({
+                    "sid": prop("string", "会话 id"),
+                    "localPath": prop("string", "本地文件路径"),
+                    "remoteDir": prop("string", "远端目标目录"),
+                }),
+                &["sid", "localPath", "remoteDir"],
+            ),
+        },
+        ToolSpec {
+            name: "download_file",
+            description: "下载远端文件到本地路径并等待完成（SFTP 传输队列或 FTP 会话）。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({
+                    "sid": prop("string", "会话 id"),
+                    "remotePath": prop("string", "远端文件路径"),
+                    "localPath": prop("string", "本地目标路径"),
+                }),
+                &["sid", "remotePath", "localPath"],
+            ),
+        },
+        ToolSpec {
+            name: "upload_compressed",
+            description: "压缩上传：本地打包 tar.gz → 上传 → 远端解压到目录。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({
+                    "sid": prop("string", "会话 id"),
+                    "localPath": prop("string", "本地文件或目录"),
+                    "remoteDir": prop("string", "远端目标目录"),
+                }),
+                &["sid", "localPath", "remoteDir"],
+            ),
+        },
+        ToolSpec {
+            name: "download_compressed",
+            description: "压缩下载：远端打包 tar.gz → 下载 → 本地解压。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({
+                    "sid": prop("string", "会话 id"),
+                    "remotePath": prop("string", "远端文件或目录"),
+                    "localDir": prop("string", "本地目标目录"),
+                }),
+                &["sid", "remotePath", "localDir"],
+            ),
+        },
+        // ── 端口转发 ──
+        ToolSpec {
+            name: "list_forwards",
+            description: "列出某会话的活跃端口转发。",
+            risk: ToolRisk::ReadOnly,
+            schema: schema(json!({ "sid": prop("string", "会话 id") }), &["sid"]),
+        },
+        ToolSpec {
+            name: "add_forward",
+            description: "新增端口转发。kind: L 本地 / R 远程 / D 动态(SOCKS5)。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({
+                    "sid": prop("string", "会话 id"),
+                    "kind": prop("string", "L | R | D（也接受 0/1/2）"),
+                    "listen": prop("string", "监听地址，如 127.0.0.1:8080"),
+                    "target": prop("string", "目标地址，如 10.0.0.5:80（D 可留空）"),
+                }),
+                &["sid", "kind", "listen"],
+            ),
+        },
+        ToolSpec {
+            name: "remove_forward",
+            description: "移除端口转发。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({
+                    "sid": prop("string", "会话 id"),
+                    "forwardId": prop("integer", "转发 id（list_forwards 返回）"),
+                }),
+                &["sid", "forwardId"],
+            ),
+        },
+        // ── 传输队列 ──
+        ToolSpec {
+            name: "list_transfers",
+            description: "列出在途传输任务（会话/方向/源/目标/进度）。",
+            risk: ToolRisk::ReadOnly,
+            schema: schema(json!({}), &[]),
+        },
+        ToolSpec {
+            name: "cancel_transfer",
+            description: "取消一个在途传输任务。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({ "transferId": prop("integer", "传输任务 id（list_transfers 返回）") }),
+                &["transferId"],
+            ),
+        },
+        // ── 设置（安全子集）──
+        ToolSpec {
+            name: "get_settings",
+            description: "读取设置的安全子集（终端/外观/日志开关；不含 AI key、MCP env、凭证）。",
+            risk: ToolRisk::ReadOnly,
+            schema: schema(json!({}), &[]),
+        },
+        ToolSpec {
+            name: "update_settings",
+            description: "更新安全设置子集：terminal / accent / background / uiScale / uiFontSize / uiDensity。不接受 AI key、凭证、保险库、日志与清理开关。",
+            risk: ToolRisk::Write,
+            schema: schema(
+                json!({
+                    "patch": {
+                        "type": "object",
+                        "description": "AppSettings 的安全子集补丁（camelCase）",
+                        "additionalProperties": true,
+                    }
+                }),
+                &["patch"],
+            ),
+        },
+        // ── 服务端修改（最高授权）──
+        ToolSpec {
+            name: "smb_restricted_admin_status",
+            description: "查询目标 Windows 的 RDP 受限管理员开关（只读注册表）。",
+            risk: ToolRisk::ReadOnly,
+            schema: schema(json!({ "sid": prop("string", "SMB 会话 id") }), &["sid"]),
+        },
+        ToolSpec {
+            name: "smb_enable_restricted_admin",
+            description: "直接写目标注册表启用受限管理员（DisableRestrictedAdmin=0，写后回读）。",
+            risk: ToolRisk::Dangerous,
+            schema: schema(json!({ "sid": prop("string", "SMB 会话 id") }), &["sid"]),
+        },
+        ToolSpec {
+            name: "ssh_server_audit_status",
+            description: "查询目标 SSH 登录审计面（uid/sudo/pam_lastlog/auditd）。",
+            risk: ToolRisk::ReadOnly,
+            schema: schema(json!({ "sid": prop("string", "SSH 会话 id") }), &["sid"]),
+        },
+        ToolSpec {
+            name: "ssh_server_modify",
+            description: "修改目标 SSH 登录审计面并回读验证：disable_lastlog / audit_exclude_self / restore。",
+            risk: ToolRisk::Dangerous,
+            schema: schema(
+                json!({
+                    "sid": prop("string", "SSH 会话 id"),
+                    "action": prop("string", "disable_lastlog | audit_exclude_self | restore"),
+                }),
+                &["sid", "action"],
+            ),
+        },
+        ToolSpec {
+            name: "cleanup_session",
+            description: "清理会话痕迹：本机审计日志行（purgeAudit，默认 true）与服务端登录记录（server，默认 false，沿用清理设置）。",
+            risk: ToolRisk::Dangerous,
+            schema: schema(
+                json!({
+                    "sid": prop("string", "会话 id"),
+                    "purgeAudit": prop_default("boolean", "删除该会话写入的本机审计日志行", json!(true)),
+                    "server": prop_default("boolean", "对目标执行服务端登录记录清理（需清理设置开启）", json!(false)),
+                }),
+                &["sid"],
+            ),
+        },
+    ]
+}
+
+/// 对外公开的工具目录（名称 / 说明 / 风险级），供 `mcp_server_info` 与文档生成使用。
+pub fn tool_catalog() -> Vec<ToolDescriptor> {
+    tool_specs()
+        .into_iter()
+        .map(|s| ToolDescriptor {
+            name: s.name.to_string(),
+            description: s.description.to_string(),
+            risk: s.risk,
+        })
+        .collect()
+}
+
+fn tools_json() -> Vec<Value> {
+    tool_specs()
+        .into_iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "description": s.description,
+                "inputSchema": s.schema,
+            })
+        })
+        .collect()
+}
+
+fn find_spec(name: &str) -> Option<ToolSpec> {
+    tool_specs().into_iter().find(|s| s.name == name)
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// 审计摘要：只写元信息（路径/字节数/会话/退出码），绝不写文件内容、终端文本或参数。
+fn audit_summary(name: &str, result: &Result<Value>) -> String {
+    let Ok(v) = result else {
+        return format!("error: {}", result.as_ref().unwrap_err());
+    };
+    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let meta = match name {
+        "read_file" => Some(format!("path={} bytes={}", s("path"), n("size"))),
+        "write_file" => Some(format!("path={} bytes={}", s("path"), n("bytes"))),
+        "read_terminal" => Some(format!(
+            "session={} lines={}",
+            s("sessionId"),
+            n("totalLines")
+        )),
+        "run_command" => Some(format!(
+            "session={} exit={} timedOut={}",
+            s("sessionId"),
+            v.get("exitCode")
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| "null".into()),
+            v.get("timedOut").and_then(Value::as_bool).unwrap_or(false)
+        )),
+        "list_directory" => Some(format!(
+            "path={} entries={}",
+            s("path"),
+            v.get("entries")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0)
+        )),
+        "list_profiles" | "list_sessions" | "list_transfers" | "list_forwards" => Some(format!(
+            "items={}",
+            v.as_array().map(|a| a.len()).unwrap_or(0)
+        )),
+        "upload_file" | "download_file" | "upload_compressed" | "download_compressed" => {
+            Some(format!("transfer={} state={}", s("transferId"), s("state")))
+        }
+        _ => None,
+    };
+    match meta {
+        Some(m) => format!("ok: {m}"),
+        None => format!("ok: {}", truncate_chars(&v.to_string(), 120)),
+    }
+}
+
+/// 审计关联的会话：只看显式的会话参数，不猜测。
+fn session_hint(args: &Value) -> Option<String> {
+    ["sid", "sessionId", "session"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 未授权时的可行动错误：说明缺哪一级、如何开启。
+fn auth_error(name: &str, risk: ToolRisk) -> DomainError {
+    let level = match risk {
+        ToolRisk::ReadOnly => "read",
+        ToolRisk::Write => "write",
+        ToolRisk::Dangerous => "dangerous",
+    };
+    DomainError::user(format!(
+        "工具 {name}（风险 {risk:?}）未获授权：需要 {level} 级授权。\
+         启动 --mcp-server 时加 `--mcp-allow {level}`（或 `--mcp-allow tool:{name}`）后重启；\
+         默认策略只放行只读工具。"
+    ))
+}
+
+/// MCP 服务端门面。
+pub struct JshMcpServer {
+    backend: Arc<dyn Backend>,
+    policy: std::sync::RwLock<ToolPolicy>,
+    audit: std::sync::Mutex<crate::AuditLog>,
+    /// 允许访问的连接分组/标签（为空表示不限制）。
+    allowed_tags: std::sync::RwLock<Vec<String>>,
+    /// 在途请求：规范化 id → 取消令牌。`notifications/cancelled` 据此中断。
+    inflight: std::sync::Mutex<HashMap<String, CancelToken>>,
+    /// 取消通知先于请求登记到达时的暂存（请求登记后立即消费）。
+    early_cancelled: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl JshMcpServer {
+    pub fn new(backend: Arc<dyn Backend>) -> Self {
+        Self {
+            backend,
+            policy: std::sync::RwLock::new(ToolPolicy::new()),
+            audit: std::sync::Mutex::new(crate::AuditLog::new()),
+            allowed_tags: std::sync::RwLock::new(Vec::new()),
+            inflight: std::sync::Mutex::new(HashMap::new()),
+            early_cancelled: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// 预先批准某工具（启动参数 `--mcp-allow tool:<名称>`）。
+    pub fn grant(&self, tool: &str) {
+        self.policy.write().unwrap().grant(tool);
+    }
+
+    /// 预先批准某风险级别（启动参数 `--mcp-allow write/dangerous`）。
+    pub fn grant_risk(&self, risk: ToolRisk) {
+        self.policy.write().unwrap().grant_risk(risk);
+    }
+
+    /// 显式授权本机文件系统访问（启动参数 `--mcp-allow local-fs`）。
+    /// 应用自身数据目录/审计日志仍由 app 侧路径策略拒绝。
+    pub fn grant_local_fs(&self) {
+        self.policy.write().unwrap().grant_scope("local-fs");
+    }
+
+    /// 本机文件系统访问是否已显式授权。
+    pub fn local_fs_unrestricted(&self) -> bool {
+        self.policy.read().unwrap().scope_granted("local-fs")
+    }
+
+    /// 限制 MCP 服务端只能访问指定分组/标签的连接（`--mcp-allow tag:<名称>`）。
+    /// 可多次调用以允许多个标签；不调用则默认不按标签限制。
+    pub fn grant_tag(&self, tag: &str) {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        {
+            let mut tags = self.allowed_tags.write().unwrap();
+            if !tags.iter().any(|t| t.eq_ignore_ascii_case(trimmed)) {
+                tags.push(trimmed.to_string());
+            }
+        }
+        self.policy
+            .write()
+            .unwrap()
+            .grant_scope(&format!("tag:{trimmed}"));
+    }
+
+    /// 当前允许的连接分组/标签快照（空 = 不限制）。
+    pub fn allowed_tags(&self) -> Vec<String> {
+        self.allowed_tags.read().unwrap().clone()
+    }
+
+    /// 当前授权摘要。
+    pub fn policy_summary(&self) -> crate::PolicySummary {
+        self.policy.read().unwrap().summary()
+    }
+
+    /// 审计落盘文件（MCP 模式无 GUI，落盘是主要出口）。返回设置后的路径。
+    pub fn set_audit_file(
+        &self,
+        path: impl Into<std::path::PathBuf>,
+    ) -> std::io::Result<std::path::PathBuf> {
+        let path = path.into();
+        self.audit.lock().unwrap().set_file(path.clone())?;
+        Ok(path)
+    }
+
+    /// 当前审计文件路径（未设置时为 None）。
+    pub fn audit_file(&self) -> Option<std::path::PathBuf> {
+        self.audit.lock().unwrap().file().map(|p| p.to_path_buf())
+    }
+
+    /// 审计记录（最近调用，供 UI/日志查看）。
+    pub fn audit_entries(&self) -> Vec<crate::AuditEntry> {
+        self.audit.lock().unwrap().entries().to_vec()
+    }
+
+    /// 记录非工具调用的服务端事件（启动授权等）到同一审计出口。
+    pub fn record_audit(&self, tool: &str, decision: AuthDecision, summary: &str) {
+        self.audit.lock().unwrap().record(tool, decision, summary);
+    }
+
+    async fn call(&self, name: &str, args: &Value, ctx: &CallContext) -> Result<Value> {
+        let Some(spec) = find_spec(name) else {
+            return Err(DomainError::user(format!(
+                "未知工具: {name}（用 tools/list 查看可用工具）"
+            )));
+        };
+        let descriptor = ToolDescriptor {
+            name: spec.name.to_string(),
+            description: spec.description.to_string(),
+            risk: spec.risk,
+        };
+        let decision = self.policy.read().unwrap().decide(&descriptor);
+        let result = match decision {
+            AuthDecision::Allowed => self.backend.call_tool(name, args, ctx).await,
+            AuthDecision::RequiresConfirmation => Err(auth_error(name, spec.risk)),
+            AuthDecision::Denied => Err(DomainError::user(format!("工具 {name} 被当前策略拒绝"))),
+        };
+        let summary = audit_summary(name, &result);
+        self.audit.lock().unwrap().record_with_session(
+            name,
+            decision,
+            &summary,
+            session_hint(args).as_deref(),
+        );
+        result
+    }
+
+    /// 供集成自检使用的单条 JSON-RPC 请求入口（与 stdio 传输共用同一 `handle`）。
+    /// 不用于生产调用路径，仅暴露给无 UI 自检以覆盖协议分发。
+    #[doc(hidden)]
+    pub async fn handle_line(&self, line: &str) -> Option<Value> {
+        self.handle(line).await
+    }
+
+    /// 处理一条 JSON-RPC 消息（可能是单个对象，也可能是批量数组），
+    /// 返回响应；纯通知（或全通知批次）返回 None。
+    async fn handle(&self, line: &str) -> Option<Value> {
+        let req: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => {
+                // JSON-RPC 2.0：解析错误必须回复 -32700（即使原消息可能是通知）。
+                return Some(rpc_error(Value::Null, -32700, "Parse error"));
+            }
+        };
+        // JSON-RPC 2.0 批量请求：数组逐项处理，通知不产生响应。
+        // 已知限制：同一批内按顺序处理（合法但不并发）；跨批次的请求由
+        // run_stdio 各自 spawn，互不阻塞。批内若同时含长调用与针对它的
+        // cancelled 通知，取消要等长调用结束才被处理。
+        if let Some(items) = req.as_array() {
+            if items.is_empty() {
+                return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
+            }
+            let mut responses = Vec::new();
+            for item in items.clone() {
+                if let Some(r) = self.handle_value(item).await {
+                    responses.push(r);
+                }
+            }
+            return if responses.is_empty() {
+                None
+            } else {
+                Some(Value::Array(responses))
+            };
+        }
+        self.handle_value(req).await
+    }
+
+    /// 处理单个 JSON-RPC 消息（对象）。
+    async fn handle_value(&self, req: Value) -> Option<Value> {
+        if !req.is_object() {
+            // 批量数组里的非对象元素：id 未知，按规范回 null id 的 -32600。
+            return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
+        }
+        let id = req.get("id").cloned();
+        let method = match req.get("method").and_then(Value::as_str) {
+            Some(m) => m.to_string(),
+            None => {
+                // 缺少 method：返回 -32600 Invalid Request，不能静默丢弃导致客户端挂起。
+                return Some(rpc_error(
+                    id.unwrap_or(Value::Null),
+                    -32600,
+                    "Invalid Request",
+                ));
+            }
+        };
+        let params = req.get("params").cloned().unwrap_or(json!({}));
+
+        // 通知没有 id：取消通知作用到在途请求，其余通知静默处理。
+        if id.is_none() {
+            if method == "notifications/cancelled" {
+                if let Some(rid) = params.get("requestId") {
+                    self.cancel_inflight(rid);
+                }
+            }
+            return None;
+        }
+        let id = id.unwrap_or(Value::Null);
+
+        match method.as_str() {
+            "initialize" => {
+                let Some(version) = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                else {
+                    return Some(rpc_error(
+                        id,
+                        -32602,
+                        "Invalid params: initialize 需要 protocolVersion",
+                    ));
+                };
+                Some(rpc_result(
+                    id,
+                    json!({
+                        "protocolVersion": negotiate_protocol_version(version),
+                        "capabilities": {"tools": {"listChanged": false}},
+                        "serverInfo": {"name": "jokershell", "version": env!("CARGO_PKG_VERSION")},
+                        "instructions": "JokerShell MCP 服务端：连接管理、会话/终端、命令执行、文件读写与传输、端口转发、传输队列、设置子集、服务端修改。默认只放行只读工具；写/危险工具需启动时 --mcp-allow 授权。本机文件工具默认仅限工作根目录，且任何授权级别都不能读取 JokerShell 自身 data/ 与审计日志。",
+                    }),
+                ))
+            }
+            "ping" => Some(rpc_result(id, json!({}))),
+            "tools/list" => Some(rpc_result(id, json!({"tools": tools_json()}))),
+            "tools/call" => {
+                let Some(name) = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(rpc_error(
+                        id,
+                        -32602,
+                        "Invalid params: tools/call 需要非空 name",
+                    ));
+                };
+                let arguments = match params.get("arguments") {
+                    Some(v) if v.is_object() => v.clone(),
+                    None => json!({}),
+                    Some(_) => {
+                        return Some(rpc_error(
+                            id,
+                            -32602,
+                            "Invalid params: arguments 必须是对象",
+                        ))
+                    }
+                };
+                if let Some(missing) = missing_required_args(name, &arguments) {
+                    return Some(rpc_error(
+                        id,
+                        -32602,
+                        format!("Invalid params: 缺少参数 {missing}"),
+                    ));
+                }
+                let token = CancelToken::new();
+                let key = id_key(&id);
+                {
+                    // 与 cancel_inflight 使用相同的锁顺序（inflight → early），
+                    // 保证「取消先到」不会丢：登记时补查一次暂存的取消。
+                    let mut map = self.inflight.lock().unwrap();
+                    map.insert(key.clone(), token.clone());
+                    if self.early_cancelled.lock().unwrap().remove(&key) {
+                        token.cancel();
+                    }
+                }
+                let ctx = CallContext {
+                    cancel: token.clone(),
+                    local_fs_unrestricted: self.local_fs_unrestricted(),
+                    allowed_tags: self.allowed_tags(),
+                };
+                let outcome = self.call(name, &arguments, &ctx).await;
+                self.finish_inflight(&key, &token);
+                let payload = match outcome {
+                    Ok(value) => json!({
+                        "content": [{"type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default()}],
+                        "isError": false,
+                    }),
+                    Err(e) => json!({
+                        "content": [{"type": "text", "text": e.to_string()}],
+                        "isError": true,
+                    }),
+                };
+                Some(rpc_result(id, payload))
+            }
+            other => Some(rpc_error(id, -32601, format!("Method not found: {other}"))),
+        }
+    }
+
+    /// 取消在途请求（`notifications/cancelled` 的 requestId 与请求 id 同型）。
+    fn cancel_inflight(&self, request_id: &Value) {
+        let key = id_key(request_id);
+        // 持锁完成「查在途 → 否则记入暂存」：读循环与 tools/call 任务并发，
+        // 只做一次无锁查询会漏掉尚未登记的请求。
+        let map = self.inflight.lock().unwrap();
+        if let Some(token) = map.get(&key) {
+            token.cancel();
+            return;
+        }
+        let mut early = self.early_cancelled.lock().unwrap();
+        // 有界：恶意客户端可以发送大量无对应请求的取消通知。
+        if early.len() >= 64 {
+            early.clear();
+        }
+        early.insert(key);
+    }
+
+    /// 请求结束后清理在途表；只在仍是同一个令牌时删除，避免误删复用同 id 的新请求。
+    fn finish_inflight(&self, key: &str, token: &CancelToken) {
+        let mut map = self.inflight.lock().unwrap();
+        if map.get(key).map(|t| t.same(token)).unwrap_or(false) {
+            map.remove(key);
+        }
+    }
+
+    /// 以 stdio 传输运行 MCP 服务端（阻塞直到客户端关闭 stdin）。
+    ///
+    /// stdio 没有 token 鉴权：不要在此处打印或校验任何“会话密钥”。
+    pub async fn run_stdio(self: Arc<Self>) -> Result<()> {
+        tracing::info!("JokerShell MCP 服务端已启动（stdio）");
+        self.run_transport(tokio::io::stdin(), tokio::io::stdout())
+            .await
+    }
+
+    /// 在任意读写流上运行 MCP 传输（stdio 与协议级单测共用）。
+    ///
+    /// 读取循环只负责分发：每条消息一个独立 task，长调用不会阻塞 ping 或
+    /// notifications/cancelled；所有响应经单条 mpsc 通道交由 writer task
+    /// 串行写出，避免并发响应字节交错。
+    async fn run_transport<R, W>(self: Arc<Self>, input: R, output: W) -> Result<()>
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let (tx, mut rx) = mpsc::channel::<String>(64);
+        let writer = tokio::spawn(async move {
+            let mut out = output;
+            while let Some(encoded) = rx.recv().await {
+                if out.write_all(encoded.as_bytes()).await.is_err()
+                    || out.write_all(b"\n").await.is_err()
+                    || out.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut reader = BufReader::new(input);
+        let mut line = String::new();
+        let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .await
+                .map_err(|e| DomainError::protocol("mcp", format!("读取请求失败: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let request = line.trim().to_string();
+            let server = self.clone();
+            let tx = tx.clone();
+            // 已完成的请求句柄不能永久累积（长驻服务端会无限增长）。
+            tasks.retain(|t| !t.is_finished());
+            tasks.push(tokio::spawn(async move {
+                if let Some(response) = server.handle(&request).await {
+                    if let Ok(encoded) = serde_json::to_string(&response) {
+                        let _ = tx.send(encoded).await;
+                    }
+                }
+            }));
+        }
+        // 客户端关闭输入即会话结束：中断未完成的调用，避免挂住进程。
+        for task in &tasks {
+            task.abort();
+        }
+        drop(tx);
+        let _ = writer.await;
+        Ok(())
+    }
+}
+
+/// JSON-RPC 成功响应。
+fn rpc_result(id: Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+/// JSON-RPC 错误响应。
+fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.into()}})
+}
+
+/// 请求 id 的规范化键：数字 7 与字符串 "7" 是不同请求，不能互相取消。
+fn id_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_else(|_| "null".to_string())
+}
+
+/// 按工具 schema 的 required 列表检查参数，返回第一个缺失项。
+fn missing_required_args(name: &str, args: &Value) -> Option<String> {
+    let spec = find_spec(name)?;
+    let required = spec.schema.get("required")?.as_array()?.clone();
+    required
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|k| args.get(*k).is_none())
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct RecordingBackend {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for RecordingBackend {
+        async fn call_tool(&self, tool: &str, args: &Value, _ctx: &CallContext) -> Result<Value> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((tool.to_string(), args.clone()));
+            match tool {
+                "read_file" => Ok(json!({
+                    "path": args.get("path").and_then(Value::as_str).unwrap_or(""),
+                    "size": 7,
+                    "content": "secret-content",
+                })),
+                "read_terminal" => Ok(json!({
+                    "sessionId": args.get("sid").and_then(Value::as_str).unwrap_or("active"),
+                    "text": "中".repeat(200),
+                    "totalLines": 200,
+                })),
+                _ => Ok(json!({"ok": true})),
+            }
+        }
+    }
+
+    fn server_with(backend: Arc<RecordingBackend>) -> JshMcpServer {
+        JshMcpServer::new(backend)
+    }
+
+    fn server() -> JshMcpServer {
+        server_with(Arc::new(RecordingBackend::default()))
+    }
+
+    #[test]
+    fn catalog_covers_core_capabilities_and_has_unique_names() {
+        let cat = tool_catalog();
+        let names: std::collections::HashSet<_> = cat.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names.len(), cat.len(), "工具名不得重复");
+        for name in [
+            "list_profiles",
+            "create_profile",
+            "connect_profile",
+            "read_terminal",
+            "run_command",
+            "read_file",
+            "upload_file",
+            "add_forward",
+            "update_settings",
+            "ssh_server_modify",
+        ] {
+            assert!(names.contains(name), "缺少工具 {name}");
+        }
+    }
+
+    #[test]
+    fn catalog_risk_levels_are_explicit() {
+        let cat = tool_catalog();
+        let risk = |n: &str| cat.iter().find(|t| t.name == n).map(|t| t.risk);
+        assert_eq!(risk("list_profiles"), Some(ToolRisk::ReadOnly));
+        assert_eq!(risk("connect_profile"), Some(ToolRisk::Write));
+        assert_eq!(risk("run_command"), Some(ToolRisk::Dangerous));
+        assert_eq!(risk("write_file"), Some(ToolRisk::Write));
+        assert_eq!(risk("delete_path"), Some(ToolRisk::Dangerous));
+        assert_eq!(risk("ssh_server_modify"), Some(ToolRisk::Dangerous));
+    }
+
+    #[tokio::test]
+    async fn default_policy_allows_readonly_and_denies_write_with_hint() {
+        let srv = server();
+        let read = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_profiles","arguments":{}}}"#)
+            .await
+            .unwrap();
+        assert_eq!(read["result"]["isError"], false);
+
+        let write = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"close_session","arguments":{"sid":"1"}}}"#)
+            .await
+            .unwrap();
+        assert_eq!(write["result"]["isError"], true);
+        let msg = write["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("--mcp-allow write"), "应给出授权提示: {msg}");
+    }
+
+    #[tokio::test]
+    async fn risk_grants_unlock_matching_tools_only() {
+        let srv = server();
+        srv.grant_risk(ToolRisk::Write);
+        let write = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"close_session","arguments":{"sid":"1"}}}"#)
+            .await
+            .unwrap();
+        assert_eq!(write["result"]["isError"], false, "{write}");
+
+        // Write 授权不放行 Dangerous。
+        let dangerous = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"echo hi"}}}"#)
+            .await
+            .unwrap();
+        assert_eq!(dangerous["result"]["isError"], true);
+        assert!(dangerous["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("--mcp-allow dangerous"));
+
+        srv.grant_risk(ToolRisk::Dangerous);
+        let dangerous = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"echo hi"}}}"#)
+            .await
+            .unwrap();
+        assert_eq!(dangerous["result"]["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn per_tool_grant_works() {
+        let srv = server();
+        srv.grant("write_file");
+        let ok = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/tmp/a","content":"x"}}}"#)
+            .await
+            .unwrap();
+        assert_eq!(ok["result"]["isError"], false);
+        let denied = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_path","arguments":{"path":"/tmp/a"}}}"#)
+            .await
+            .unwrap();
+        assert_eq!(denied["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn policy_summary_reflects_grants() {
+        let srv = server();
+        assert_eq!(srv.policy_summary(), crate::PolicySummary::default());
+        srv.grant_risk(ToolRisk::Write);
+        srv.grant("delete_path");
+        let s = srv.policy_summary();
+        assert_eq!(s.granted_risks, vec!["Write".to_string()]);
+        assert_eq!(s.granted_tools, vec!["delete_path".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn read_terminal_forwards_sid_and_tail() {
+        let backend = Arc::new(RecordingBackend::default());
+        let srv = server_with(backend.clone());
+        let resp = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_terminal","arguments":{"sid":"42","tail":5}}}"#)
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+        let calls = backend.calls.lock().unwrap();
+        assert_eq!(calls[0].0, "read_terminal");
+        assert_eq!(calls[0].1["sid"], "42");
+        assert_eq!(calls[0].1["tail"], 5);
+    }
+
+    #[tokio::test]
+    async fn audit_summary_never_leaks_file_content() {
+        let srv = server();
+        let resp = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/tmp/secret"}}}"#)
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+        let entries = srv.audit_entries();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].result.contains("path=/tmp/secret"));
+        assert!(!entries[0].result.contains("secret-content"));
+        assert!(!entries[0].timestamp.is_empty());
+    }
+
+    #[tokio::test]
+    async fn audit_file_is_jsonl_without_args() {
+        let dir = std::env::temp_dir().join(format!("jsh-mcp-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("logs").join("mcp-audit.log");
+        let srv = server();
+        srv.set_audit_file(&path).unwrap();
+        srv.handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_terminal","arguments":{"sid":"7","tail":3}}}"#)
+            .await
+            .unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"tool\":\"read_terminal\""));
+        assert!(raw.contains("\"session\":\"7\""));
+        assert!(!raw.contains("tail"), "不得记录参数: {raw}");
+        for line in raw.lines() {
+            let v: Value = serde_json::from_str(line).expect("审计文件必须是 JSON Lines");
+            assert!(v.get("ts").is_some());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stdio_has_no_token_gate() {
+        // 诚实化：tools/call 不需要任何 token 参数，只读工具直接可用。
+        let srv = server();
+        let resp = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}"#)
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_is_actionable_error() {
+        let srv = server();
+        let resp = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#)
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("tools/list"));
+    }
+
+    #[tokio::test]
+    async fn malformed_json_returns_parse_error() {
+        let resp = server().handle_line("not json").await.unwrap();
+        assert_eq!(resp["error"]["code"], -32700);
+        assert_eq!(resp["id"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn missing_method_returns_invalid_request() {
+        let resp = server().handle_line("{}").await.unwrap();
+        assert_eq!(resp["error"]["code"], -32600);
+    }
+
+    #[tokio::test]
+    async fn ping_still_works() {
+        let resp = server()
+            .handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}")
+            .await
+            .unwrap();
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["result"], json!({}));
+    }
+
+    #[test]
+    fn truncate_chars_is_safe() {
+        assert_eq!(truncate_chars(&"中".repeat(10), 3), "中".repeat(3));
+        assert_eq!(truncate_chars("abc", 10), "abc");
+    }
+
+    #[tokio::test]
+    async fn initialize_negotiates_protocol_version() {
+        let srv = server();
+        let same = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#)
+            .await
+            .unwrap();
+        assert_eq!(same["result"]["protocolVersion"], "2024-11-05");
+        // 不支持的版本：降级为服务端最新支持版本，而不是原样回显。
+        let unknown = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            unknown["result"]["protocolVersion"],
+            SUPPORTED_PROTOCOL_VERSIONS[0]
+        );
+        // 缺少 protocolVersion：-32602。
+        let missing = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}"#)
+            .await
+            .unwrap();
+        assert_eq!(missing["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn invalid_params_return_minus_32602() {
+        let srv = server();
+        for request in [
+            // tools/call 缺 name
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#,
+            // run_command 缺必填 command
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_command","arguments":{}}}"#,
+            // arguments 不是对象
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":"x"}}"#,
+            // read_file 缺必填 path
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_file","arguments":{}}}"#,
+        ] {
+            let resp = srv.handle_line(request).await.unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "{request} → {resp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_requests_follow_jsonrpc() {
+        let srv = server();
+        let resp = srv
+            .handle_line(
+                r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},5]"#,
+            )
+            .await
+            .unwrap();
+        let arr = resp.as_array().expect("批量响应应为数组");
+        assert_eq!(arr.len(), 2, "通知不应产生响应: {resp}");
+        assert_eq!(arr[0]["id"], 1);
+        assert_eq!(arr[1]["error"]["code"], -32600);
+        // 全通知批次：无响应。
+        assert!(srv
+            .handle_line(r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#)
+            .await
+            .is_none());
+        // 空批次：按规范回单个 -32600 错误对象（不是空数组）。
+        let empty = srv.handle_line("[]").await.unwrap();
+        assert!(empty.is_object());
+        assert_eq!(empty["error"]["code"], -32600);
+    }
+
+    #[tokio::test]
+    async fn policy_summary_includes_local_fs_scope() {
+        let srv = server();
+        assert!(!srv.local_fs_unrestricted());
+        assert!(srv.policy_summary().granted_scopes.is_empty());
+        srv.grant_local_fs();
+        assert!(srv.local_fs_unrestricted());
+        assert_eq!(
+            srv.policy_summary().granted_scopes,
+            vec!["local-fs".to_string()]
+        );
+    }
+
+    /// 模拟长调用：通知已开始后一直等到取消令牌被置位。
+    struct SlowBackend {
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for SlowBackend {
+        async fn call_tool(&self, _tool: &str, _args: &Value, ctx: &CallContext) -> Result<Value> {
+            self.started.notify_one();
+            ctx.cancel.cancelled().await;
+            Err(DomainError::user("已取消"))
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_runs_requests_concurrently_and_cancels() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let srv = Arc::new(JshMcpServer::new(Arc::new(SlowBackend {
+            started: started.clone(),
+        })));
+        srv.grant_risk(ToolRisk::Dangerous);
+
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let runner = tokio::spawn({
+            let srv = srv.clone();
+            async move { srv.run_transport(server_in, server_out).await }
+        });
+
+        client_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_command\",\"arguments\":{\"command\":\"sleep 60\"}}}\n",
+            )
+            .await
+            .unwrap();
+        // 等后端真正开始执行，确保 id=7 已登记在途。
+        started.notified().await;
+        // 长调用期间 ping 必须照常返回（旧实现串行 read→handle，这里读不到）。
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        // 取消 id=7。
+        client_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}\n",
+            )
+            .await
+            .unwrap();
+
+        let mut reader = BufReader::new(client_out);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let mut line = String::new();
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("读取响应超时")
+            .unwrap();
+            if n == 0 {
+                break;
+            }
+            let v: Value = serde_json::from_str(line.trim()).unwrap();
+            ids.push(v["id"].clone());
+        }
+        assert!(
+            ids.contains(&json!(8)),
+            "长调用期间 ping 必须能返回: {ids:?}"
+        );
+        assert!(ids.contains(&json!(7)), "取消后应返回 id=7 的结果: {ids:?}");
+
+        drop(client_in);
+        runner.await.unwrap().unwrap();
+    }
+}

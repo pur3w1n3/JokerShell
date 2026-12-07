@@ -1,0 +1,101 @@
+# JokerShell fork (vendor/dcerpc): 基于 dcerpc 0.2.11，新增 MS-RRP 写路径
+# （BaseRegSetValue opnum 22，双 NDR 编码容错：ref 指针无 referent / unique 指针带 referent），
+# 供 jsh-smb 的服务端修改（受限管理员开关 DisableRestrictedAdmin）使用。
+[package]
+edition = "2021"
+rust-version = "1.74"
+name = "dcerpc"
+version = "0.2.11"
+authors = ["zevs"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "JokerShell fork of dcerpc 0.2.11 (+ MS-RRP BaseRegSetValue write path)"
+homepage = "https://github.com/icedracon/dcerpc"
+documentation = "https://docs.rs/dcerpc"
+readme = "README.md"
+keywords = [
+    "dcerpc",
+    "msrpc",
+    "ndr",
+    "samr",
+    "windows",
+]
+categories = [
+    "network-programming",
+    "parser-implementations",
+    "os::windows-apis",
+    "authentication",
+]
+license = "MIT"
+repository = "https://github.com/icedracon/dcerpc"
+
+[badges.maintenance]
+status = "actively-developed"
+
+[lib]
+name = "dcerpc"
+path = "src/lib.rs"
+
+[[example]]
+name = "wmi_probe"
+path = "examples/wmi_probe.rs"
+
+[dependencies.aes]
+version = "0.8"
+
+[dependencies.des]
+version = "0.8"
+
+[dependencies.hex]
+version = "0.4"
+
+[dependencies.hmac]
+version = "0.12"
+
+[dependencies.md-5]
+version = "0.10"
+
+[dependencies.ms-ndr]
+version = "=0.1.2"
+
+[dependencies.ntlmssp]
+version = "0.1"
+
+[dependencies.sha2]
+version = "0.10"
+
+[dependencies.smb2-client]
+version = "0.2"
+
+[dependencies.thiserror]
+version = "2"
+
+[dependencies.tokio]
+version = "1"
+features = [
+    "net",
+    "io-util",
+    "time",
+]
+
+[dependencies.tracing]
+version = "0.1"
+
+[dependencies.windows-sddl]
+version = "0.1"
+
+[dev-dependencies.tokio]
+version = "1"
+features = [
+    "net",
+    "io-util",
+    "time",
+    "rt",
+    "macros",
+]
+
+[workspace]

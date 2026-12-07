@@ -1,0 +1,32 @@
+target/
+**/*.rs.bk
+*.pdb
+.DS_Store
+
+# frontend
+ui/node_modules/
+ui/dist/
+node_modules/
+
+# visual check artifacts
+target/*.ppm
+target/*_ui.png
+_smoke_out.txt
+_smoke_err.txt
+
+# 本地 smoke / 测试遗留（scripts/smoke.ps1 使用下划线前缀）
+smoke_out.txt
+smoke_err.txt
+upload_test.txt
+
+# 本地 release 输出（CI 会构建并发布到 GitHub Release，二进制不入库）
+/dist/
+
+# 研究用媒体样本（可由 ffmpeg 重新生成，不入库）
+scripts/research/clips/
+
+# CI / 发布脚本生成物
+/staging/
+
+# 本地测试环境记录（含凭证，绝不入库）
+tests/TEST-ENV.local.md

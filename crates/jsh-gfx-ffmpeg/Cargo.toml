@@ -1,0 +1,21 @@
+[package]
+name = "jsh-gfx-ffmpeg"
+description = "可选 FFmpeg 图形组件：稳定 C ABI 的 H.264 解码 shim（无 FFmpeg 开发库时导出 stub）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+# 组件以动态库分发；主程序运行时用 libloading 加载。
+crate-type = ["cdylib"]
+
+[features]
+default = []
+# 链接 FFmpeg 开发库（libavcodec/libavutil）。本机没有开发库时不开启。
+ffmpeg = ["dep:ffmpeg-sys-next"]
+
+[dependencies]
+# 只取共享 C ABI 类型；不启用插件加载器，避免把 libloading 带进组件。
+jsh-gfx = { path = "../jsh-gfx", default-features = false }
+ffmpeg-sys-next = { version = "9.1", optional = true }

@@ -1,0 +1,25 @@
+{
+  "name": "JokerShell Dark",
+  "color_scheme": "dark",
+  "tokens": {
+    "bg": "#1A2230",
+    "panel": "#232E3F",
+    "border": "#334159",
+    "text": "#E6EDF5",
+    "muted": "#9AAAC0",
+    "primary": "#2F4A6D",
+    "accent": "#E39A3D",
+    "accent_light": "#F2B865",
+    "nose": "#D9604F",
+    "skin": "#F6D7B8",
+    "hair": "#C98A3E",
+    "shirt": "#F5F7FA",
+    "vest": "#2F4A6D",
+    "blush": "#E9988C",
+    "white": "#FFFFFF",
+    "success": "#3E9D6E",
+    "warning": "#D98E34",
+    "error": "#D4544C",
+    "info": "#4A7FB5"
+  }
+}

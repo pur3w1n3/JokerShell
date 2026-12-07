@@ -1,0 +1,25 @@
+{
+  "name": "JokerShell High Contrast",
+  "color_scheme": "dark",
+  "tokens": {
+    "bg": "#000000",
+    "panel": "#0A0A0A",
+    "border": "#FFFFFF",
+    "text": "#FFFFFF",
+    "muted": "#E0E0E0",
+    "primary": "#4A90FF",
+    "accent": "#FFD400",
+    "accent_light": "#F2B865",
+    "nose": "#D9604F",
+    "skin": "#F6D7B8",
+    "hair": "#C98A3E",
+    "shirt": "#F5F7FA",
+    "vest": "#2F4A6D",
+    "blush": "#E9988C",
+    "white": "#FFFFFF",
+    "success": "#00FF88",
+    "warning": "#D98E34",
+    "error": "#FF4444",
+    "info": "#4A7FB5"
+  }
+}

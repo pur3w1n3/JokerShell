@@ -1,0 +1,600 @@
+//! 全局审计日志（可按设置开关）：
+//! - transfers.log：所有上传/下载（本地路径 ↔ 目标路径 + 主机/IP + yyyy/mm/dd/hh/mm/ss）
+//! - commands.log：所有终端输入命令与回显（主机/IP + 时间戳）
+//!
+//! 凭证永不写入这两个文件。
+
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use jsh_core::SessionId;
+
+use crate::settings::{CleanupSettings, LoggingSettings};
+
+#[derive(Default, Clone, Copy)]
+struct Flags {
+    enabled: bool,
+    transfer: bool,
+    command: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+struct CleanupFlags {
+    enabled: bool,
+    purge_audit: bool,
+}
+
+pub struct AuditLogger {
+    /// 程序目录下的 logs 根目录（打开日志目录时用）。
+    dir: PathBuf,
+    flags: Mutex<Flags>,
+    /// 会话结束清理开关（本机侧 purge；服务端自动清理由 server_mod 另行留档）。
+    cleanup: Mutex<CleanupFlags>,
+    /// sid → (hostname, ip)
+    sessions: Mutex<HashMap<SessionId, (String, String)>>,
+    /// sid → 尚未按回车输入的命令行
+    inputs: Mutex<HashMap<SessionId, String>>,
+    /// sid → 该会话写过的日志文件（用于会话结束时按 sid 精确清理）。
+    files: Mutex<HashMap<SessionId, HashSet<PathBuf>>>,
+    /// 串行化 append 与 purge，避免清理与并发写入互相覆盖导致丢行。
+    io_lock: Mutex<()>,
+}
+
+impl AuditLogger {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            flags: Mutex::new(Flags::default()),
+            cleanup: Mutex::new(CleanupFlags::default()),
+            sessions: Mutex::new(HashMap::new()),
+            inputs: Mutex::new(HashMap::new()),
+            files: Mutex::new(HashMap::new()),
+            io_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn configure(&self, s: &LoggingSettings) {
+        *self.flags.lock().unwrap() = Flags {
+            enabled: s.enabled,
+            transfer: s.transfer_log,
+            command: s.command_log,
+        };
+    }
+
+    /// 更新会话结束清理开关（仅本机侧）。
+    pub fn configure_cleanup(&self, s: &CleanupSettings) {
+        *self.cleanup.lock().unwrap() = CleanupFlags {
+            enabled: s.enabled,
+            purge_audit: s.purge_audit,
+        };
+    }
+
+    /// privacy=true（隐私登录）时来源主机/IP 脱敏：日志只写 privacy / ***，
+    /// 命令本身在全局日志开启时仍然记录，兼顾隐私与合规。
+    pub fn register_session(&self, sid: SessionId, hostname: String, addr: String, privacy: bool) {
+        // addr 形如 "10.0.0.5:22" / "[::1]:22" / "::1:22" / "127.0.0.1"。
+        // 用 rsplit_once(':') 而不是 split(':').next()：后者遇到 IPv6 会得到空串或 "["。
+        let ip = host_from_endpoint(&addr);
+        let identity = if privacy {
+            ("privacy".to_string(), "***".to_string())
+        } else {
+            (hostname, ip)
+        };
+        self.sessions.lock().unwrap().insert(sid, identity);
+    }
+
+    pub fn unregister_session(&self, sid: SessionId) {
+        self.sessions.lock().unwrap().remove(&sid);
+        self.inputs.lock().unwrap().remove(&sid);
+        // 清理开关关闭时无需再为该会话保留文件索引（开启时 bridge 已在注销前 purge）。
+        self.files.lock().unwrap().remove(&sid);
+    }
+
+    fn stamp() -> String {
+        chrono::Local::now().format("%Y/%m/%d/%H/%M/%S").to_string()
+    }
+
+    fn who(&self, sid: SessionId) -> (String, String) {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(&sid)
+            .cloned()
+            .unwrap_or_else(|| ("local".to_string(), "127.0.0.1".to_string()))
+    }
+
+    /// 当前日志子目录：`logs/yyyy-mm-dd/hh/`。
+    fn log_dir(&self) -> PathBuf {
+        let now = chrono::Local::now();
+        self.dir
+            .join(now.format("%Y-%m-%d").to_string())
+            .join(now.format("%H").to_string())
+    }
+
+    fn append(&self, sid: SessionId, file: &str, line: &str) {
+        if !self.flags.lock().unwrap().enabled {
+            return;
+        }
+        self.write_line(sid, file, line);
+    }
+
+    /// SERVER-CHANGE 专用：**无条件落盘**——服务端修改/自动清理的动作留档是
+    /// 演练对账刚需，不受全局日志开关（`LoggingSettings.enabled`，默认关）影响；
+    /// 用户关日志关的是普通命令/传输记录的隐私选择，不覆盖对账承诺。
+    /// 写路径与并发保护同 [`Self::append`]。
+    fn append_always(&self, sid: SessionId, file: &str, line: &str) {
+        self.write_line(sid, file, line);
+    }
+
+    /// append / append_always 的公共写体：目录创建、原子追加、
+    /// 与 purge_session 串行（io_lock）、登记会话文件索引。
+    fn write_line(&self, sid: SessionId, file: &str, line: &str) {
+        let path = self.log_dir().join(file);
+        // 行尾追加 sid，供会话结束时按会话精确定位；保留原有 ` | ` 字段顺序。
+        let line = format!("{} | sid={}", line, sid.get());
+        // 与 purge_session 串行：避免清理重写文件时覆盖同一时刻的新行，反之亦然。
+        let Ok(_io_guard) = self.io_lock.lock() else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(parent);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            if writeln!(f, "{}", line).is_ok() {
+                if let Ok(mut files) = self.files.lock() {
+                    files.entry(sid).or_default().insert(path);
+                }
+            }
+        }
+    }
+
+    /// 删除本机会话 `sid` 写入的审计日志行，其他会话的行保持不变。
+    ///
+    /// 逐文件重写：只删除以 ` | sid=<sid>` 结尾的行，随后用同目录临时文件原子替换；
+    /// 文件变空则删除文件，并自底向上回收变空的 `hh/`、`yyyy-mm-dd/` 目录
+    /// （`logs/` 根目录本身不删除）。返回删除的行数。
+    pub fn purge_session(&self, sid: SessionId) -> Result<usize, String> {
+        let _io_guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| "审计日志写入锁中毒，拒绝清理".to_string())?;
+        let paths = {
+            let mut files = self
+                .files
+                .lock()
+                .map_err(|_| "审计日志文件索引锁中毒，拒绝清理".to_string())?;
+            files.remove(&sid).unwrap_or_default()
+        };
+        let marker = format!(" | sid={}", sid.get());
+        let mut removed = 0usize;
+        let mut failed: Vec<PathBuf> = Vec::new();
+        let mut first_error: Option<String> = None;
+        for path in paths {
+            match purge_file(&path, &marker) {
+                Ok(n) => {
+                    removed += n;
+                    self.prune_empty_dirs(&path);
+                }
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(format!("{}: {e}", path.display()));
+                    }
+                    failed.push(path);
+                }
+            }
+        }
+        if !failed.is_empty() {
+            // 清理失败的文件保留索引，便于（若还有机会）下次重试。
+            if let Ok(mut files) = self.files.lock() {
+                files.entry(sid).or_default().extend(failed);
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(removed),
+        }
+    }
+
+    /// 会话结束时按设置清理本机痕迹；失败只记 warn，不影响断开流程。
+    pub fn purge_session_if_enabled(&self, sid: SessionId) {
+        let flags = match self.cleanup.lock() {
+            Ok(guard) => *guard,
+            Err(_) => {
+                tracing::warn!("会话 {} 结束清理：清理开关锁中毒，已跳过", sid.get());
+                return;
+            }
+        };
+        if !flags.enabled || !flags.purge_audit {
+            return;
+        }
+        match self.purge_session(sid) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("会话 {} 结束：已清理本机审计日志 {n} 行", sid.get()),
+            Err(e) => tracing::warn!("会话 {} 结束：清理本机审计日志失败：{e}", sid.get()),
+        }
+    }
+
+    /// 自底向上删除变空的日志子目录；到 `logs/` 根目录即停止。
+    fn prune_empty_dirs(&self, file: &Path) {
+        let mut current = file.parent().map(Path::to_path_buf);
+        while let Some(dir) = current {
+            if dir == self.dir || !dir.starts_with(&self.dir) {
+                break;
+            }
+            if std::fs::remove_dir(&dir).is_err() {
+                break;
+            }
+            current = dir.parent().map(Path::to_path_buf);
+        }
+    }
+
+    /// 记录一次上传/下载。direction 为 "UPLOAD" / "DOWNLOAD"。
+    pub fn log_transfer(&self, sid: SessionId, direction: &str, local: &str, remote: &str) {
+        if !self.flags.lock().unwrap().transfer {
+            return;
+        }
+        let (host, ip) = self.who(sid);
+        let line = format!(
+            "{} | {} | {} | {} | local={} | remote={}",
+            Self::stamp(),
+            host,
+            ip,
+            direction,
+            escape(local),
+            escape(remote)
+        );
+        self.append(sid, "transfers.log", &line);
+    }
+
+    /// 累积终端输入；遇到回车/换行时把整行记为一次命令。
+    pub fn log_input(&self, sid: SessionId, data: &[u8]) {
+        if !self.flags.lock().unwrap().command {
+            return;
+        }
+        // 先去整段 ANSI 序列：只丢 ESC 会让方向键残留 "[A"，污染命令审计。
+        let text = strip_ansi(&String::from_utf8_lossy(data));
+        let mut commands: Vec<String> = Vec::new();
+        {
+            let mut inputs = self.inputs.lock().unwrap();
+            let line = inputs.entry(sid).or_default();
+            for ch in text.chars() {
+                match ch {
+                    '\r' | '\n' => {
+                        let cmd = line.trim().to_string();
+                        if !cmd.is_empty() {
+                            commands.push(cmd);
+                        }
+                        line.clear();
+                    }
+                    '\u{7f}' | '\u{8}' => {
+                        line.pop();
+                    }
+                    c if c.is_control() => {}
+                    c => line.push(c),
+                }
+            }
+        }
+        let (host, ip) = self.who(sid);
+        for cmd in commands {
+            let line = format!(
+                "{} | {} | {} | CMD | {}",
+                Self::stamp(),
+                host,
+                ip,
+                escape(&cmd)
+            );
+            self.append(sid, "commands.log", &line);
+        }
+    }
+
+    /// 记录一次服务端修改（工具内置直接下发的远端配置变更，如受限管理员开关）。
+    ///
+    /// 与终端命令同文件（`commands.log`），字段标记 `SERVER-CHANGE`——这是演练后
+    /// deconfliction 对账的刚需，不受 per-kind 清理开关影响，仅受全局审计开关约束。
+    /// 全局清理（purge_session）仍按既有口径覆盖它：那属于操作员显式的本机清理动作。
+    pub fn log_server_change(&self, sid: SessionId, action: &str, detail: &str) {
+        let (host, ip) = self.who(sid);
+        let line = format!(
+            "{} | {} | {} | SERVER-CHANGE | {} | {}",
+            Self::stamp(),
+            host,
+            ip,
+            escape(action),
+            escape(detail)
+        );
+        self.append_always(sid, "commands.log", &line);
+    }
+
+    /// 记录终端回显（去除 ANSI 转义序列）。
+    pub fn log_output(&self, sid: SessionId, bytes: &[u8]) {
+        if !self.flags.lock().unwrap().command {
+            return;
+        }
+        let text = strip_ansi(&String::from_utf8_lossy(bytes));
+        let text = text.trim_matches(|c| c == '\r' || c == '\n');
+        if text.is_empty() {
+            return;
+        }
+        let (host, ip) = self.who(sid);
+        let line = format!(
+            "{} | {} | {} | OUT | {}",
+            Self::stamp(),
+            host,
+            ip,
+            escape(text)
+        );
+        self.append(sid, "commands.log", &line);
+    }
+}
+
+/// 从单个日志文件中删除以 `marker` 结尾的行；返回删除行数。
+///
+/// 先写同目录临时文件再 rename，避免进程中断留下半截日志。
+fn purge_file(path: &Path, marker: &str) -> Result<usize, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut kept = String::with_capacity(raw.len());
+    let mut removed = 0usize;
+    for chunk in raw.split_inclusive('\n') {
+        let content = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        if content.ends_with(marker) {
+            removed += 1;
+        } else {
+            kept.push_str(chunk);
+        }
+    }
+    if removed == 0 {
+        return Ok(0);
+    }
+    if kept.is_empty() {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        return Ok(removed);
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "日志文件路径无效".to_string())?;
+    let tmp = path.with_file_name(format!("{file_name}.purge-{}.tmp", std::process::id()));
+    let replaced = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(kept.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = replaced {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(removed)
+}
+
+/// 从 `host:port` 形式的地址中提取主机名/IP。
+///
+/// - `[::1]:22` / `[::1]`：取方括号内的 IPv6；
+/// - `10.0.0.5:22`：唯一冒号且后缀为数字，去掉端口；
+/// - `fe80::1`：裸 IPv6（多个冒号），原样返回，绝不截成 `fe80:`。
+fn host_from_endpoint(addr: &str) -> String {
+    if let Some(rest) = addr.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((host, _)) => host.to_string(),
+            None => rest.to_string(),
+        };
+    }
+    match addr.rsplit_once(':') {
+        Some((host, port))
+            if !host.contains(':')
+                && !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            host.to_string()
+        }
+        _ => addr.to_string(),
+    }
+}
+
+/// 把换行/竖线转义，保证一条记录占一行且便于按 ` | ` 分隔解析。
+fn escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+        .replace('|', "\\|")
+}
+
+/// 简单 ANSI 转义序列清除（CSI / OSC）。
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match it.peek().copied() {
+            Some('[') => {
+                it.next();
+                for x in it.by_ref() {
+                    if ('@'..='~').contains(&x) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                it.next();
+                for x in it.by_ref() {
+                    if x == '\x07' {
+                        break;
+                    }
+                    if x == '\x1b' {
+                        it.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_ansi_keeps_plain_text() {
+        assert_eq!(strip_ansi("\x1b[32mhello\x1b[0m world"), "hello world");
+    }
+
+    #[test]
+    fn escape_keeps_one_line() {
+        assert_eq!(escape("a|b\nc"), "a\\|b\\nc");
+    }
+
+    #[test]
+    fn stamp_format() {
+        let s = AuditLogger::stamp();
+        assert_eq!(s.len(), 19);
+        assert_eq!(s.chars().filter(|&c| c == '/').count(), 5);
+    }
+
+    #[test]
+    fn endpoint_host_extraction_handles_ipv4_ipv6_and_no_port() {
+        assert_eq!(host_from_endpoint("10.0.0.5:22"), "10.0.0.5");
+        assert_eq!(host_from_endpoint("[::1]:22"), "::1");
+        assert_eq!(host_from_endpoint("[fe80::1]"), "fe80::1");
+        // 裸 IPv6（多个冒号）不能被当成 host:port 截断。
+        assert_eq!(host_from_endpoint("::1"), "::1");
+        assert_eq!(host_from_endpoint("fe80::1"), "fe80::1");
+        assert_eq!(host_from_endpoint("2001:db8::5"), "2001:db8::5");
+        assert_eq!(host_from_endpoint("127.0.0.1"), "127.0.0.1");
+    }
+
+    #[test]
+    fn purge_session_only_removes_own_lines_and_recycles_empty_dirs() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("jsh-audit-purge-{}-{stamp}", std::process::id()));
+        let log = AuditLogger::new(dir.clone());
+        log.configure(&LoggingSettings {
+            enabled: true,
+            transfer_log: true,
+            command_log: true,
+        });
+        for (sid, host) in [(1, "one"), (11, "eleven"), (2, "two")] {
+            log.register_session(
+                SessionId(sid),
+                host.to_string(),
+                format!("10.0.0.{sid}:22"),
+                false,
+            );
+        }
+        log.log_input(SessionId(1), b"echo sid_one\r");
+        log.log_input(SessionId(11), b"echo sid_eleven\r");
+        log.log_input(SessionId(2), b"echo sid_two\r");
+        log.log_transfer(SessionId(1), "UPLOAD", "/local/one", "/remote/one");
+        log.log_transfer(SessionId(11), "UPLOAD", "/local/eleven", "/remote/eleven");
+        log.log_transfer(SessionId(2), "DOWNLOAD", "/local/two", "/remote/two");
+
+        let hour_dir = log.log_dir();
+        let day_dir = hour_dir.parent().expect("日期目录").to_path_buf();
+        let cmd_path = hour_dir.join("commands.log");
+        let tr_path = hour_dir.join("transfers.log");
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+        let has_sid = |text: &str, sid: u64| {
+            let marker = format!(" | sid={sid}");
+            text.lines().any(|line| line.ends_with(marker.as_str()))
+        };
+
+        let cmd = read(&cmd_path);
+        let tr = read(&tr_path);
+        assert!(has_sid(&cmd, 1) && has_sid(&cmd, 11) && has_sid(&cmd, 2));
+        assert!(has_sid(&tr, 1) && has_sid(&tr, 11) && has_sid(&tr, 2));
+
+        // cleanup 默认关闭：purge_session_if_enabled 必须是空操作。
+        log.purge_session_if_enabled(SessionId(1));
+        assert!(has_sid(&read(&cmd_path), 1));
+
+        log.configure_cleanup(&CleanupSettings {
+            enabled: true,
+            purge_audit: true,
+            server: false,
+        });
+        log.purge_session_if_enabled(SessionId(1));
+        let cmd = read(&cmd_path);
+        let tr = read(&tr_path);
+        assert!(
+            !has_sid(&cmd, 1) && !has_sid(&tr, 1),
+            "sid=1 的行应全部删除"
+        );
+        assert!(has_sid(&cmd, 11) && has_sid(&tr, 11), "sid=11 的行必须保留");
+        assert!(has_sid(&cmd, 2) && has_sid(&tr, 2), "其他会话的行必须保留");
+        assert_eq!(cmd.lines().count(), 2);
+        assert_eq!(tr.lines().count(), 2);
+
+        // 精确匹配：清理 sid=11 不得误删（也不得漏删）sid=1 已清理后的其他行。
+        let removed = log.purge_session(SessionId(11)).expect("清理 sid=11");
+        assert_eq!(removed, 2, "sid=11 各有一行命令与传输日志");
+        let cmd = read(&cmd_path);
+        let tr = read(&tr_path);
+        assert!(!has_sid(&cmd, 11) && !has_sid(&tr, 11));
+        assert!(has_sid(&cmd, 2) && has_sid(&tr, 2));
+        assert_eq!(cmd.lines().count(), 1);
+        assert_eq!(tr.lines().count(), 1);
+
+        // 最后一个会话清理后：两个文件都被删、空 hh/日期目录回收，logs 根目录保留。
+        assert_eq!(log.purge_session(SessionId(2)).expect("清理 sid=2"), 2);
+        assert!(!cmd_path.exists(), "空 commands.log 应删除");
+        assert!(!tr_path.exists(), "空 transfers.log 应删除");
+        assert!(!hour_dir.exists(), "空的 hh 目录应回收");
+        assert!(!day_dir.exists(), "空的日期目录应回收");
+        assert!(dir.exists(), "logs 根目录不得删除");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arrow_key_escape_sequence_does_not_pollute_logged_command() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("jsh-audit-esc-{}-{stamp}", std::process::id()));
+        let log = AuditLogger::new(dir.clone());
+        log.configure(&LoggingSettings {
+            enabled: true,
+            transfer_log: true,
+            command_log: true,
+        });
+        log.register_session(SessionId(1), "host".into(), "10.0.0.1:22".into(), false);
+        // 上方向键（ESC [ A）召回命令后回车：日志里不能出现残留的 "[A"。
+        log.log_input(SessionId(1), b"\x1b[Aecho hi\r");
+        let text = std::fs::read_to_string(log.log_dir().join("commands.log")).unwrap_or_default();
+        assert!(text.contains("| CMD | echo hi"), "{text}");
+        assert!(!text.contains("[A"), "方向键序列污染审计: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

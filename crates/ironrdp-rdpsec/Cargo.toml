@@ -1,0 +1,14 @@
+[package]
+name = "ironrdp-rdpsec"
+description = "Standard RDP Security (PROTOCOL_RDP, MS-RDPBCGR 5.3) crypto engine: key schedule, MAC, RC4 stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# 与项目已锁定的依赖版本保持一致：项目通过 ironrdp-pdu 0.11 使用
+# md-5 0.10 / sha1 0.11 / num-bigint 0.4，避免引入额外的 digest 主版本。
+num-bigint = "0.4"
+md-5 = "0.10"
+sha1 = "0.11"

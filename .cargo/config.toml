@@ -1,0 +1,14 @@
+# release 下 LTO 会把命令分发/连接链路上内联出很大的栈帧；
+# Windows 默认 1MB 主线程栈在点击「连接」时不够（STATUS_STACK_OVERFLOW 0xC00000FD）。
+# 8MB 解决了点击连接，但文件操作/原生对话框链路上仍出现栈溢出，
+# 提升到 32MB（只是虚拟地址保留，不实际占用物理内存）。
+# 根治需分析 WER dump 定位具体调用链；当前先止血。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:33554432"]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=/STACK:33554432"]
+
+# Windows arm64 发布包同样需要大栈；否则深度解析路径在默认 1MB 栈上可能溢出。
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:33554432"]

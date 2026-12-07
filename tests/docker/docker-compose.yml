@@ -1,0 +1,50 @@
+# JockerShell 真实连接测试服务器（docs/04 阶段 0-1 强制的真实链路验证）。
+# 用法：cd tests/docker && docker compose up -d
+# 注意：测试账号/密码仅用于本地测试，切勿用于生产。
+services:
+  ssh:
+    image: linuxserver/openssh-server:latest
+    container_name: nexatest-ssh
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=UTC
+      - USER_NAME=testuser
+      - USER_PASSWORD=testpass
+      - PASSWORD_ACCESS=true
+      - SUDO_ACCESS=true
+    ports:
+      - "2222:2222"
+    volumes:
+      - ssh_config:/config
+
+  telnet:
+    image: alpine:3.19
+    container_name: nexatest-telnet
+    command: sh -c "apk add --no-cache busybox-extras >/dev/null && busybox-extras telnetd -p 2323 -l /bin/sh && sleep infinity"
+    ports:
+      - "2323:2323"
+
+  vnc:
+    image: dorowu/ubuntu-desktop-lxde-vnc:latest
+    container_name: nexatest-vnc
+    environment:
+      - VNC_PASSWORD=testpass
+    ports:
+      - "5901:5900"
+      - "5902:5902"
+
+  # FTP 测试服务：pyftpdlib（被动模式端口 50000-50010）。
+  # 测试账号 testuser/testpass，可上传/下载/列目录/新建/删除/重命名。
+  ftp:
+    image: python:3.12-alpine
+    container_name: nexatest-ftp
+    command: sh -c "pip install --no-cache-dir pyftpdlib && mkdir -p /home/testuser/ftp && python /ftp_server.py"
+    volumes:
+      - ./ftp_server.py:/ftp_server.py:ro
+    ports:
+      - "21:21"
+      - "50000-50010:50000-50010"
+
+volumes:
+  ssh_config:

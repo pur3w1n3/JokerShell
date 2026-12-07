@@ -1,0 +1,19 @@
+[package]
+name = "jsh-ai"
+description = "LLM 供应商抽象与流式输出、上下文脱敏"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jsh-core = { path = "../jsh-core" }
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+futures = "0.3"
+
+[dev-dependencies]
+tokio.workspace = true

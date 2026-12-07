@@ -1,0 +1,22 @@
+[package]
+name = "jsh-vnc"
+description = "RFB/VNC 客户端：握手、安全类型（None/VNC-Auth/TLS/VeNCrypt）、帧更新解码"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jsh-core = { path = "../jsh-core" }
+tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std"] }
+# 证书策略 SystemRoots 用系统根（失败回退 webpki 内置根）；两者已在 workspace lockfile 中，
+# 无需改动根 Cargo.toml（与 jsh-ftp 的 TLS 策略实现保持一致）。
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+webpki-roots = "1"
+des = "0.8"
+flate2 = "1"
+zune-jpeg = "0.5"
+tracing.workspace = true

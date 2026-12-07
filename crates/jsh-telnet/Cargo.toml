@@ -1,0 +1,11 @@
+[package]
+name = "jsh-telnet"
+description = "Telnet 客户端（IAC 协商，复用终端解析器）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jsh-core = { path = "../jsh-core" }
+tokio.workspace = true

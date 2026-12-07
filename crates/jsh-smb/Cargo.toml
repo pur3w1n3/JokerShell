@@ -1,0 +1,16 @@
+[package]
+name = "jsh-smb"
+description = "SMB2/3 客户端：支持密码与 NT hash（pass-the-hash）认证，参考 wmiexec-pro 的认证链路；内置服务端修改（MS-RRP 直写注册表：受限管理员开关）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dcerpc = "0.2.11"
+jsh-core = { path = "../jsh-core" }
+smb2 = "0.43"
+smb2-client = "0.2"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

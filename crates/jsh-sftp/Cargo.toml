@@ -1,0 +1,19 @@
+[package]
+name = "jsh-sftp"
+description = "russh-sftp 文件系统与传输队列"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jsh-core = { path = "../jsh-core" }
+jsh-ssh = { path = "../jsh-ssh" }
+russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh-sftp = "3.0"
+flate2 = "1"
+tar = "0.4"
+async-trait.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

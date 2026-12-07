@@ -1,0 +1,25 @@
+{
+  "name": "JokerShell Light",
+  "color_scheme": "light",
+  "tokens": {
+    "bg": "#F5F7FA",
+    "panel": "#FFFFFF",
+    "border": "#E3E8EF",
+    "text": "#1F2A3A",
+    "muted": "#6B7A90",
+    "primary": "#2F4A6D",
+    "accent": "#E39A3D",
+    "accent_light": "#F2B865",
+    "nose": "#D9604F",
+    "skin": "#F6D7B8",
+    "hair": "#C98A3E",
+    "shirt": "#F5F7FA",
+    "vest": "#2F4A6D",
+    "blush": "#E9988C",
+    "white": "#FFFFFF",
+    "success": "#3E9D6E",
+    "warning": "#D98E34",
+    "error": "#D4544C",
+    "info": "#4A7FB5"
+  }
+}
