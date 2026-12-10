@@ -326,9 +326,75 @@ impl TelnetNegotiator {
     }
 }
 
-/// 已连接的 Telnet 会话：TCP 连接 + IAC 协商 + 空闲保活。
+/// 独立的 Telnet 写句柄：与读半边解耦，避免 `read_chunk` 等待网络时阻塞按键输入与窗口缩放。
+#[derive(Clone)]
+pub struct TelnetWriter {
+    writer: std::sync::Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
+}
+
+impl TelnetWriter {
+    /// 写入用户输入到远端（Enter 的裸 CR 转 CRLF，裸 LF 转 CRLF，IAC 转义为 IAC IAC）。
+    pub async fn write(&self, data: &[u8]) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let mut wire = Vec::with_capacity(data.len() + 8);
+        let mut i = 0;
+        while i < data.len() {
+            let b = data[i];
+            match b {
+                IAC => {
+                    wire.extend_from_slice(&[IAC, IAC]);
+                    i += 1;
+                }
+                b'\r' => {
+                    if data.get(i + 1) == Some(&b'\n') {
+                        wire.extend_from_slice(b"\r\n");
+                        i += 2;
+                    } else {
+                        // xterm.js 回车发送裸 CR；多数 telnetd/路由器在登录与行模式下期望 CRLF。
+                        wire.extend_from_slice(b"\r\n");
+                        i += 1;
+                    }
+                }
+                b'\n' => {
+                    wire.extend_from_slice(b"\r\n");
+                    i += 1;
+                }
+                _ => {
+                    wire.push(b);
+                    i += 1;
+                }
+            }
+        }
+        let mut w = self.writer.lock().await;
+        w.write_all(&wire)
+            .await
+            .map_err(|e| DomainError::network("telnet", format!("写入失败: {e}"), true))?;
+        w.flush()
+            .await
+            .map_err(|e| DomainError::network("telnet", format!("刷新写缓冲失败: {e}"), true))
+    }
+
+    /// 发送 NAWS 窗口尺寸子协商。
+    pub async fn resize(&self, width: u16, height: u16) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let pdu = TelnetNegotiator::naws_pdu(width, height);
+        let mut w = self.writer.lock().await;
+        w.write_all(&pdu)
+            .await
+            .map_err(|e| DomainError::network("telnet", format!("发送 NAWS 失败: {e}"), true))
+    }
+
+    /// 主动半关闭写端，促使对端与本地读循环尽快退出。
+    pub async fn close(&self) {
+        use tokio::io::AsyncWriteExt;
+        let _ = self.writer.lock().await.shutdown().await;
+    }
+}
+
+/// 已连接的 Telnet 会话：TCP 读写分离 + IAC 协商 + 空闲保活。
 pub struct TelnetSession {
-    stream: tokio::net::TcpStream,
+    reader: tokio::net::tcp::OwnedReadHalf,
+    writer: std::sync::Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
     negotiator: TelnetNegotiator,
     window: (u16, u16),
     last_activity: Instant,
@@ -341,8 +407,13 @@ impl TelnetSession {
         let stream = tokio::net::TcpStream::connect((host, port))
             .await
             .map_err(|e| DomainError::network("telnet", format!("连接失败: {e}"), true))?;
+        // 关闭 Nagle 算法，保证交互按键低延迟发送。
+        let _ = stream.set_nodelay(true);
+        let (reader, write_half) = stream.into_split();
+        let writer = std::sync::Arc::new(tokio::sync::Mutex::new(write_half));
         let mut session = Self {
-            stream,
+            reader,
+            writer,
             negotiator: TelnetNegotiator::new(),
             window,
             last_activity: Instant::now(),
@@ -352,11 +423,20 @@ impl TelnetSession {
         use tokio::io::AsyncWriteExt;
         let init = TelnetNegotiator::client_init(window);
         session
-            .stream
+            .writer
+            .lock()
+            .await
             .write_all(&init)
             .await
             .map_err(|e| DomainError::network("telnet", format!("发送协商失败: {e}"), true))?;
         Ok(session)
+    }
+
+    /// 获取独立写句柄（不与 `read_chunk` 抢锁，解决 Telnet 输入死锁）。
+    pub fn writer(&self) -> TelnetWriter {
+        TelnetWriter {
+            writer: self.writer.clone(),
+        }
     }
 
     /// 读取一块数据，返回可显示字节（IAC 已剥离），协商响应自动回送。
@@ -364,7 +444,7 @@ impl TelnetSession {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut buf = [0u8; 8192];
         let n = self
-            .stream
+            .reader
             .read(&mut buf)
             .await
             .map_err(|e| DomainError::network("telnet", format!("读取失败: {e}"), true))?;
@@ -373,54 +453,21 @@ impl TelnetSession {
         }
         self.last_activity = Instant::now();
         let out = self.negotiator.parse(&buf[..n]);
-        for reply in &out.replies {
-            self.stream.write_all(reply).await.map_err(|e| {
-                DomainError::network("telnet", format!("发送协商响应失败: {e}"), true)
-            })?;
+        if !out.replies.is_empty() {
+            let mut w = self.writer.lock().await;
+            for reply in &out.replies {
+                w.write_all(reply).await.map_err(|e| {
+                    DomainError::network("telnet", format!("发送协商响应失败: {e}"), true)
+                })?;
+            }
         }
         Ok(out.data)
     }
 
-    /// 写入数据到远端（NVT 行规则：CR 不带 LF 补 NUL，LF 单独出现转 CRLF，IAC 转义）。
+    /// 写入数据到远端。
     pub async fn write(&mut self, data: &[u8]) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
-        let mut wire = Vec::with_capacity(data.len() + 8);
-        let mut i = 0;
-        while i < data.len() {
-            let b = data[i];
-            match b {
-                IAC => {
-                    wire.extend_from_slice(&[IAC, IAC]);
-                    i += 1;
-                }
-                b'\r' => {
-                    wire.push(b'\r');
-                    // CR 后无 LF → 补 NUL（NVT 规范）。
-                    if data.get(i + 1) != Some(&b'\n') {
-                        wire.push(0);
-                    }
-                    i += 1;
-                }
-                b'\n' => {
-                    // 裸 LF → CRLF。
-                    if i == 0 || data[i - 1] != b'\r' {
-                        wire.extend_from_slice(b"\r\n");
-                    } else {
-                        wire.push(b'\n');
-                    }
-                    i += 1;
-                }
-                _ => {
-                    wire.push(b);
-                    i += 1;
-                }
-            }
-        }
         self.last_activity = Instant::now();
-        self.stream
-            .write_all(&wire)
-            .await
-            .map_err(|e| DomainError::network("telnet", format!("写入失败: {e}"), true))
+        self.writer().write(data).await
     }
 
     /// 窗口尺寸变化：重新发送 NAWS。
@@ -428,9 +475,14 @@ impl TelnetSession {
         use tokio::io::AsyncWriteExt;
         self.window = (width, height);
         if let Some(pdu) = self.negotiator.resize(width, height) {
-            self.stream.write_all(&pdu).await.map_err(|e| {
-                DomainError::network("telnet", format!("发送 NAWS 失败: {e}"), true)
-            })?;
+            self.writer
+                .lock()
+                .await
+                .write_all(&pdu)
+                .await
+                .map_err(|e| {
+                    DomainError::network("telnet", format!("发送 NAWS 失败: {e}"), true)
+                })?;
         }
         Ok(())
     }
@@ -439,7 +491,9 @@ impl TelnetSession {
     pub async fn keepalive_if_idle(&mut self) -> Result<bool> {
         use tokio::io::AsyncWriteExt;
         if self.last_activity.elapsed() >= KEEPALIVE_INTERVAL {
-            self.stream
+            self.writer
+                .lock()
+                .await
                 .write_all(&[IAC, NOP])
                 .await
                 .map_err(|e| DomainError::network("telnet", format!("发送保活失败: {e}"), true))?;

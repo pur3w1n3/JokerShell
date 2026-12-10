@@ -373,6 +373,54 @@ export interface TerminalSettings {
   lineHeight?: number;
   /** 光标样式（xterm cursorStyle）：block / bar / underline。 */
   cursorStyle?: "block" | "bar" | "underline";
+  /** 粘贴包含换行的多行命令前是否提示确认（默认 true；false 时静默直接粘贴）。 */
+  confirmMultilinePaste?: boolean;
+}
+
+/** 测试连接入参（覆盖全部协议）。 */
+export interface TestConnectionInput {
+  kind: number;
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+  ftps?: boolean;
+  ftpsAcceptInvalidCerts?: boolean;
+  serialPort?: string;
+}
+
+/** 测试连接返回结果。 */
+export interface TestConnectionResult {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+}
+
+/** 在线更新检查结果（由后端请求 GitHub Releases API 返回）。 */
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseNotes: string;
+  publishedAt: string;
+  releaseUrl: string;
+  assetName: string | null;
+  assetUrl: string | null;
+  assetSize: number;
+  checksumsUrl: string | null;
+  /** "installed"（安装版，支持在线更新）| "portable"（免安装版） */
+  installMode: "installed" | "portable" | string;
+  canAutoUpdate: boolean;
+  repo: string;
+}
+
+/** 更新包下载与校验进度事件（事件名：update:progress）。 */
+export interface UpdateProgressEvent {
+  phase: "downloading" | "verifying" | "ready" | "error";
+  downloaded: number;
+  total: number;
+  percent: number;
+  message: string;
 }
 
 /** RDP 共享目录（驱动器重定向）：默认关闭 + 只读。 */
@@ -698,6 +746,7 @@ function normalizeSettings(raw: AppSettings): AppSettings {
       fontFamily: raw.terminal?.fontFamily ?? "",
       lineHeight: raw.terminal?.lineHeight ?? 1.25,
       cursorStyle: raw.terminal?.cursorStyle ?? "block",
+      confirmMultilinePaste: raw.terminal?.confirmMultilinePaste ?? true,
     },
     // 旧后端可能没有 cleanup 字段：默认关闭清理（purgeAudit 默认 true 与后端一致）。
     cleanup: {
@@ -1233,6 +1282,64 @@ export const api = {
   aiCancel(sid?: number | null): Promise<number> {
     if (!isTauri) return Promise.resolve(0);
     return tauriInvoke("ai_cancel", { sid: sid == null ? null : sidStr(sid) });
+  },
+  /** 测试连接可达性与协议握手（不保存配置、不打开标签）。 */
+  testConnection(input: TestConnectionInput): Promise<TestConnectionResult> {
+    if (!isTauri) {
+      return Promise.resolve({
+        ok: true,
+        latencyMs: 12,
+        message: "浏览器预览模拟连接成功（12 ms）",
+      });
+    }
+    return tauriInvoke("test_connection", { input });
+  },
+  /** 检查 GitHub Releases 最新版本与更新说明。 */
+  checkForUpdate(): Promise<UpdateCheckResult> {
+    if (!isTauri) {
+      return Promise.resolve({
+        currentVersion: "0.1.0",
+        latestVersion: "0.1.0",
+        hasUpdate: false,
+        releaseNotes: "浏览器预览模式不支持在线更新，请在 Tauri 桌面客户端中检查更新。",
+        publishedAt: "",
+        releaseUrl: "",
+        assetName: null,
+        assetUrl: null,
+        assetSize: 0,
+        checksumsUrl: null,
+        installMode: "portable",
+        canAutoUpdate: false,
+        repo: "",
+      });
+    }
+    return tauriInvoke("check_for_update");
+  },
+  /** 先完整下载更新包到本地临时目录并校验 SHA-256，返回本地安装包路径。 */
+  downloadUpdate(
+    assetUrl: string,
+    assetName: string,
+    checksumsUrl?: string | null,
+  ): Promise<string> {
+    if (!isTauri) return Promise.reject(new Error("浏览器预览不支持下载更新"));
+    return tauriInvoke("download_update", {
+      assetUrl,
+      assetName,
+      checksumsUrl: checksumsUrl ?? null,
+    });
+  },
+  /** 启动已完整下载的安装包并退出当前应用以完成更新。 */
+  installDownloadedUpdate(filePath: string): Promise<void> {
+    if (!isTauri) return Promise.reject(new Error("浏览器预览不支持安装更新"));
+    return tauriInvoke("install_downloaded_update", { filePath });
+  },
+  /** 在系统默认浏览器打开外部链接（如 Release 页面）。 */
+  openExternalUrl(url: string): Promise<void> {
+    if (!isTauri) {
+      window.open(url, "_blank", "noopener,noreferrer");
+      return Promise.resolve();
+    }
+    return tauriInvoke("open_external_url", { url });
   },
   async getSettings(): Promise<AppSettings> {
     if (!isTauri) return normalizeSettings(mock.settings);
@@ -1785,6 +1892,7 @@ const mock = (() => {
       fontFamily: "",
       lineHeight: 1.25,
       cursorStyle: "block",
+      confirmMultilinePaste: true,
     },
     logging: { enabled: false, transferLog: true, commandLog: true },
     cleanup: { enabled: false, purgeAudit: true, server: true },

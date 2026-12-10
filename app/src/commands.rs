@@ -2483,6 +2483,261 @@ pub fn hide_to_tray(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 /// 不做 std::process::exit 硬终止，退出后 main 仍会执行布局持久化。
+/// 快捷「测试连接」入参（支持全部协议：SSH / RDP / VNC / Telnet / FTP / SMB / 串口 / 本地）。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestConnectionInput {
+    pub kind: u8,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub ftps: bool,
+    #[serde(default)]
+    pub ftps_accept_invalid_certs: bool,
+    #[serde(default)]
+    pub serial_port: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestConnectionResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
+/// 测试连接可达性与协议握手（不写入配置、不打开工作区标签）。
+#[tauri::command]
+pub async fn test_connection(input: TestConnectionInput) -> Result<TestConnectionResult, String> {
+    use tokio::io::AsyncReadExt;
+    let started = std::time::Instant::now();
+    let timeout = std::time::Duration::from_secs(6);
+
+    // 7 = 本地终端
+    if input.kind == 7 {
+        return Ok(TestConnectionResult {
+            ok: true,
+            latency_ms: started.elapsed().as_millis() as u64,
+            message: "本地终端可用".to_string(),
+        });
+    }
+
+    // 6 = 串口
+    if input.kind == 6 {
+        let target = input.serial_port.trim();
+        if target.is_empty() {
+            return Ok(TestConnectionResult {
+                ok: false,
+                latency_ms: 0,
+                message: "请先选择串口设备".to_string(),
+            });
+        }
+        let ports = jsh_serial::list_ports().unwrap_or_default();
+        let found = ports.iter().any(|p| p.eq_ignore_ascii_case(target));
+        return Ok(TestConnectionResult {
+            ok: found,
+            latency_ms: started.elapsed().as_millis() as u64,
+            message: if found {
+                format!("串口 {target} 已就绪")
+            } else {
+                format!("未检测到串口 {target}")
+            },
+        });
+    }
+
+    let host = input.host.trim();
+    if host.is_empty() {
+        return Ok(TestConnectionResult {
+            ok: false,
+            latency_ms: 0,
+            message: "主机地址不能为空".to_string(),
+        });
+    }
+    let default_port = match input.kind {
+        0 => 22,
+        1 => 3389,
+        2 => 5900,
+        3 => 23,
+        4 => 21,
+        5 => 445,
+        _ => 22,
+    };
+    let port = if input.port == 0 {
+        default_port
+    } else {
+        input.port
+    };
+
+    // 4 = FTP/FTPS：若填了用户名，直接做真实登录探测并优雅关闭；否则探测 TCP + 220 欢迎行。
+    if input.kind == 4 && !input.username.trim().is_empty() {
+        let mut cfg = jsh_ftp::FtpConfig::new(
+            host,
+            port,
+            input.username.trim().to_string(),
+            input.password.clone(),
+        );
+        cfg.ftps = input.ftps;
+        cfg.tls_accept_invalid_certs = input.ftps && input.ftps_accept_invalid_certs;
+        cfg.timeout_secs = 6;
+        return match tokio::time::timeout(timeout, jsh_ftp::FtpSession::open(cfg)).await {
+            Ok(Ok(mut session)) => {
+                let _ = session.close().await;
+                let ms = started.elapsed().as_millis() as u64;
+                Ok(TestConnectionResult {
+                    ok: true,
+                    latency_ms: ms,
+                    message: format!(
+                        "{} 登录验证成功（{ms} ms）",
+                        if input.ftps { "FTPS" } else { "FTP" }
+                    ),
+                })
+            }
+            Ok(Err(e)) => Ok(TestConnectionResult {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                message: e.to_string(),
+            }),
+            Err(_) => Ok(TestConnectionResult {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                message: format!("连接 {host}:{port} 超时（6 秒）"),
+            }),
+        };
+    }
+
+    // 其余网络协议：先建立 TCP 连接，SSH/VNC/FTP 进一步校验协议横幅。
+    let stream =
+        match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port))).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                return Ok(TestConnectionResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: format!("无法连接到 {host}:{port}：{e}"),
+                });
+            }
+            Err(_) => {
+                return Ok(TestConnectionResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: format!("连接 {host}:{port} 超时（6 秒）"),
+                });
+            }
+        };
+
+    let ms = started.elapsed().as_millis() as u64;
+    let mut stream = stream;
+    match input.kind {
+        0 => {
+            let mut buf = [0u8; 128];
+            let banner = match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                stream.read(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                _ => String::new(),
+            };
+            if banner.starts_with("SSH-") {
+                Ok(TestConnectionResult {
+                    ok: true,
+                    latency_ms: ms,
+                    message: format!("SSH 服务可达：{banner}（{ms} ms）"),
+                })
+            } else {
+                Ok(TestConnectionResult {
+                    ok: true,
+                    latency_ms: ms,
+                    message: format!("端口 {host}:{port} 可达（{ms} ms）"),
+                })
+            }
+        }
+        2 => {
+            let mut buf = [0u8; 32];
+            let banner = match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                stream.read(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => String::from_utf8_lossy(&buf[..n]).trim().to_string(),
+                _ => String::new(),
+            };
+            if banner.starts_with("RFB ") {
+                Ok(TestConnectionResult {
+                    ok: true,
+                    latency_ms: ms,
+                    message: format!("VNC 服务可达：{banner}（{ms} ms）"),
+                })
+            } else {
+                Ok(TestConnectionResult {
+                    ok: true,
+                    latency_ms: ms,
+                    message: format!("VNC 端口 {host}:{port} 可达（{ms} ms）"),
+                })
+            }
+        }
+        4 => {
+            let mut buf = [0u8; 128];
+            let banner = match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                stream.read(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                _ => String::new(),
+            };
+            Ok(TestConnectionResult {
+                ok: true,
+                latency_ms: ms,
+                message: if !banner.is_empty() {
+                    format!("FTP 服务可达：{banner}（{ms} ms）")
+                } else {
+                    format!("FTP 端口 {host}:{port} 可达（{ms} ms）")
+                },
+            })
+        }
+        1 => Ok(TestConnectionResult {
+            ok: true,
+            latency_ms: ms,
+            message: format!("RDP 端口 {host}:{port} 可达（{ms} ms）"),
+        }),
+        3 => Ok(TestConnectionResult {
+            ok: true,
+            latency_ms: ms,
+            message: format!("Telnet 端口 {host}:{port} 可达（{ms} ms）"),
+        }),
+        5 => Ok(TestConnectionResult {
+            ok: true,
+            latency_ms: ms,
+            message: format!("SMB 端口 {host}:{port} 可达（{ms} ms）"),
+        }),
+        _ => Ok(TestConnectionResult {
+            ok: true,
+            latency_ms: ms,
+            message: format!("端口 {host}:{port} 可达（{ms} ms）"),
+        }),
+    }
+}
+
 #[tauri::command]
 pub fn quit_app(app: tauri::AppHandle) {
     use tauri::Manager;

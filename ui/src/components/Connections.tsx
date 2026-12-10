@@ -1908,6 +1908,30 @@ function NewConnectionDialog({
   // 表单校验：字段级红字 + 保存时汇总提示。
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const [testingConn, setTestingConn] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  const runTestConnection = async () => {
+    setTestingConn(true);
+    setTestResult(null);
+    try {
+      const res = await api.testConnection({
+        kind,
+        host: host.trim(),
+        port: Number(port) || 0,
+        username: username.trim(),
+        password,
+        ftps,
+        ftpsAcceptInvalidCerts,
+        serialPort: serialPort.trim(),
+      });
+      setTestResult({ ok: res.ok, message: res.message });
+    } catch (e) {
+      setTestResult({ ok: false, message: String(e) });
+    } finally {
+      setTestingConn(false);
+    }
+  };
 
   // 索引与 kind 对齐：6 串口、7 本地终端均无端口。
   const defaultPorts = ["22", "3389", "5900", "23", "21", "445", "", ""];
@@ -3528,17 +3552,49 @@ function NewConnectionDialog({
         {/* ── 固定底部操作栏（不随内容滚动） ── */}
         <div className="flex shrink-0 items-center gap-2.5 border-t border-line/70 px-5 py-3">
           <button
-            disabled={saving}
+            type="button"
+            disabled={saving || testingConn}
             onClick={onClose}
-            className="h-8 rounded-lg border border-line/80 bg-raised/60 px-3.5 text-xs font-semibold text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-50"
+            className="h-8 shrink-0 rounded-lg border border-line/80 bg-raised/60 px-3.5 text-xs font-semibold text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-50"
           >
             取消
           </button>
-          <div className="flex-1" />
           <button
-            disabled={saving}
+            type="button"
+            disabled={saving || testingConn}
+            onClick={() => void runTestConnection()}
+            className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-linehi/80 bg-raised/70 px-3 text-xs font-semibold text-txt1 transition hover:border-accent hover:text-accent disabled:opacity-50"
+          >
+            {testingConn ? (
+              <>
+                <Loader2 className="size-3.5 animate-spin" />
+                测试中…
+              </>
+            ) : (
+              <>
+                <Plug className="size-3.5" />
+                测试连接
+              </>
+            )}
+          </button>
+          {testResult ? (
+            <span
+              className={`min-w-0 flex-1 truncate text-2xs font-medium ${
+                testResult.ok ? "text-ok" : "text-danger"
+              }`}
+              title={testResult.message}
+            >
+              {testResult.ok ? "✓ " : "✕ "}
+              {testResult.message}
+            </span>
+          ) : (
+            <div className="flex-1" />
+          )}
+          <button
+            type="button"
+            disabled={saving || testingConn}
             onClick={save}
-            className="flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3.5 text-xs font-semibold text-onaccent shadow-[0_4px_12px_-6px_var(--color-accent)] transition hover:brightness-110 disabled:opacity-60"
+            className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-accent px-3.5 text-xs font-semibold text-onaccent shadow-[0_4px_12px_-6px_var(--color-accent)] transition hover:brightness-110 disabled:opacity-60"
           >
             {saving ? (
               <>

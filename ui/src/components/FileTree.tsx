@@ -427,13 +427,33 @@ export default function FileTree({
   }, [sid, mode, rootPath]);
 
   // 文件操作后刷新：重载所有已展开目录，保持展开状态。
+  // FTP 共用单条控制连接，按顺序逐个刷新避免多个节点同时转圈互相抢锁。
   const firstRefreshRef = useRef(true);
   useEffect(() => {
     if (firstRefreshRef.current) {
       firstRefreshRef.current = false;
       return;
     }
-    expandedRef.current.forEach((key) => {
+    const keys = Array.from(expandedRef.current);
+    if (modeRef.current === "ftp") {
+      let cancelled = false;
+      void (async () => {
+        for (const key of keys) {
+          if (cancelled) return;
+          const node = nodesRef.current.get(key);
+          if (!node) continue;
+          const effectivePath =
+            key === rootPath && rootCwdRef.current
+              ? rootCwdRef.current
+              : node.fullPath;
+          await loadChildren(key, effectivePath, node.depth, node.parentPath, true);
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }
+    keys.forEach((key) => {
       const node = nodesRef.current.get(key);
       if (!node) return;
       void loadChildren(key, node.fullPath, node.depth, node.parentPath, true);

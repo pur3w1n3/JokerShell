@@ -62,6 +62,7 @@ import {
 } from "../lib/backgrounds";
 import { settingsEqual, shouldAdoptExternalSettings } from "../lib/settingsSync";
 import Mascot from "../lib/mascot";
+import { UpdatePanel } from "./UpdatePanel";
 import { BrandIcon } from "../lib/brandIcon";
 
 type Toast = (kind: "error" | "info", text: string) => void;
@@ -1587,7 +1588,7 @@ export default function SettingsDialog({
                     <input
                       type="number"
                       min={1}
-                      className={`${inputCls} w-40`}
+                      className={`${inputCls} !w-40`}
                       value={Number(ai.provider?.maxTokens ?? 4096)}
                       onChange={(e) =>
                         setProviderField("maxTokens", Number(e.target.value) || 4096)
@@ -1755,7 +1756,7 @@ export default function SettingsDialog({
                           type="number"
                           min={1}
                           max={32}
-                          className={`${inputCls} h-7 w-20`}
+                          className={`${inputCls} h-7 !w-20`}
                           value={autoTools.maxRounds}
                           onChange={(e) =>
                             setAi({
@@ -2464,7 +2465,7 @@ export default function SettingsDialog({
                     type="number"
                     min={100}
                     max={100000}
-                    className={`${inputCls} w-40`}
+                    className={`${inputCls} !w-40`}
                     value={terminal.scrollback}
                     onChange={(e) =>
                       setTerminal({
@@ -2474,6 +2475,27 @@ export default function SettingsDialog({
                     }
                   />
                 </Labeled>
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-line/60 bg-input/50 px-3 py-2">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={terminal.confirmMultilinePaste ?? true}
+                    onChange={(e) =>
+                      setTerminal({
+                        ...terminal,
+                        confirmMultilinePaste: e.target.checked,
+                      })
+                    }
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-xs font-medium text-txt1">
+                      粘贴多行内容前确认
+                    </span>
+                    <span className="block text-2xs text-txt3">
+                      粘贴包含换行的命令时弹出预览确认，防止误执行；关闭后静默直接粘贴。
+                    </span>
+                  </span>
+                </label>
                 <div className="flex items-center gap-1.5 border-t border-line/60 pt-3 text-2xs font-semibold uppercase tracking-wider text-txt3">
                   <Palette className="size-3.5 text-accent" />
                   配色方案
@@ -2609,7 +2631,7 @@ export default function SettingsDialog({
                 </Labeled>
                 <div className="text-2xs text-txt3">
                   快捷键：Ctrl+F 搜索 · Ctrl+= / Ctrl+- / Ctrl+0 缩放 ·
-                  Ctrl+Shift+C 复制 · Ctrl+Shift+V 粘贴
+                  Ctrl+Shift+C / Ctrl+Insert 复制 · Ctrl+Shift+V / Ctrl+V / Shift+Insert 粘贴
                 </div>
               </div>
             )}
@@ -3135,15 +3157,15 @@ export default function SettingsDialog({
             {shown.has("shortcuts") && (
               <div className="flex flex-col gap-3">
                 {/* 窗口关闭行为设置 */}
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-input p-3">
-                  <div>
+                <div className="flex items-center justify-between gap-4 rounded-lg border border-line bg-input p-3">
+                  <div className="min-w-0 flex-1">
                     <div className="text-xs font-semibold text-txt1">点击窗口关闭按钮（×）时</div>
-                    <div className="text-2xs text-txt3">
+                    <div className="mt-0.5 text-2xs leading-relaxed text-txt3">
                       最小化到系统托盘后，后台 SSH / RDP / SMB 会话将保持连接，点击托盘图标可随时恢复。
                     </div>
                   </div>
                   <select
-                    className={`${inputCls} h-8 w-40 shrink-0`}
+                    className={`${inputCls} h-8 !w-40 shrink-0`}
                     value={closeAction}
                     onChange={(e) => {
                       const v = e.target.value as "ask" | "tray" | "quit";
@@ -3711,8 +3733,8 @@ export default function SettingsDialog({
             )}
 
             {section === "about" && (
-              <div className="flex flex-col gap-2 text-xs leading-relaxed text-txt2">
-                <div className="flex items-center gap-3 pb-2">
+              <div className="flex flex-col gap-3 text-xs leading-relaxed text-txt2">
+                <div className="flex items-center gap-3 pb-1">
                   <Mascot
                     state="cheer"
                     tone={isLightBackground(background) ? "light" : "dark"}
@@ -3729,6 +3751,7 @@ export default function SettingsDialog({
                     </div>
                   </div>
                 </div>
+                <UpdatePanel autoCheck />
                 <div>
                   架构：Rust 核心（tokio + EventBus）+ Tauri 2 桌面壳 +
                   React/xterm.js 前端。

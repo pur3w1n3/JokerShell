@@ -19,14 +19,14 @@ use jsh_core::{
 use jsh_protocol::bus::EventBus;
 use jsh_protocol::{Command, Event, Request};
 use jsh_pty::{PtySession, TerminalGrid};
-use jsh_serial::{SerialConfig, SerialSession};
+use jsh_serial::{SerialConfig, SerialSession, SerialWriter};
 use jsh_session::SessionManager;
 use jsh_sftp::fs::SftpFileSystem;
 use jsh_sftp::{TransferProgress, TransferQueue};
 use jsh_ssh::{SshSession, SshWriteHandle};
 use jsh_store::{AppStore, KnownHostsStore};
-use jsh_telnet::TelnetSession;
-use jsh_vnc::{VncClient, VncCredentials, VncTlsPolicy};
+use jsh_telnet::{TelnetSession, TelnetWriter};
+use jsh_vnc::{VncClient, VncCredentials, VncTlsPolicy, VncWriter};
 use std::collections::HashMap;
 use tokio::sync::{mpsc, Mutex};
 use tracing::{info, warn};
@@ -567,8 +567,15 @@ impl SessionRecorder {
                 opts.mode(0o600);
             }
             match opts.open(&path) {
-                Ok(f) => {
-                    entry.insert((f, 0, path));
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                    let banner = format!(
+                        "# JokerShell 会话录像 (sid={}, 开始时间: {now})\n",
+                        sid.get()
+                    );
+                    let _ = f.write_all(banner.as_bytes());
+                    entry.insert((f, banner.len() as u64, path));
                 }
                 Err(e) => {
                     warn!("创建会话录像文件失败: {e}");
@@ -579,16 +586,13 @@ impl SessionRecorder {
         let Some((file, total, _)) = files.get_mut(&sid) else {
             return;
         };
-        let mut header = Vec::with_capacity(12);
-        header.extend_from_slice(&Self::timestamp_ms().to_le_bytes());
-        header.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let cleaned = strip_ansi_for_recording(bytes);
+        if cleaned.is_empty() {
+            return;
+        }
         use std::io::Write;
-        if file
-            .write_all(&header)
-            .and_then(|_| file.write_all(bytes))
-            .is_ok()
-        {
-            *total += bytes.len() as u64;
+        if file.write_all(cleaned.as_bytes()).is_ok() {
+            *total += cleaned.len() as u64;
         }
     }
 
@@ -616,6 +620,59 @@ impl SessionRecorder {
     }
 }
 
+/// 清洗终端输出中的 ANSI/VT 控制序列（CSI / OSC / ESC）与不可打印控制符，
+/// 使 `.log` 会话录像可直接用文本编辑器清晰阅读，不再出现二进制头与乱码。
+fn strip_ansi_for_recording(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                // CSI: ESC [ ... (0x40..=0x7E)
+                Some('[') => {
+                    chars.next();
+                    while let Some(nc) = chars.next() {
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: ESC ] ... (BEL 或 ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(nc) = chars.next() {
+                        if nc == '\x07' {
+                            break;
+                        }
+                        if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // 其他 2 字节 ESC 序列
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+                out.push('\n');
+            }
+            continue;
+        }
+        if c == '\n' || c == '\t' || (!c.is_control()) {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// 单个活动会话的运行时句柄。
 struct SessionRuntime {
     grid: Arc<Mutex<TerminalGrid>>,
@@ -624,11 +681,11 @@ struct SessionRuntime {
     write: SessionWriter,
     /// SSH 会话的 SFTP 文件系统（用于列目录/传输/SFTP 探测）。
     sftp: Option<Arc<SftpFileSystem>>,
-    /// Telnet 会话句柄（保活/扩展用；写路径走 SessionWriter::Telnet）。
+    /// Telnet 会话句柄（保活/扩展用；写路径走独立 TelnetWriter 避免读阻塞写）。
     #[allow(dead_code)]
     telnet: Option<Arc<Mutex<TelnetSession>>>,
-    /// VNC 客户端（输入发送）。
-    vnc: Option<Arc<Mutex<VncClient>>>,
+    /// VNC 无锁输入写句柄（读写分离，不与帧解码抢锁）。
+    vnc: Option<VncWriter>,
     /// RDP 输入通道。
     rdp_input_tx: Option<mpsc::Sender<jsh_rdp::client::RdpInput>>,
     /// SSH 端口转发器（L/R/D）。用 Arc 包裹：分发 AddForward 时先克隆出
@@ -647,9 +704,9 @@ struct SessionRuntime {
 enum SessionWriter {
     Ssh(SshWriteHandle),
     Local(Arc<Mutex<PtySession>>),
-    Telnet(Arc<Mutex<TelnetSession>>),
-    /// 串口会话：字节流与本地 PTY 一样直接收发。
-    Serial(Arc<Mutex<SerialSession>>),
+    Telnet(TelnetWriter),
+    /// 串口会话：独立写句柄，不与读任务竞争锁。
+    Serial(SerialWriter),
     /// 虚拟通道终端（如 SMB WMI 交互式命令执行）：把前端按键送入后台命令循环。
     Channel(mpsc::Sender<Vec<u8>>),
     /// VNC/RDP 等图形会话：无文本写入通道。
@@ -692,6 +749,11 @@ pub struct AppRuntime {
     agent_forwarding: Arc<AtomicBool>,
     /// 图形会话规格：设置（分辨率档位/帧率）+ 前端最近上报的画布尺寸。
     gfx: Arc<std::sync::RwLock<GfxRuntimeState>>,
+    /// Windows ConPTY（portable-pty 启用了 PSEUDOCONSOLE_INHERIT_CURSOR）启动时会先发
+    /// `\x1b[6n]`（DSR）并阻塞等待 `\x1b[row;colR`；若前端终端尚未挂好事件监听，该查询
+    /// 会丢失导致 Local Shell 永久黑屏。此处记录待应答时间戳：若前端正常应答则由
+    /// `write_pty` 清除（零冲突）；若超时未收到前端应答则由 Rust 按真实网格光标兜底应答。
+    pending_dsr: DashMap<SessionId, std::time::Instant>,
 }
 
 /// 计算是否需要为 RDP NT hash 预启用受限管理员。
@@ -777,6 +839,7 @@ impl AppRuntime {
                 crate::settings::GraphicsSettings::default(),
                 None,
             ))),
+            pending_dsr: DashMap::new(),
         }
     }
 
@@ -1169,7 +1232,7 @@ impl AppRuntime {
                             }
                         }
                         SessionWriter::Telnet(t) => {
-                            let _ = t.lock().await.resize(cols, rows).await;
+                            let _ = t.resize(cols, rows).await;
                         }
                         SessionWriter::Serial(_)
                         | SessionWriter::Channel(_)
@@ -1329,40 +1392,27 @@ impl AppRuntime {
             Command::SendVncInput { session_id, event } => {
                 if let Some(rt) = self.runtimes.get(&session_id) {
                     if let Some(vnc) = &rt.vnc {
-                        let mut client = vnc.lock().await;
                         let r = match &event {
-                            jsh_core::InputEvent::MouseMove { x, y } => {
-                                client.send_pointer_event(*x, *y, 0).await
-                            }
+                            jsh_core::InputEvent::MouseMove { x, y } => vnc.send_mouse_move(*x, *y),
                             jsh_core::InputEvent::MouseButton {
                                 button,
                                 pressed,
                                 x,
                                 y,
-                            } => {
-                                let mut mask = 0u8;
-                                if *pressed {
-                                    mask = match button {
-                                        0 => 1, // 左键
-                                        1 => 2, // 中键
-                                        2 => 4, // 右键
-                                        _ => 0,
-                                    };
-                                }
-                                client.send_pointer_event(*x, *y, mask).await
-                            }
+                            } => vnc.send_mouse_button(*button, *pressed, *x, *y),
                             jsh_core::InputEvent::KeyDown { code, .. } => {
-                                client.send_key_event(*code, true).await
+                                vnc.send_key_event(*code, true)
                             }
                             jsh_core::InputEvent::KeyUp { code, .. } => {
-                                client.send_key_event(*code, false).await
+                                vnc.send_key_event(*code, false)
                             }
-                            jsh_core::InputEvent::Clipboard(text) => {
-                                client.send_client_cut_text(text).await
+                            jsh_core::InputEvent::Clipboard(text) => vnc.send_client_cut_text(text),
+                            jsh_core::InputEvent::ClipboardFiles(_) => {
+                                Err(jsh_core::DomainError::protocol(
+                                    "vnc",
+                                    "标准 VNC (RFB) 协议不支持文件传输",
+                                ))
                             }
-                            jsh_core::InputEvent::ClipboardFiles(_) => Err(
-                                jsh_core::DomainError::protocol("vnc", "VNC 剪贴板不支持文件传输"),
-                            ),
                         };
                         if let Err(e) = r {
                             tracing::warn!("VNC 输入发送失败: {e}");
@@ -2233,13 +2283,12 @@ impl AppRuntime {
         sid: SessionId,
         profile: &jsh_core::ConnectionProfile,
     ) -> jsh_core::Result<()> {
-        let session = TelnetSession::connect(&profile.host, profile.port, (100, 30)).await?;
-        let session = Arc::new(Mutex::new(session));
+        let mut session = TelnetSession::connect(&profile.host, profile.port, (100, 30)).await?;
+        let writer = session.writer();
         let grid = Arc::new(Mutex::new(TerminalGrid::new(100, 30)));
         let alive = Arc::new(AtomicBool::new(true));
         let alive_for_task = alive.clone();
 
-        let pump_session = session.clone();
         let bus = self.bus.clone();
         let grid_for_task = grid.clone();
         let recorder = self.recorder.clone();
@@ -2249,11 +2298,13 @@ impl AppRuntime {
                 if !alive_for_task.load(Ordering::Relaxed) {
                     break;
                 }
-                let read_fut = async { pump_session.lock().await.read_chunk().await };
                 tokio::select! {
-                    res = read_fut => {
+                    res = session.read_chunk() => {
                         match res {
                             Ok(data) => {
+                                if data.is_empty() {
+                                    continue;
+                                }
                                 {
                                     let mut g = grid_for_task.lock().await;
                                     g.advance(&data);
@@ -2277,7 +2328,7 @@ impl AppRuntime {
                         }
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {
-                        let _ = pump_session.lock().await.keepalive_if_idle().await;
+                        let _ = session.keepalive_if_idle().await;
                     }
                 }
             }
@@ -2289,9 +2340,9 @@ impl AppRuntime {
             SessionRuntime {
                 grid,
                 local_rx: None,
-                write: SessionWriter::Telnet(session.clone()),
+                write: SessionWriter::Telnet(writer),
                 sftp: None,
-                telnet: Some(session),
+                telnet: None,
                 vnc: None,
                 rdp_input_tx: None,
                 alive,
@@ -2330,65 +2381,86 @@ impl AppRuntime {
         let mut client =
             VncClient::connect_with_policy(&profile.host, profile.port, &vnc_creds, tls_policy)
                 .await?;
+        // 读写分离：输入走无锁 VncWriter，读循环独占 VncClient，彻底消除操作卡顿。
+        let vnc_writer = client.detach_writer();
         client.request_full_update().await?;
         let (width, height) = client.size();
-        let client = Arc::new(Mutex::new(client));
         let alive = Arc::new(AtomicBool::new(true));
         let alive_for_task = alive.clone();
         // 帧率上限来自设置（默认 30fps）：节流间隔 = 1000/fps。
         let frame_interval =
             std::time::Duration::from_millis(u64::from(1000 / self.gfx_spec().fps.max(1)));
 
-        let pump_client = client.clone();
         let bus = self.bus.clone();
         tokio::spawn(async move {
             let mut last_emit = tokio::time::Instant::now() - std::time::Duration::from_secs(1);
+            let mut pending_dirty = false;
+            let flush_frame = |client: &mut VncClient,
+                               bus: &EventBus,
+                               last_emit: &mut tokio::time::Instant,
+                               pending_dirty: &mut bool| {
+                if let Some((x, y, w, h)) = client.take_dirty() {
+                    let rgba = client.framebuffer.rgba_rect(x, y, w, h);
+                    let fw = client.framebuffer.width as u16;
+                    let fh = client.framebuffer.height as u16;
+                    bus.publish(Event::FrameUpdated {
+                        session_id: sid,
+                        left: x,
+                        top: y,
+                        width: w,
+                        height: h,
+                        stride: w * 4,
+                        fb_width: fw,
+                        fb_height: fh,
+                        rgba,
+                        at_ms: 0,
+                    });
+                    *last_emit = tokio::time::Instant::now();
+                }
+                *pending_dirty = false;
+            };
             loop {
                 if !alive_for_task.load(Ordering::Relaxed) {
                     break;
                 }
-                let res = {
-                    let mut c = pump_client.lock().await;
-                    c.read_update().await
-                };
-                match res {
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
-                // 节流合并：多次变化只推一次合并后的矩形，而不是每帧整屏 3MB。
-                if last_emit.elapsed() >= frame_interval {
-                    let (rect, rgba, fw, fh) = {
-                        let mut c = pump_client.lock().await;
-                        match c.take_dirty() {
-                            Some((x, y, w, h)) => (
-                                Some((x, y, w, h)),
-                                c.framebuffer.rgba_rect(x, y, w, h),
-                                c.framebuffer.width as u16,
-                                c.framebuffer.height as u16,
-                            ),
-                            None => (None, Vec::new(), 0, 0),
+                if pending_dirty {
+                    let deadline = last_emit + frame_interval;
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(deadline) => {
+                            flush_frame(&mut client, &bus, &mut last_emit, &mut pending_dirty);
+                            continue;
                         }
-                    };
-                    if let Some((x, y, w, h)) = rect {
-                        bus.publish(Event::FrameUpdated {
-                            session_id: sid,
-                            left: x,
-                            top: y,
-                            width: w,
-                            height: h,
-                            stride: w * 4,
-                            fb_width: fw,
-                            fb_height: fh,
-                            rgba,
-                            // VNC 不参与 RDP 延迟诊断：时间戳留 0，前端跳过统计。
-                            at_ms: 0,
-                        });
-                        last_emit = tokio::time::Instant::now();
+                        res = client.read_update() => {
+                            match res {
+                                Ok(_) => {
+                                    pending_dirty = true;
+                                    if last_emit.elapsed() >= frame_interval {
+                                        flush_frame(&mut client, &bus, &mut last_emit, &mut pending_dirty);
+                                    }
+                                    let _ = client.request_incremental_update().await;
+                                }
+                                Err(e) => {
+                                    tracing::warn!("VNC 读循环退出 (sid={sid:?}): {e}");
+                                    break;
+                                }
+                            }
+                        }
                     }
-                }
-                {
-                    let mut c = pump_client.lock().await;
-                    let _ = c.request_incremental_update().await;
+                } else {
+                    match client.read_update().await {
+                        Ok(_) => {
+                            pending_dirty = true;
+                            if last_emit.elapsed() >= frame_interval {
+                                flush_frame(&mut client, &bus, &mut last_emit, &mut pending_dirty);
+                            }
+                            let _ = client.request_incremental_update().await;
+                        }
+                        Err(e) => {
+                            tracing::warn!("VNC 读循环退出 (sid={sid:?}): {e}");
+                            break;
+                        }
+                    }
                 }
             }
             alive_for_task.store(false, Ordering::Relaxed);
@@ -2402,7 +2474,7 @@ impl AppRuntime {
                 write: SessionWriter::Graphics,
                 sftp: None,
                 telnet: None,
-                vnc: Some(client),
+                vnc: Some(vnc_writer),
                 rdp_input_tx: None,
                 alive,
                 forwarder: None,
@@ -2778,32 +2850,26 @@ impl AppRuntime {
         )?;
         let setup: jsh_core::Result<()> = async {
             self.sessions.drive(sid, SessionEvent::AuthOk)?;
-            let serial = Arc::new(Mutex::new(SerialSession::connect(config).await?));
+            let mut serial = SerialSession::connect(config).await?;
+            let serial_writer = serial.writer();
             let grid = Arc::new(Mutex::new(TerminalGrid::new(100, 30)));
             let alive = Arc::new(AtomicBool::new(true));
             let alive_for_task = alive.clone();
             let bus = self.bus.clone();
             let grid_for_task = grid.clone();
             let recorder = self.recorder.clone();
-            let serial_for_task = serial.clone();
             tokio::spawn(async move {
                 loop {
                     if !alive_for_task.load(Ordering::Relaxed) {
                         break;
                     }
-                    // 带超时的读：避免阻塞 Mutex 导致写入（terminal_input）永远排队。
-                    let res = tokio::time::timeout(
-                        std::time::Duration::from_millis(200),
-                        serial_for_task.lock().await.read_chunk(),
-                    )
-                    .await;
-                    let chunk = match res {
-                        Ok(Ok(data)) => data,
-                        Ok(Err(e)) => {
+                    // 读写已分离，直接阻塞读无需 200ms 超时取消，避免串口丢字节与输入延迟。
+                    let chunk = match serial.read_chunk().await {
+                        Ok(data) => data,
+                        Err(e) => {
                             tracing::warn!("串口读取失败 sid={sid}: {e}");
                             break;
                         }
-                        Err(_) => continue,
                     };
                     if chunk.is_empty() {
                         // read_chunk 约定：EOF 返回空 Vec。继续循环会 100% 忙等。
@@ -2827,7 +2893,7 @@ impl AppRuntime {
                 SessionRuntime {
                     grid,
                     local_rx: None,
-                    write: SessionWriter::Serial(serial),
+                    write: SessionWriter::Serial(serial_writer),
                     sftp: None,
                     telnet: None,
                     vnc: None,
@@ -2921,10 +2987,7 @@ impl AppRuntime {
             return Ok(());
         }
         if let Some(vnc) = vnc {
-            let mut client = vnc.lock().await;
-            client
-                .request_full_update()
-                .await
+            vnc.request_full_update()
                 .map_err(|e| jsh_core::DomainError::protocol("vnc", e.to_string()))?;
             return Ok(());
         }
@@ -3020,38 +3083,20 @@ impl AppRuntime {
             .get(&session_id)
             .ok_or_else(|| jsh_core::DomainError::user("会话不存在或已关闭"))?;
         if let Some(vnc) = &rt.vnc {
-            let mut client = vnc.lock().await;
             let r = match &event {
-                jsh_core::InputEvent::MouseMove { x, y } => {
-                    client.send_pointer_event(*x, *y, 0).await
-                }
+                jsh_core::InputEvent::MouseMove { x, y } => vnc.send_mouse_move(*x, *y),
                 jsh_core::InputEvent::MouseButton {
                     button,
                     pressed,
                     x,
                     y,
-                } => {
-                    let mut mask = 0u8;
-                    if *pressed {
-                        mask = match button {
-                            0 => 1,
-                            1 => 2,
-                            2 => 4,
-                            _ => 0,
-                        };
-                    }
-                    client.send_pointer_event(*x, *y, mask).await
-                }
-                jsh_core::InputEvent::KeyDown { code, .. } => {
-                    client.send_key_event(*code, true).await
-                }
-                jsh_core::InputEvent::KeyUp { code, .. } => {
-                    client.send_key_event(*code, false).await
-                }
-                jsh_core::InputEvent::Clipboard(text) => client.send_client_cut_text(text).await,
+                } => vnc.send_mouse_button(*button, *pressed, *x, *y),
+                jsh_core::InputEvent::KeyDown { code, .. } => vnc.send_key_event(*code, true),
+                jsh_core::InputEvent::KeyUp { code, .. } => vnc.send_key_event(*code, false),
+                jsh_core::InputEvent::Clipboard(text) => vnc.send_client_cut_text(text),
                 jsh_core::InputEvent::ClipboardFiles(_) => Err(jsh_core::DomainError::protocol(
                     "vnc",
-                    "VNC 剪贴板不支持文件传输",
+                    "标准 VNC (RFB) 协议不支持文件传输，请配合 SFTP / SMB / FTP 或 RDP 使用",
                 )),
             };
             r.map_err(|e| jsh_core::DomainError::protocol("vnc", e.to_string()))?;
@@ -3071,13 +3116,15 @@ impl AppRuntime {
                 let _ = h.write(data).await;
             }
             SessionWriter::Local(p) => {
+                // 前端（xterm.js）已向 PTY 写回数据（含 DSR 应答），取消 Rust 侧兜底计时。
+                self.pending_dsr.remove(&session_id);
                 let _ = p.lock().await.write(data);
             }
             SessionWriter::Telnet(t) => {
-                let _ = t.lock().await.write(data).await;
+                let _ = t.write(data).await;
             }
             SessionWriter::Serial(s) => {
-                let _ = s.lock().await.write(data).await;
+                let _ = s.write(data).await;
             }
             SessionWriter::Channel(tx) => {
                 let _ = tx.send(data.to_vec()).await;
@@ -3089,6 +3136,7 @@ impl AppRuntime {
     async fn close_session(&self, session_id: SessionId) {
         // 关闭会话时中止该会话的 AI 自动工具调用（含在途工具与待确认）。
         self.cancel_ai_runs(Some(session_id));
+        self.pending_dsr.remove(&session_id);
         if let Some((_, rt)) = self.runtimes.remove(&session_id) {
             rt.alive.store(false, Ordering::Relaxed);
             for (h, _) in rt.forward_handles.values() {
@@ -3103,9 +3151,12 @@ impl AppRuntime {
                     p.lock().await.close();
                 }
                 SessionWriter::Serial(s) => {
-                    s.lock().await.close().await;
+                    s.close().await;
                 }
-                SessionWriter::Telnet(_) | SessionWriter::Channel(_) | SessionWriter::Graphics => {
+                SessionWriter::Telnet(t) => {
+                    t.close().await;
+                }
+                SessionWriter::Channel(_) | SessionWriter::Graphics => {
                     // Telnet/VNC/RDP：置 alive=false 即终止 pump；RDP 额外通知优雅断开。
                     if let Some(tx) = &rt.rdp_input_tx {
                         let _ = tx.try_send(jsh_rdp::client::RdpInput::Close);
@@ -3249,10 +3300,12 @@ impl AppRuntime {
                         }
                     }
                 };
+                if jsh_pty::has_dsr_request(&chunk) {
+                    self.pending_dsr
+                        .entry(sid)
+                        .or_insert_with(std::time::Instant::now);
+                }
                 if let Some(rt) = self.runtimes.get(&sid) {
-                    // DSR（`\x1b[6n`）不再在 Rust 侧抢答：前端 xterm.js 会自行上报真实
-                    // 光标位置并经 terminal_input → WritePty 写回 PTY。旧的写死
-                    // `\x1b[1;1R` 应答已移除（会与前端应答冲突并导致光标错乱）。
                     {
                         let mut g = rt.grid.lock().await;
                         g.advance(&chunk);
@@ -3263,6 +3316,27 @@ impl AppRuntime {
                     session_id: sid,
                     chunk,
                 });
+            }
+            // ConPTY DSR 兜底：若 `\x1b[6n` 发出已超过 120ms 仍未收到前端写回，
+            // 说明前端挂监听前丢失了首包查询，由 Rust 按当前真实网格光标补答解除阻塞。
+            let dsr_timed_out = self
+                .pending_dsr
+                .get(&sid)
+                .map(|t| t.elapsed() >= std::time::Duration::from_millis(120))
+                .unwrap_or(false);
+            if dsr_timed_out {
+                self.pending_dsr.remove(&sid);
+                let local_target = self.runtimes.get(&sid).and_then(|rt| match &rt.write {
+                    SessionWriter::Local(p) => Some((rt.grid.clone(), p.clone())),
+                    _ => None,
+                });
+                if let Some((grid, pty)) = local_target {
+                    let resp = grid.lock().await.dsr_cursor_report();
+                    tracing::debug!(
+                        "pump_local: DSR 超时未收到前端应答，兜底回写光标位置 sid={sid:?}"
+                    );
+                    let _ = pty.lock().await.write(&resp);
+                }
             }
         }
     }
@@ -3681,8 +3755,13 @@ async fn try_windows_os_kind(session: &SshHandle) -> Option<String> {
 /// 所有错误只记 debug 日志并返回 None（或 Windows 保守兜底 windows10），不阻断连接。
 #[cfg(windows)]
 fn detect_local_os_kind() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    // 纯 GUI 进程（windows_subsystem = "windows"）派生控制台子进程必须带
+    // CREATE_NO_WINDOW，否则打开 Local Shell 时会弹出黑框一闪而过并抢走窗口焦点。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const PS: &str = "$k=Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion'; Write-Output ('ProductName=' + $k.ProductName); Write-Output ('CurrentBuild=' + $k.CurrentBuild); Write-Output ('DisplayVersion=' + $k.DisplayVersion)";
     if let Ok(out) = std::process::Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", PS])
         .output()
     {
@@ -3695,6 +3774,7 @@ fn detect_local_os_kind() -> Option<String> {
     }
     // 注册表 / PowerShell 不可用时的兜底：cmd /c ver。
     if let Ok(out) = std::process::Command::new("cmd")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["/c", "ver"])
         .output()
     {

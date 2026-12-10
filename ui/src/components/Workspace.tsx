@@ -9,6 +9,10 @@ import {
   useState,
   type DragEvent,
 } from "react";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
+import "@xterm/xterm/css/xterm.css";
 import {
   AlertCircle,
   Copy,
@@ -162,6 +166,7 @@ interface WorkspaceProps {
   onAiStarted?: () => void;
   authReport: string;
   terminalSettings: AppSettings["terminal"];
+  onSilenceMultilinePaste?: () => void;
   onAiTextReset: () => void;
   onOpenSettings: () => void;
   onBackToConnections: () => void;
@@ -214,6 +219,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
     onAiStarted,
     authReport,
     terminalSettings,
+    onSilenceMultilinePaste,
     onAiTextReset,
     onOpenSettings,
     onBackToConnections,
@@ -639,6 +645,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
           const gfx = s.proto === "RDP" || s.proto === "VNC";
           const isFtp = s.proto === "FTP";
           const isSmbFileOnlyLeaf = s.proto === "SMB" && !s.smbWmi;
+          const isFileOnlyLeaf = isFtp || isSmbFileOnlyLeaf;
           const isActive = s.sid === sid;
           // 标签是否当前可见：同一标签内的所有分屏窗格都应显示，
           // 只有 activePaneId 那个获得焦点。
@@ -657,18 +664,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                   onToast={onToast}
                   detached={detached}
                 />
-              ) : isFtp ? (
-                <div className="grid min-h-0 flex-1 place-items-center bg-termbg px-8 text-center text-xs leading-relaxed text-txt3">
-                  <div>
-                    <div className="pb-1 text-sm font-semibold text-txt2">
-                      FTP 文件会话
-                    </div>
-                    使用左侧文件面板浏览 / 编辑 / 上传下载远程文件；
-                    <br />
-                    FTP 会话不提供终端。
-                  </div>
-                </div>
-              ) : isSmbFileOnlyLeaf ? (
+              ) : isFileOnlyLeaf ? (
                 <div className="flex min-h-0 flex-1 justify-center bg-bg/40 p-3">
                   <div className="flex min-h-0 w-full max-w-5xl flex-1 flex-col overflow-hidden rounded-xl border border-line/80 bg-panel/60 shadow-sm">
                     <FilePanel
@@ -685,7 +681,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                       onFileViewChange={setActiveFileView}
                       onToast={onToast}
                       onRemoteDownload={handleRemoteDrop}
-                      mode="smb"
+                      mode={isFtp ? "ftp" : "smb"}
                       transferTasks={transferTasks}
                       centered
                     />
@@ -703,6 +699,8 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                   fontFamily={terminalSettings.fontFamily ?? ""}
                   lineHeight={terminalSettings.lineHeight ?? 1.25}
                   cursorStyle={terminalSettings.cursorStyle ?? "block"}
+                  confirmMultilinePaste={terminalSettings.confirmMultilinePaste ?? true}
+                  onSilenceMultilinePaste={onSilenceMultilinePaste}
                   onToast={onToast}
                   prefill={detached}
                   onReconnect={() => onReconnect(s.sid)}
@@ -743,17 +741,32 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
       {/* 左侧活动栏（连接管理视图下隐藏，标签栏常驻） */}
       {!compact && (
       <div className="flex w-[52px] shrink-0 flex-col items-center gap-1 border-r border-line/80 bg-panel/60 py-2.5">
-        <div
-          className="grid size-9 place-items-center rounded-xl text-onaccent shadow-[0_4px_14px_-4px_var(--color-accent)]"
-          style={{
-            background:
-              "linear-gradient(135deg, color-mix(in srgb, var(--color-accent) 88%, #fff 12%), var(--color-accent))",
-          }}
-        >
-          <AppLogo mono className="size-5" />
-        </div>
+        {detached ? (
+          <div
+            className="grid size-9 place-items-center rounded-xl text-onaccent shadow-[0_4px_14px_-4px_var(--color-accent)]"
+            style={{
+              background:
+                "linear-gradient(135deg, color-mix(in srgb, var(--color-accent) 88%, #fff 12%), var(--color-accent))",
+            }}
+          >
+            <AppLogo mono className="size-5" />
+          </div>
+        ) : (
+          <button
+            type="button"
+            title="返回连接管理"
+            onClick={onBackToConnections}
+            className="grid size-9 place-items-center rounded-xl text-onaccent shadow-[0_4px_14px_-4px_var(--color-accent)] transition hover:brightness-110 active:scale-95"
+            style={{
+              background:
+                "linear-gradient(135deg, color-mix(in srgb, var(--color-accent) 88%, #fff 12%), var(--color-accent))",
+            }}
+          >
+            <AppLogo mono className="size-5" />
+          </button>
+        )}
         <div className="my-1.5 h-px w-6 bg-line/80" />
-        {canFiles && (
+        {canFiles && active.proto !== "FTP" && !(active.proto === "SMB" && !active.smbWmi) && (
           <SideIcon
             label="文件工作区"
             active={showFiles}
@@ -893,7 +906,10 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
         {/* 主内容三栏（连接管理视图下隐藏，仅保留标签栏） */}
         {!compact && (
         <div className="flex min-h-0 flex-1">
-          {showFiles && canFiles && !(active.proto === "SMB" && !active.smbWmi) && (
+          {showFiles &&
+            canFiles &&
+            active.proto !== "FTP" &&
+            !(active.proto === "SMB" && !active.smbWmi) && (
             <FilePanel
               sid={activeSid}
               cwd={cwd}
@@ -939,19 +955,21 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
             }}
           >
             <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line/70 bg-panel/30 px-3">
-              <span className="grid size-6 place-items-center rounded-md bg-accentdim text-accent">
+              <span className="grid size-6 shrink-0 place-items-center rounded-md bg-accentdim text-accent">
                 <BrandIcon name="terminal" className="size-3.5" />
               </span>
-              <span className="text-xs font-semibold">
+              <span className="shrink-0 whitespace-nowrap text-xs font-semibold">
                 {isGraphics
                   ? "图形会话"
-                  : active.proto === "SMB" && !active.smbWmi
-                    ? "SMB 文件"
-                    : "终端"}
+                  : active.proto === "FTP"
+                    ? "FTP 文件"
+                    : active.proto === "SMB" && !active.smbWmi
+                      ? "SMB 文件"
+                      : "终端"}
               </span>
-              <span className="h-3.5 w-px bg-line" />
+              <span className="h-3.5 w-px shrink-0 bg-line" />
               <span
-                className="rounded-md px-1.5 py-0.5 font-mono text-2xs font-bold"
+                className="shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5 font-mono text-2xs font-bold"
                 style={{
                   color: protoIconMeta(active.proto).color,
                   background: `color-mix(in srgb, ${protoIconMeta(active.proto).color} 12%, transparent)`,
@@ -1004,21 +1022,23 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
               >
                 <Network className="size-3.5" />
               </button>
-              <button
-                title={
-                  reconnecting[activeSid]
-                    ? "正在重新连接…"
-                    : "重新连接（原地重连：保留标签、终端缓冲与分屏）"
-                }
-                disabled={reconnecting[activeSid]}
-                className="grid size-7 place-items-center rounded-lg text-txt3 transition hover:bg-raised hover:text-txt1 disabled:opacity-50"
-                onClick={() => onReconnect(activeSid)}
-              >
-                <BrandIcon
-                  name="refresh"
-                  className={`size-3.5 ${reconnecting[activeSid] ? "animate-spin" : ""}`}
-                />
-              </button>
+              {active.proto !== "FTP" && !(active.proto === "SMB" && !active.smbWmi) && (
+                <button
+                  title={
+                    reconnecting[activeSid]
+                      ? "正在重新连接…"
+                      : "重新连接（原地重连：保留标签、终端缓冲与分屏）"
+                  }
+                  disabled={reconnecting[activeSid]}
+                  className="grid size-7 place-items-center rounded-lg text-txt3 transition hover:bg-raised hover:text-txt1 disabled:opacity-50"
+                  onClick={() => onReconnect(activeSid)}
+                >
+                  <BrandIcon
+                    name="refresh"
+                    className={`size-3.5 ${reconnecting[activeSid] ? "animate-spin" : ""}`}
+                  />
+                </button>
+              )}
               {!isGraphics &&
                 active.proto !== "FTP" &&
                 !(active.proto === "SMB" && !active.smbWmi) && (
@@ -1029,7 +1049,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                           ? `关闭会话录像（文件在用户数据目录 sessions/；已录 ${recStatus?.bytes ?? 0} 字节）`
                           : "开启会话录像（默认关闭；含敏感输出，仅存本机）"
                       }
-                      className={`grid h-6 place-items-center rounded-md px-1.5 text-2xs font-semibold transition hover:bg-raised ${
+                      className={`inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 text-2xs font-semibold transition hover:bg-raised ${
                         recordingEnabled ? "bg-danger/10 text-danger" : "text-txt3"
                       }`}
                       onClick={() => {
@@ -1040,7 +1060,8 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                         );
                       }}
                     >
-                      <span className="mr-1">●</span>录像
+                      <span>●</span>
+                      <span>录像</span>
                     </button>
                     {recordingEnabled && recStatus?.active && (
                       <span
@@ -1059,7 +1080,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                       ? "SSH Agent 转发已开启（需本机 ssh-agent；关闭以提升安全性）"
                       : "开启 SSH Agent 转发（默认关闭，需本机 ssh-agent，对新建连接生效）"
                   }
-                  className={`grid h-6 place-items-center rounded-md px-1.5 text-2xs font-semibold transition hover:bg-raised ${
+                  className={`inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 text-2xs font-semibold transition hover:bg-raised ${
                     agentForwarding ? "bg-ok/10 text-ok" : "text-txt3"
                   }`}
                   onClick={() => {
@@ -1529,6 +1550,8 @@ function TerminalView({
   fontFamily,
   lineHeight,
   cursorStyle,
+  confirmMultilinePaste = true,
+  onSilenceMultilinePaste,
   onToast,
   onReconnect,
   prefill,
@@ -1548,6 +1571,10 @@ function TerminalView({
   fontFamily: string;
   lineHeight: number;
   cursorStyle: "block" | "bar" | "underline";
+  /** 粘贴包含换行的多行命令前是否弹确认提示（false 时静默直接粘贴）。 */
+  confirmMultilinePaste?: boolean;
+  /** 用户在确认框勾选「以后不再提示」时持久化静默设置。 */
+  onSilenceMultilinePaste?: () => void;
   onToast: (kind: "error" | "info", text: string) => void;
   onReconnect?: () => void;
   /** 拆分窗口移动标签：挂载时从后端恢复历史画面。 */
@@ -1564,7 +1591,19 @@ function TerminalView({
   const zmodemNotifiedRef = useRef<Set<ZmodemSignal>>(new Set());
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const confirmMultilinePasteRef = useRef(confirmMultilinePaste);
+  confirmMultilinePasteRef.current = confirmMultilinePaste;
+  const onSilenceMultilinePasteRef = useRef(onSilenceMultilinePaste);
+  onSilenceMultilinePasteRef.current = onSilenceMultilinePaste;
   const [termCtx, setTermCtx] = useState<{ x: number; y: number } | null>(null);
+  // 多行粘贴二次确认：防止误贴含换行的脚本/多条命令直接执行；支持勾选静默。
+  const [pendingPaste, setPendingPaste] = useState<{
+    text: string;
+    lines: number;
+  } | null>(null);
+  const [silenceFuturePaste, setSilenceFuturePaste] = useState(false);
   // SSH 服务端修改弹框（登录审计面：pam_lastlog / auditd 排除）。
   const [serverModOpen, setServerModOpen] = useState(false);
   const fitRef = useRef<any>(null);
@@ -1626,10 +1665,85 @@ function TerminalView({
     requestAnimationFrame(() => termRef.current?.focus());
   }, []);
 
+  /** 复制终端选中文本：空选区不覆盖剪贴板；Tauri 下优先走原生剪贴板接口。 */
+  const copyTerminalText = useCallback((text: string) => {
+    if (!text) return;
+    if (isTauri) {
+      void api
+        .clipboardWriteText(text)
+        .catch(() => navigator.clipboard.writeText(text).catch(() => {}));
+    } else {
+      void navigator.clipboard.writeText(text).catch(() => {});
+    }
+  }, []);
+
+  /** 读取系统剪贴板文本：Tauri 下优先走 Rust 原生剪贴板（不受 WebView 权限限制）。 */
+  const readTerminalClipboard = useCallback(async (): Promise<string> => {
+    if (isTauri) {
+      try {
+        const text = await api.clipboardReadText();
+        if (text != null) return text;
+      } catch {
+        // 失败时退回 Web Clipboard API
+      }
+    }
+    return navigator.clipboard.readText().catch(() => "");
+  }, []);
+
+  /** 统一粘贴入口：含换行且未静默时弹出多行确认，防止误贴脚本立即执行。 */
+  const requestPaste = useCallback((text: string) => {
+    if (!text) return;
+    if (confirmMultilinePasteRef.current && /[\r\n]/.test(text)) {
+      const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      const lines = normalized.split("\n").length;
+      setSilenceFuturePaste(false);
+      setPendingPaste({ text, lines });
+      return;
+    }
+    termRef.current?.paste(text);
+  }, []);
+
+  const pasteFromClipboard = useCallback(async () => {
+    const text = await readTerminalClipboard();
+    if (text) requestPaste(text);
+  }, [readTerminalClipboard, requestPaste]);
+
+  const cancelPendingPaste = useCallback(() => {
+    setPendingPaste(null);
+    setSilenceFuturePaste(false);
+    requestAnimationFrame(() => termRef.current?.focus());
+  }, []);
+
+  const confirmPendingPaste = useCallback(() => {
+    setPendingPaste((cur) => {
+      if (!cur) return null;
+      const text = cur.text;
+      if (silenceFuturePaste) {
+        confirmMultilinePasteRef.current = false;
+        onSilenceMultilinePasteRef.current?.();
+      }
+      requestAnimationFrame(() => {
+        termRef.current?.focus();
+        termRef.current?.paste(text);
+      });
+      return null;
+    });
+    setSilenceFuturePaste(false);
+  }, [silenceFuturePaste]);
+
+  const copyTerminalTextRef = useRef(copyTerminalText);
+  copyTerminalTextRef.current = copyTerminalText;
+  const pasteFromClipboardRef = useRef(pasteFromClipboard);
+  pasteFromClipboardRef.current = pasteFromClipboard;
+  const requestPasteRef = useRef(requestPaste);
+  requestPasteRef.current = requestPaste;
+
   useEffect(() => {
     let disposed = false;
     let unlistenOut: (() => void) | undefined;
     let oscPrompt: { dispose(): void } | undefined;
+    let unbindNativePaste: (() => void) | undefined;
+    let snapshotFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 
     // 每个会话（sid）一套全新检测器；effect 仅在 sid 变化时重跑，
     // 因此这里同时清空 UI 层去重集合，避免换会话后沿用旧提示状态。
@@ -1637,13 +1751,6 @@ function TerminalView({
     zmodemNotifiedRef.current.clear();
 
     void (async () => {
-      const [{ Terminal }, { FitAddon }, { SearchAddon }] = await Promise.all([
-        import("@xterm/xterm"),
-        import("@xterm/addon-fit"),
-        import("@xterm/addon-search"),
-      ]);
-      // @ts-ignore - xterm CSS 由打包器处理
-      await import("@xterm/xterm/css/xterm.css");
       if (disposed || !containerRef.current) return;
 
       const latest = settingsRef.current;
@@ -1656,6 +1763,8 @@ function TerminalView({
         scrollback: Math.max(100, latest.scrollback),
         theme: toXtermTheme(theme),
         cursorBlink: true,
+        cursorWidth: 2,
+        cursorInactiveStyle: "outline",
         cursorStyle:
           latest.cursorStyle === "bar" || latest.cursorStyle === "underline"
             ? latest.cursorStyle
@@ -1666,6 +1775,17 @@ function TerminalView({
       term.loadAddon(fit);
       term.loadAddon(search);
       term.open(containerRef.current);
+      // xterm.js 5.x 在未收到原生 textarea focus/keypress 前 isCursorInitialized 为 false
+      // （打开瞬间未获焦、中文 IME 输入、分屏非焦点窗格都会导致完全无光标显示）；
+      // 打开后立即标记光标已初始化并刷新，确保所有终端（Local/SSH/Telnet/Serial）始终可见光标。
+      const core = (
+        term as unknown as {
+          _core?: { coreService?: { isCursorInitialized?: boolean } };
+        }
+      )._core;
+      if (core?.coreService && !core.coreService.isCursorInitialized) {
+        core.coreService.isCursorInitialized = true;
+      }
       termRef.current = term;
       fitRef.current = fit;
       searchRef.current = search;
@@ -1683,7 +1803,7 @@ function TerminalView({
       });
       // 拆分窗口移动标签：从后端网格恢复历史画面；普通新连接不预填，避免与实时输出重复。
       if (prefill) {
-        const snapshot = await api.terminalText(sid).catch(() => "");
+        const snapshot = (await api.terminalText(sid).catch(() => "")).replace(/(?:\r?\n)+$/, "");
         if (disposed) return;
         if (snapshot) term.write(snapshot.replace(/\r?\n/g, "\r\n"));
       } else {
@@ -1691,25 +1811,49 @@ function TerminalView({
         const snapshot = terminalSnapshots.get(sid);
         if (snapshot) term.write(`${snapshot}\r\n`);
       }
-      // 首次创建即聚焦（连接后可直接键入命令）；visible effect 负责后续切换标签时聚焦。
-      if (visibleRef.current) term.focus();
+      // 首次创建即聚焦（连接后可直接键入命令）；visible/active effect 负责后续切换标签/分屏时聚焦。
+      if (visibleRef.current && activeRef.current) term.focus();
+
+      // 拦截 xterm 隐藏 textarea 的原生 paste 事件（例如 macOS 菜单粘贴或中键粘贴），
+      // 统一走 requestPaste，避免绕过多行粘贴确认或与快捷键重复粘贴。
+      if (term.textarea) {
+        const onNativePaste = (ev: ClipboardEvent) => {
+          const text = ev.clipboardData?.getData("text") ?? "";
+          if (!text) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          requestPasteRef.current(text);
+        };
+        term.textarea.addEventListener("paste", onNativePaste, true);
+        unbindNativePaste = () =>
+          term.textarea?.removeEventListener("paste", onNativePaste, true);
+      }
 
       // 复制 / 粘贴 / 搜索 / 字号缩放
       term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
         // xterm 的 keydown 和 keyup 都会调用本处理器；不区分 e.type 会让
         // Ctrl+Shift+V 粘贴两次、Ctrl+± 跳两格、Ctrl+F 打开两次搜索。
         if (e.type !== "keydown") return true;
-        if (e.ctrlKey && e.shiftKey && (e.key === "C" || e.key === "c")) {
+        const lowerKey = e.key.toLowerCase();
+        // 复制：Ctrl+Shift+C、Ctrl+Insert（有选区时）、macOS Cmd+C（有选区时）。
+        if (
+          (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && lowerKey === "c") ||
+          (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key === "Insert" && term.hasSelection()) ||
+          (e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && lowerKey === "c" && term.hasSelection())
+        ) {
           e.preventDefault();
-          navigator.clipboard.writeText(term.getSelection()).catch(() => {});
+          copyTerminalTextRef.current(term.getSelection());
           return false;
         }
-        if (e.ctrlKey && e.shiftKey && (e.key === "V" || e.key === "v")) {
+        // 粘贴：Ctrl+Shift+V、Ctrl+V（非 macOS）、Cmd+V（macOS）、Shift+Insert。
+        if (
+          (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && lowerKey === "v") ||
+          (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && lowerKey === "v") ||
+          (e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && lowerKey === "v") ||
+          (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.key === "Insert")
+        ) {
           e.preventDefault();
-          navigator.clipboard
-            .readText()
-            .then((t) => t && term.paste(t))
-            .catch(() => {});
+          void pasteFromClipboardRef.current();
           return false;
         }
         if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === "f" || e.key === "F")) {
@@ -1740,12 +1884,14 @@ function TerminalView({
 
       term.onData((data) => void api.terminalInput(sid, data));
 
+      let receivedLiveOut = false;
       const u = await onEvent(
         "term:out",
         (p: { sid: number; data: string }) => {
           // 卸载竞态下监听可能晚于 cleanup 注册，此时 term 已 dispose，
           // 继续 write() 会抛错；disposed 双检是必需的。
           if (disposed || p.sid !== sid) return;
+          receivedLiveOut = true;
           const bytes = b64ToBytes(p.data);
 
           // Zmodem / trzsz 检测：只观察输出字节并提示，绝不改写或拦截字节流。
@@ -1766,11 +1912,54 @@ function TerminalView({
       }
       unlistenOut = u;
       doFit();
+      // 兜底首屏竞态：等待 120ms 给 bridge 正常刷新首包 term:out（避免与实时输出重复
+      // 写出两份提示符，如 Telnet 的双 `/ #`）；若仍未收到任何实时输出，再从后端网格
+      // 补拉首屏内容，并裁掉 TerminalGrid 尾部空行避免中间出现大段空缺。
+      if (!prefill && !terminalSnapshots.has(sid) && !receivedLiveOut) {
+        snapshotFallbackTimer = setTimeout(() => {
+          if (disposed || receivedLiveOut) return;
+          void api
+            .terminalText(sid)
+            .then((raw) => {
+              const cleaned = raw.replace(/(?:\r?\n)+$/, "");
+              if (!disposed && !receivedLiveOut && cleaned.trim().length > 0) {
+                term.write(cleaned.replace(/\r?\n/g, "\r\n"));
+                term.refresh(0, Math.max(0, term.rows - 1));
+              } else if (!disposed && !receivedLiveOut) {
+                // ConPTY DSR 兜底在 120ms 后触发，再给一次 300ms 延迟补拉。
+                snapshotFallbackTimer = setTimeout(() => {
+                  if (disposed || receivedLiveOut) return;
+                  void api
+                    .terminalText(sid)
+                    .then((late) => {
+                      const lateClean = late.replace(/(?:\r?\n)+$/, "");
+                      if (!disposed && !receivedLiveOut && lateClean.trim().length > 0) {
+                        term.write(lateClean.replace(/\r?\n/g, "\r\n"));
+                        term.refresh(0, Math.max(0, term.rows - 1));
+                      }
+                    })
+                    .catch(() => {});
+                }, 300);
+              }
+            })
+            .catch(() => {});
+        }, 120);
+      }
+      term.refresh(0, Math.max(0, term.rows - 1));
+      if (visibleRef.current && activeRef.current) {
+        requestAnimationFrame(() => {
+          if (!disposed && visibleRef.current && activeRef.current) {
+            termRef.current?.focus();
+          }
+        });
+      }
     })();
 
     return () => {
       disposed = true;
+      if (snapshotFallbackTimer) clearTimeout(snapshotFallbackTimer);
       unlistenOut?.();
+      unbindNativePaste?.();
       oscPrompt?.dispose();
       // 终端销毁后没有 prompt 信号来源：清掉「等待输入」，不保留过期状态。
       if (waitingInputRef.current) {
@@ -1815,6 +2004,7 @@ function TerminalView({
       }
       const sb = Math.max(100, scrollback);
       if (t.options.scrollback !== sb) t.options.scrollback = sb;
+      t.refresh(0, Math.max(0, t.rows - 1));
     }
     if (!visible) return;
     const id = setTimeout(doFit, 30);
@@ -1851,7 +2041,16 @@ function TerminalView({
   useEffect(() => {
     if (!active || !visible) return;
     const id = setTimeout(() => termRef.current?.focus(), 40);
-    return () => clearTimeout(id);
+    const onWinFocus = () => {
+      if (activeRef.current && visibleRef.current) {
+        termRef.current?.focus();
+      }
+    };
+    window.addEventListener("focus", onWinFocus);
+    return () => {
+      clearTimeout(id);
+      window.removeEventListener("focus", onWinFocus);
+    };
   }, [active, visible]);
 
   // Ctrl+滚轮缩放：React 的 wheel 监听是 passive 的，preventDefault 会被忽略，
@@ -1917,6 +2116,7 @@ function TerminalView({
         ref={containerRef}
         className="h-full w-full p-2.5"
         style={{ display: visible ? "block" : "none" }}
+        onMouseDown={() => termRef.current?.focus()}
         onContextMenuCapture={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -1940,18 +2140,15 @@ function TerminalView({
           items={[
             {
               label: "复制选中",
+              disabled: !termRef.current?.hasSelection(),
               onClick: () => {
-                const sel = termRef.current?.getSelection() || "";
-                if (sel) void navigator.clipboard.writeText(sel);
+                copyTerminalText(termRef.current?.getSelection() || "");
               },
             },
             {
               label: "粘贴",
               onClick: () => {
-                void navigator.clipboard
-                  .readText()
-                  .then((t) => t && termRef.current?.paste(t))
-                  .catch(() => {});
+                void pasteFromClipboard();
               },
             },
             { label: "全选", onClick: () => termRef.current?.selectAll() },
@@ -1971,6 +2168,66 @@ function TerminalView({
               : []),
           ]}
         />
+      )}
+      {pendingPaste && (
+        <div
+          className="jsh-overlay fixed inset-0 z-50 grid place-items-center p-4"
+          onClick={cancelPendingPaste}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              cancelPendingPaste();
+            } else if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              confirmPendingPaste();
+            }
+          }}
+        >
+          <div
+            className="animate-jsh-pop jsh-shadow-panel w-full max-w-lg rounded-2xl border border-linehi/80 bg-panel p-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-txt1">
+                确认粘贴多行内容
+              </div>
+              <span className="rounded-full border border-warn/40 bg-warn/10 px-2 py-0.5 text-2xs text-warn">
+                共 {pendingPaste.lines} 行
+              </span>
+            </div>
+            <div className="mb-2.5 text-xs text-txt3">
+              剪贴板包含换行符，粘贴后可能导致多条命令立即执行。请确认内容：
+            </div>
+            <pre className="mb-3 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-line bg-termbg p-2.5 font-mono text-xs text-onterm select-text">
+              {pendingPaste.text}
+            </pre>
+            <label className="mb-3 flex cursor-pointer items-center gap-2 text-xs text-txt2">
+              <input
+                type="checkbox"
+                checked={silenceFuturePaste}
+                onChange={(e) => setSilenceFuturePaste(e.target.checked)}
+              />
+              以后不再提示（静默粘贴多行内容，可在 设置 → 终端 中重新开启）
+            </label>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                className="h-8 rounded-lg border border-line bg-raised px-3 text-xs text-txt2 hover:text-txt1"
+                onClick={cancelPendingPaste}
+              >
+                取消 (Esc)
+              </button>
+              <button
+                type="button"
+                autoFocus
+                className="h-8 rounded-lg bg-accent px-3.5 text-xs font-semibold text-onaccent hover:brightness-110"
+                onClick={confirmPendingPaste}
+              >
+                确认粘贴 (Enter)
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {serverModOpen && (
         <SshServerModDialog sid={sid} onToast={onToast} onClose={() => setServerModOpen(false)} />
@@ -2744,6 +3001,19 @@ function GraphicsView({
       })();
       return;
     }
+    const isVncPaste =
+      isVnc && (e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "v" || e.key === "V");
+    if (isVncPaste) {
+      void readLocalClipboardText()
+        .then((text) => {
+          if (text) send({ Clipboard: text });
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (code != null) sendKey(code, true, mask, false);
+        });
+      return;
+    }
     if (code != null) {
       sendKey(code, true, mask, extended);
     }
@@ -2770,7 +3040,9 @@ function GraphicsView({
 
   const onMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const now = performance.now();
-    if (now - lastMouseMoveRef.current < 30) return; // 节流 ~33Hz，避免淹没输入队列
+    // VNC 已走无锁后台批量写，60Hz(16ms) 跟手度更好；RDP 保持 25ms 防输入队列拥塞。
+    const minInterval = isVnc ? 16 : 25;
+    if (now - lastMouseMoveRef.current < minInterval) return;
     lastMouseMoveRef.current = now;
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -2789,6 +3061,14 @@ function GraphicsView({
     pressedButton.current = b;
     dragStartPosRef.current = b === 0 ? { x: e.clientX, y: e.clientY } : null;
     sendMouseButton(e.clientX, e.clientY, b, true);
+  };
+
+  const onWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    if (!isVnc || e.deltaY === 0) return;
+    e.preventDefault();
+    const btn = e.deltaY < 0 ? 3 : 4; // RFB 滚轮上(3) / 下(4)
+    sendMouseButton(e.clientX, e.clientY, btn, true);
+    sendMouseButton(e.clientX, e.clientY, btn, false);
   };
 
   const onMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -2973,6 +3253,7 @@ function GraphicsView({
         onMouseMove={onMouseMove}
         onMouseDown={onMouseDown}
         onMouseUp={onMouseUp}
+        onWheel={onWheel}
         onKeyDown={onKeyDown}
         onKeyUp={onKeyUp}
         onBlur={releaseModifiers}
@@ -3380,14 +3661,16 @@ function FilePanel({
     if (isLocal) void loadLocal(path);
   }, [isLocal, loadLocal, path, sid]);
 
-  // 远程：仅在会话/模式切换时按该会话保存的路径列一次，避免覆盖点击目录后的导航结果。
+  // 远程：仅在平铺视图下于会话/模式切换时按该会话保存的路径列一次；
+  // 目录树视图由 FileTree 自行加载，避免 FTP/SMB 挂载时重复并发列目录拖慢刷新。
   useEffect(() => {
+    if (fileView === "tree") return;
     if (isFtp) void loadFtp(path);
     else if (isSmb) void loadSmb(path);
     else if (!isLocal) void api.listDir(sid, path || "/");
     // path 有意不作为依赖：导航处理器已经显式发起加载，这里只负责切会话时恢复。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sid, isLocal, isFtp, isSmb, loadFtp, loadSmb]);
+  }, [sid, isLocal, isFtp, isSmb, fileView, loadFtp, loadSmb]);
 
   // 切换会话 / 文件协议时清空列表（路径本身按会话保存在 Workspace，不重置）。
   useEffect(() => {
@@ -3400,17 +3683,13 @@ function FilePanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sid, mode, fileView]);
 
-  // 从目录树切回平铺：树展开期间全局 fileEntries 可能已被其它目录覆盖，
-  // 上面的重置又清空了本地/FTP/SMB 列表，必须按当前 path 重新加载一次。
+  // 从目录树切回平铺：远程协议已由上面的 fileView effect 加载，这里仅补充本地视图。
   const prevFileViewRef = useRef(fileView);
   useEffect(() => {
     const prev = prevFileViewRef.current;
     prevFileViewRef.current = fileView;
     if (prev === fileView || fileView !== "flat") return;
     if (isLocal) void loadLocal(path);
-    else if (isFtp) void loadFtp(path);
-    else if (isSmb) void loadSmb(path);
-    else void api.listDir(sid, path || "/");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fileView]);
 

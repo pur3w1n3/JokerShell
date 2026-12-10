@@ -99,15 +99,23 @@ pub async fn connect_ftp(state: &AppState, profile: &ConnectionProfile) -> Resul
         .credential(&profile.credential_ref)
         .map_err(|e| e.to_string())?;
     no_crlf(&cred.username, "用户名")?;
-    let password = match &cred.secret {
+    let mut username = cred.username.trim().to_string();
+    let mut password = match &cred.secret {
         Secret::Password(p) => {
             no_crlf(p, "密码")?;
             p.clone()
         }
         _ => return Err("FTP 需要密码凭证".to_string()),
     };
+    // 匿名 FTP 兼容：留空用户名时自动按 anonymous 登录。
+    if username.is_empty() {
+        username = "anonymous".to_string();
+        if password.is_empty() {
+            password = "anonymous@".to_string();
+        }
+    }
 
-    let mut config = FtpConfig::new(profile.host.trim(), profile.port, cred.username, password);
+    let mut config = FtpConfig::new(profile.host.trim(), profile.port, username, password);
     config.ftps = profile.options.ftps;
     // 证书策略默认严格；只有显式勾选才放宽（且只在 FTPS 下生效）。
     config.tls_accept_invalid_certs =
@@ -243,12 +251,22 @@ pub async fn ftp_list_dir(
     }
     let session = ftp_session(&state, sid).await?;
     let mut s = session.lock().await;
-    if let Some(p) = path.as_deref() {
-        if !p.is_empty() {
-            s.cwd(p).await.map_err(|e| e.to_string())?;
+    let cwd = if let Some(p) = path.as_deref().filter(|p| !p.is_empty()) {
+        s.cwd(p).await.map_err(|e| e.to_string())?;
+        // 规范绝对路径无需再发一次 PWD 往返，减少列目录耗时。
+        if p.starts_with('/') && !p.contains("..") && !p.contains("//") {
+            let trimmed = p.trim_end_matches('/');
+            if trimmed.is_empty() {
+                "/".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            s.pwd().await.map_err(|e| e.to_string())?
         }
-    }
-    let cwd = s.pwd().await.map_err(|e| e.to_string())?;
+    } else {
+        s.pwd().await.map_err(|e| e.to_string())?
+    };
     let entries = s.list_dir(None).await.map_err(|e| e.to_string())?;
     let dtos = entries.iter().map(|e| entry_dto(&cwd, e)).collect();
     Ok(FtpListingDto { cwd, entries: dtos })

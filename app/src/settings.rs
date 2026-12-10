@@ -259,6 +259,9 @@ pub struct TerminalSettings {
     /// 光标样式：block / bar / underline（xterm cursorStyle）。
     #[serde(default = "default_cursor_style")]
     pub cursor_style: String,
+    /// 粘贴包含换行的多行内容前是否弹出确认提示（默认 true；关闭后静默直接粘贴）。
+    #[serde(default = "default_confirm_multiline_paste")]
+    pub confirm_multiline_paste: bool,
 }
 
 fn default_line_height() -> f64 {
@@ -267,6 +270,10 @@ fn default_line_height() -> f64 {
 
 fn default_cursor_style() -> String {
     "block".into()
+}
+
+fn default_confirm_multiline_paste() -> bool {
+    true
 }
 
 impl Default for TerminalSettings {
@@ -278,6 +285,7 @@ impl Default for TerminalSettings {
             font_family: String::new(),
             line_height: default_line_height(),
             cursor_style: default_cursor_style(),
+            confirm_multiline_paste: default_confirm_multiline_paste(),
         }
     }
 }
@@ -464,6 +472,7 @@ mod tests {
         // 第二轮新增的终端/界面字段：旧配置缺字段时走 Default，不能变成 0。
         assert_eq!(s.terminal.line_height, 1.25);
         assert_eq!(s.terminal.cursor_style, "block");
+        assert!(s.terminal.confirm_multiline_paste);
         assert!(s.terminal.font_family.is_empty());
         assert_eq!(s.ui_scale, 100);
         assert_eq!(s.ui_font_size, 13);

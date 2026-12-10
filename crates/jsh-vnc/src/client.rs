@@ -169,8 +169,98 @@ mod tls_policy_tests {
 enum VncStream {
     Tcp(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    /// 读写分离后的独立读端 + 无锁写通道（避免 read_update 阻塞鼠标/键盘输入）。
+    Split {
+        read: tokio::io::ReadHalf<Box<VncStream>>,
+        tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    },
     /// TLS 升级期间的临时占位（所有权被移出）。
     Taken,
+}
+
+/// 独立 VNC 输入写句柄（无锁投递到后台写任务，不与帧读取竞争互斥锁）。
+#[derive(Clone)]
+pub struct VncWriter {
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    buttons: Arc<std::sync::atomic::AtomicU8>,
+    width: u16,
+    height: u16,
+}
+
+impl VncWriter {
+    /// 发送指针事件（RFB type 5），支持显式指定按钮掩码或沿用当前按下状态（用于拖动）。
+    pub fn send_pointer_event(&self, x: u16, y: u16, buttons: u8) -> Result<()> {
+        self.buttons
+            .store(buttons, std::sync::atomic::Ordering::Relaxed);
+        let mut pdu = [0u8; 6];
+        pdu[0] = 5;
+        pdu[1] = buttons;
+        pdu[2..4].copy_from_slice(&x.to_be_bytes());
+        pdu[4..6].copy_from_slice(&y.to_be_bytes());
+        self.tx
+            .send(pdu.to_vec())
+            .map_err(|_| DomainError::network("vnc", "VNC 写通道已关闭", false))
+    }
+
+    /// 鼠标移动：保持当前按钮掩码，支持 VNC 窗口拖动与文字框选。
+    pub fn send_mouse_move(&self, x: u16, y: u16) -> Result<()> {
+        let mask = self.buttons.load(std::sync::atomic::Ordering::Relaxed);
+        self.send_pointer_event(x, y, mask)
+    }
+
+    /// 鼠标按键按下/松开：按位更新按钮掩码（0左/1中/2右/3滚轮上/4滚轮下）。
+    pub fn send_mouse_button(&self, button: u8, pressed: bool, x: u16, y: u16) -> Result<()> {
+        let bit = match button {
+            0 => 1u8,
+            1 => 2u8,
+            2 => 4u8,
+            3 => 8u8,  // RFB wheel up
+            4 => 16u8, // RFB wheel down
+            _ => 0u8,
+        };
+        let cur = self.buttons.load(std::sync::atomic::Ordering::Relaxed);
+        let next = if pressed { cur | bit } else { cur & !bit };
+        self.send_pointer_event(x, y, next)
+    }
+
+    /// 发送按键事件（RFB type 4）。
+    pub fn send_key_event(&self, keysym: u32, down: bool) -> Result<()> {
+        let mut pdu = [0u8; 8];
+        pdu[0] = 4;
+        pdu[1] = u8::from(down);
+        pdu[4..8].copy_from_slice(&keysym.to_be_bytes());
+        self.tx
+            .send(pdu.to_vec())
+            .map_err(|_| DomainError::network("vnc", "VNC 写通道已关闭", false))
+    }
+
+    /// 发送剪贴板文本（RFB ClientCutText, type 6, Latin-1/UTF-8）。
+    pub fn send_client_cut_text(&self, text: &str) -> Result<()> {
+        let bytes = text.as_bytes();
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        let mut pdu = Vec::with_capacity(8 + bytes.len());
+        pdu.push(6);
+        pdu.extend_from_slice(&[0, 0, 0]);
+        pdu.extend_from_slice(&len.to_be_bytes());
+        pdu.extend_from_slice(bytes);
+        self.tx
+            .send(pdu)
+            .map_err(|_| DomainError::network("vnc", "VNC 写通道已关闭", false))
+    }
+
+    /// 请求一帧完整更新（供前端画面刷新按钮无锁触发）。
+    pub fn request_full_update(&self) -> Result<()> {
+        let mut req = [0u8; 10];
+        req[0] = 3;
+        req[1] = 0;
+        req[2..4].copy_from_slice(&0u16.to_be_bytes());
+        req[4..6].copy_from_slice(&0u16.to_be_bytes());
+        req[6..8].copy_from_slice(&self.width.to_be_bytes());
+        req[8..10].copy_from_slice(&self.height.to_be_bytes());
+        self.tx
+            .send(req.to_vec())
+            .map_err(|_| DomainError::network("vnc", "VNC 写通道已关闭", false))
+    }
 }
 
 impl AsyncRead for VncStream {
@@ -182,6 +272,7 @@ impl AsyncRead for VncStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Split { read, .. } => Pin::new(read).poll_read(cx, buf),
             Self::Taken => Poll::Ready(Err(std::io::Error::other("VNC 流正在升级 TLS"))),
         }
     }
@@ -196,6 +287,13 @@ impl AsyncWrite for VncStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_write(cx, data),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, data),
+            Self::Split { tx, .. } => match tx.send(data.to_vec()) {
+                Ok(()) => Poll::Ready(Ok(data.len())),
+                Err(_) => Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "VNC 写通道已关闭",
+                ))),
+            },
             Self::Taken => Poll::Ready(Err(std::io::Error::other("VNC 流正在升级 TLS"))),
         }
     }
@@ -204,6 +302,7 @@ impl AsyncWrite for VncStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Split { .. } => Poll::Ready(Ok(())),
             Self::Taken => Poll::Ready(Err(std::io::Error::other("VNC 流正在升级 TLS"))),
         }
     }
@@ -212,6 +311,7 @@ impl AsyncWrite for VncStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Split { .. } => Poll::Ready(Ok(())),
             Self::Taken => Poll::Ready(Err(std::io::Error::other("VNC 流正在升级 TLS"))),
         }
     }
@@ -524,6 +624,8 @@ impl VncClient {
         let stream = TcpStream::connect((host, port))
             .await
             .map_err(|e| DomainError::network("vnc", format!("连接失败: {e}"), true))?;
+        // 关闭 Nagle 算法，消除鼠标指针(6B)/按键(8B)小包 40~200ms 延迟。
+        let _ = stream.set_nodelay(true);
         let mut client = Self {
             stream: VncStream::Tcp(stream),
             host: host.to_string(),
@@ -541,6 +643,49 @@ impl VncClient {
         };
         client.handshake(creds).await?;
         Ok(client)
+    }
+
+    /// 握手完成后将底层流拆分为独立读端与后台写任务，返回无锁 `VncWriter`。
+    /// 这样读循环等待/解码帧时不再阻塞鼠标和键盘输入，消除 VNC 操作卡顿。
+    pub fn detach_writer(&mut self) -> VncWriter {
+        if let VncStream::Split { tx, .. } = &self.stream {
+            return VncWriter {
+                tx: tx.clone(),
+                buttons: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                width: self.width,
+                height: self.height,
+            };
+        }
+        let raw = std::mem::replace(&mut self.stream, VncStream::Taken);
+        let (read, mut write) = tokio::io::split(Box::new(raw));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let mut batch = Vec::with_capacity(256);
+            while let Some(first) = rx.recv().await {
+                batch.clear();
+                batch.extend_from_slice(&first);
+                // 合并队列中已就绪的小包一次写出并 flush，兼顾低延迟与低 syscall 开销。
+                while batch.len() < 4096 {
+                    match rx.try_recv() {
+                        Ok(more) => batch.extend_from_slice(&more),
+                        Err(_) => break,
+                    }
+                }
+                if write.write_all(&batch).await.is_err() || write.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+        self.stream = VncStream::Split {
+            read,
+            tx: tx.clone(),
+        };
+        VncWriter {
+            tx,
+            buttons: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            width: self.width,
+            height: self.height,
+        }
     }
 
     async fn handshake(&mut self, creds: &VncCredentials) -> Result<()> {
@@ -1140,20 +1285,58 @@ impl VncClient {
                 Ok(count as usize)
             }
             1 => {
-                // SetColourMapEntries：跳过
-                let _ = self.stream.read_u16().await;
+                // SetColourMapEntries: 1B padding + 2B first-colour + 2B count + count*6B
+                let _ = self.stream.read_u8().await;
                 let _ = self.stream.read_u16().await;
                 let n = self.stream.read_u16().await.unwrap_or(0) as usize;
-                let mut skip = vec![0u8; n * 6];
-                let _ = self.stream.read_exact(&mut skip).await;
+                let mut remaining = n * 6;
+                let mut buf = [0u8; 4096];
+                while remaining > 0 {
+                    let take = remaining.min(buf.len());
+                    self.stream
+                        .read_exact(&mut buf[..take])
+                        .await
+                        .map_err(|e| {
+                            DomainError::network("vnc", format!("读取调色板失败: {e}"), true)
+                        })?;
+                    remaining -= take;
+                }
                 Ok(0)
             }
-            2 => Err(DomainError::protocol("vnc", "收到 Bell 消息")),
+            2 => {
+                // Bell：无负载字节，正常忽略（绝不能当作协议错误断开连接）。
+                Ok(0)
+            }
             3 => {
-                let len = self.stream.read_u32().await.unwrap_or(0) as usize;
-                let mut text = vec![0u8; len.min(8192)];
-                let _ = self.stream.read_exact(&mut text).await;
-                info!("VNC 服务器消息: {}", String::from_utf8_lossy(&text));
+                // ServerCutText: 3B padding + 4B length + length 字节文本（必须完整排空防流错位）。
+                let mut pad = [0u8; 3];
+                self.stream.read_exact(&mut pad).await.map_err(|e| {
+                    DomainError::network("vnc", format!("读取 CutText 头失败: {e}"), true)
+                })?;
+                let len = self.stream.read_u32().await.map_err(|e| {
+                    DomainError::network("vnc", format!("读取 CutText 长度失败: {e}"), true)
+                })? as usize;
+                let mut remaining = len;
+                let mut preview = Vec::with_capacity(len.min(256));
+                let mut buf = [0u8; 4096];
+                while remaining > 0 {
+                    let take = remaining.min(buf.len());
+                    self.stream
+                        .read_exact(&mut buf[..take])
+                        .await
+                        .map_err(|e| {
+                            DomainError::network("vnc", format!("读取 CutText 负载失败: {e}"), true)
+                        })?;
+                    if preview.len() < 256 {
+                        let keep = (256 - preview.len()).min(take);
+                        preview.extend_from_slice(&buf[..keep]);
+                    }
+                    remaining -= take;
+                }
+                info!(
+                    "VNC ServerCutText ({len}B): {}",
+                    String::from_utf8_lossy(&preview)
+                );
                 Ok(0)
             }
             150 => {

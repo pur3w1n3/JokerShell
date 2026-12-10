@@ -40,6 +40,11 @@ impl McpConnection {
             for (k, v) in env {
                 c.env(k, v);
             }
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                c.creation_flags(CREATE_NO_WINDOW);
+            }
         });
         let transport = TokioChildProcess::new(cmd)
             .map_err(|e| DomainError::protocol("mcp", format!("启动 MCP 进程失败: {e}")))?;

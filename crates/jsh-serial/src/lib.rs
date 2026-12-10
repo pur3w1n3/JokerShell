@@ -85,9 +85,31 @@ impl SerialConfig {
     }
 }
 
-/// 一个已打开的异步串口会话。
+/// 独立串口写句柄：与读半边解耦，避免读循环超时取消或阻塞按键写入。
+#[derive(Clone)]
+pub struct SerialWriter {
+    writer: std::sync::Arc<tokio::sync::Mutex<tokio::io::WriteHalf<SerialStream>>>,
+}
+
+impl SerialWriter {
+    pub async fn write(&self, data: &[u8]) -> Result<usize> {
+        let mut w = self.writer.lock().await;
+        let n = w.write(data).await.map_err(map_io_error)?;
+        let _ = w.flush().await;
+        Ok(n)
+    }
+
+    pub async fn close(&self) {
+        let mut w = self.writer.lock().await;
+        let _ = w.flush().await;
+        let _ = w.shutdown().await;
+    }
+}
+
+/// 一个已打开的异步串口会话（读写分离，避免读阻塞写或超时取消丢字节）。
 pub struct SerialSession {
-    stream: SerialStream,
+    reader: tokio::io::ReadHalf<SerialStream>,
+    writer: std::sync::Arc<tokio::sync::Mutex<tokio::io::WriteHalf<SerialStream>>>,
 }
 
 impl std::fmt::Debug for SerialSession {
@@ -109,35 +131,40 @@ impl SerialSession {
             .flow_control(parse_flow_control(&config.flow_control)?);
 
         let stream = builder.open_native_async().map_err(map_serial_error)?;
+        let (reader, write_half) = tokio::io::split(stream);
         tracing::debug!(
             port = %config.port,
             baud_rate = config.baud_rate,
             "串口已连接"
         );
-        Ok(Self { stream })
+        Ok(Self {
+            reader,
+            writer: std::sync::Arc::new(tokio::sync::Mutex::new(write_half)),
+        })
+    }
+
+    /// 获取独立写句柄（不与 `read_chunk` 竞争互斥锁）。
+    pub fn writer(&self) -> SerialWriter {
+        SerialWriter {
+            writer: self.writer.clone(),
+        }
     }
 
     /// 写入数据，返回实际写入的字节数。
     pub async fn write(&mut self, data: &[u8]) -> Result<usize> {
-        self.stream.write(data).await.map_err(map_io_error)
+        self.writer().write(data).await
     }
 
     /// 读取一次可用数据到缓冲区，返回实际读到的字节（EOF 时为空 Vec）。
     pub async fn read_chunk(&mut self) -> Result<Vec<u8>> {
         let mut buf = [0u8; READ_CHUNK_SIZE];
-        let n = self.stream.read(&mut buf).await.map_err(map_io_error)?;
+        let n = self.reader.read(&mut buf).await.map_err(map_io_error)?;
         Ok(buf[..n].to_vec())
     }
 
-    /// 冲刷并关闭底层串口连接。 dropping 时也会由 tokio-serial 自动释放句柄。
+    /// 冲刷并关闭底层串口连接。
     pub async fn close(&mut self) {
-        let _ = self.stream.flush().await;
-        let _ = self.stream.shutdown().await;
-    }
-
-    /// 返回底层流的引用，便于需要 `AsyncRead`/`AsyncWrite` 的调用方组合使用。
-    pub fn stream_mut(&mut self) -> &mut SerialStream {
-        &mut self.stream
+        self.writer().close().await;
     }
 }
 

@@ -271,7 +271,7 @@ export const SHORTCUT_CATALOG: ShortcutInfo[] = [
   { id: "split-pane", keys: "Ctrl+Shift+D", label: "水平拆分当前窗格", scope: "终端内" },
   { keys: "Alt+方向键", label: "在分屏窗格间移动焦点", scope: "终端外" },
   { keys: "Ctrl+F", label: "终端内搜索", scope: "终端内" },
-  { keys: "Ctrl+Shift+C / Ctrl+Shift+V", label: "复制 / 粘贴", scope: "终端内" },
+  { keys: "Ctrl+Shift+C / Ctrl+Insert · Ctrl+Shift+V / Ctrl+V / Shift+Insert", label: "复制 / 粘贴（多行含换行自动提示确认）", scope: "终端内" },
   { keys: "Ctrl+= / Ctrl+- / Ctrl+0", label: "放大 / 缩小 / 重置终端字号", scope: "终端内" },
   { keys: "Ctrl+滚轮", label: "临时缩放终端字号", scope: "终端内" },
   { keys: "Esc", label: "关闭弹框 / 命令面板 / 菜单", scope: "全局" },

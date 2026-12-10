@@ -22,6 +22,7 @@ mod settings;
 mod smb;
 mod state;
 mod transfers;
+mod updater;
 mod verify;
 mod window_state;
 
@@ -786,8 +787,13 @@ fn main() {
             commands::list_local_drives,
             commands::open_local_path,
             commands::open_log_dir,
+            commands::test_connection,
             commands::quit_app,
             commands::hide_to_tray,
+            updater::check_for_update,
+            updater::download_update,
+            updater::install_downloaded_update,
+            updater::open_external_url,
             commands::read_local_file,
             commands::write_local_file,
             commands::local_mkdir,

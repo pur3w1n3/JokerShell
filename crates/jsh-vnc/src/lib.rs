@@ -6,7 +6,7 @@ pub mod codec;
 
 use jsh_core::{DomainError, Result};
 
-pub use client::{Framebuffer, VncClient};
+pub use client::{Framebuffer, VncClient, VncWriter};
 
 /// RFB 协议版本。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

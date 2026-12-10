@@ -53,5 +53,14 @@ function updateTauriConf() {
   console.log(`app/tauri.conf.json version -> ${version}`);
 }
 
+function updateUiPackageJson() {
+  const file = path.join(root, "ui", "package.json");
+  const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
+  pkg.version = version;
+  fs.writeFileSync(file, `${JSON.stringify(pkg, null, 2)}\n`);
+  console.log(`ui/package.json version -> ${version}`);
+}
+
 updateCargoToml();
 updateTauriConf();
+updateUiPackageJson();

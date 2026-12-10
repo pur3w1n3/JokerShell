@@ -216,6 +216,8 @@ pub struct FtpSession {
     /// FEAT 声明 `REST STREAM`：支持带偏移的重传（续传）。
     /// 未声明时仍会在续传前实际发 REST 探测（很多服务器不广告却支持）。
     supports_rest: bool,
+    /// 服务器不支持 EPSV 时缓存结果，后续直接发 PASV 避免每次列目录多一次往返。
+    epsv_unsupported: bool,
     timeout: Duration,
     closed: bool,
 }
@@ -234,6 +236,7 @@ impl FtpSession {
         .await
         .map_err(|_| timeout_error())?
         .map_err(net_error)?;
+        let _ = tcp.set_nodelay(true);
 
         let mut session = Self {
             config,
@@ -242,6 +245,7 @@ impl FtpSession {
             data_protected: false,
             supports_mlsd: false,
             supports_rest: false,
+            epsv_unsupported: false,
             timeout,
             closed: false,
         };
@@ -336,11 +340,12 @@ impl FtpSession {
                 Some(p) => format!("MLSD {}", command_arg(p)?),
                 None => "MLSD".to_string(),
             };
-            // FEAT 广告与实际能力不一致时回退 LIST，避免整次列目录失败。
+            // FEAT 广告与实际能力不一致时回退 LIST，并关闭后续 MLSD 尝试，避免每次列目录白费一次数据连接。
             if let Ok(bytes) = self.run_data_command(&cmd, None).await {
                 let text = String::from_utf8_lossy(&bytes);
                 return Ok(text.lines().filter_map(parse_mlsd_line).collect());
             }
+            self.supports_mlsd = false;
         }
 
         let cmd = match arg {
@@ -1114,13 +1119,19 @@ impl FtpSession {
         }
     }
 
-    /// EPSV 优先，失败回退 PASV。
+    /// EPSV 优先，失败回退 PASV；首次 5xx 后缓存跳过 EPSV，减少每次列目录的 RTT。
     async fn passive(&mut self) -> Result<(String, u16)> {
-        let resp = self.command("EPSV").await?;
-        let epsv_code = resp.code;
-        if epsv_code == 229 {
-            let port = parse_epsv(&resp.text)?;
-            return Ok((self.config.host.clone(), port));
+        let mut epsv_code = 0u16;
+        if !self.epsv_unsupported {
+            let resp = self.command("EPSV").await?;
+            epsv_code = resp.code;
+            if epsv_code == 229 {
+                let port = parse_epsv(&resp.text)?;
+                return Ok((self.config.host.clone(), port));
+            }
+            if epsv_code >= 500 {
+                self.epsv_unsupported = true;
+            }
         }
 
         let resp = self.command("PASV").await?;
@@ -1143,6 +1154,7 @@ impl FtpSession {
             .await
             .map_err(|_| timeout_error())?
             .map_err(net_error)?;
+        let _ = tcp.set_nodelay(true);
         if !self.data_protected {
             return Ok(FtpStream::Plain(tcp));
         }

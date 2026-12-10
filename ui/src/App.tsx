@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, Copy, Info, Settings, ShieldCheck, Unplug, X } from "lucide-react";
+import { AlertCircle, Copy, Download, Info, Settings, ShieldCheck, Unplug, X } from "lucide-react";
 import {
   api,
   dirRequestSession,
@@ -11,16 +11,19 @@ import {
   type Profile,
   type SessionInfo,
   type Unlisten,
+  type UpdateCheckResult,
   type VaultStatus,
 } from "./lib/bridge";
 import ConnectionsPage from "./components/Connections";
 import TitleBar from "./components/TitleBar";
+import pkg from "../package.json";
 import TopBar from "./components/TopBar";
 import WorkspacePage, {
   type RightPanel,
   type WorkspaceHandle,
 } from "./components/Workspace";
 import SettingsDialog from "./components/SettingsDialog";
+import { UpdateModal } from "./components/UpdatePanel";
 import VaultSetupDialog from "./components/VaultSetupDialog";
 import Mascot from "./lib/mascot";
 import { isLightBackground } from "./lib/backgrounds";
@@ -180,11 +183,15 @@ export default function App() {
     fontFamily: "",
     lineHeight: 1.25,
     cursorStyle: "block",
+    confirmMultilinePaste: true,
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<
     "ai" | "vault" | "terminal" | "appearance"
   >("ai");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [vault, setVault] = useState<VaultStatus | null>(null);
   const [vaultLoadError, setVaultLoadError] = useState<string | null>(null);
   // 视图与会话解耦：切回连接管理不关闭会话，方便多屏/多任务来回切换。
@@ -236,6 +243,26 @@ export default function App() {
     },
     [],
   );
+
+  // 首次打开程序后台静默检查更新（不阻塞首屏启动；仅主窗口执行）。
+  useEffect(() => {
+    if (!isTauri || detached) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void api
+        .checkForUpdate()
+        .then((res) => {
+          if (!cancelled) setUpdateInfo(res);
+        })
+        .catch(() => {
+          // 离线或未配置仓库时静默忽略，用户仍可手动点击更新按钮检查。
+        });
+    }, 1500);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [detached]);
 
   const openSettings = useCallback(
     (tab: "ai" | "vault" | "terminal" | "appearance" = "ai") => {
@@ -680,6 +707,9 @@ export default function App() {
       await reg("session:ready", (p: SessionInfo) => {
         // 拆分窗口只关心自己的会话（会话事件是全局广播的）。
         if (detached && p.sid !== detached.sid) return;
+        // 已拆分到独立窗口的会话（含独立窗口内点击刷新/重连触发的新 ready）：
+        // 主窗口不得将其重新加回标签栏。
+        if (!detached && detachedSidsRef.current.has(p.sid)) return;
         // 标签正在关闭（含撤销窗口与等待后端确认）：不要再加回来。
         if (closingRef.current.has(p.sid)) return;
         const known = sessionsRef.current.some((s) => s.sid === p.sid);
@@ -723,6 +753,10 @@ export default function App() {
         }
       });
       await reg("session:closed", (p: { sid: number }) => {
+        // 已拆分到独立窗口的会话：独立窗口原地刷新/重连也会先发 session:closed 再发
+        // 同 sid 的 session:ready；主窗口不能在此清除 detachedSidsRef（只有独立窗口
+        // 真正关闭触发 session:reattached 或拖回触发 session:adopt 时才交回主窗口）。
+        if (!detached && detachedSidsRef.current.has(p.sid)) return;
         const closing = closingRef.current.get(p.sid);
         // 原地重连期间（含失败后的清理）旧会话会关闭：此时不能销毁标签。
         const ignoredUntil = ignoredCloseUntilRef.current.get(p.sid) ?? 0;
@@ -1660,6 +1694,21 @@ export default function App() {
           aiBusy={aiBusy[activeSid ?? -1] ?? false}
           authReport={activeSid != null ? authBySid[activeSid] ?? "" : ""}
           terminalSettings={terminalSettings}
+          onSilenceMultilinePaste={() => {
+            setTerminalSettings((cur) => ({ ...cur, confirmMultilinePaste: false }));
+            void api
+              .getSettings()
+              .then(async (cur) => {
+                const next: AppSettings = {
+                  ...cur,
+                  terminal: { ...cur.terminal, confirmMultilinePaste: false },
+                };
+                await api.saveSettings(next);
+                setSettings(next);
+                setTerminalSettings(next.terminal);
+              })
+              .catch(() => {});
+          }}
           onAiTextReset={clearActiveAiText}
           onAiStarted={() => {
             const sid = activeSidRef.current;
@@ -1709,6 +1758,33 @@ export default function App() {
           </div>
         </div>
       ) : null}
+      {/* 首次打开程序发现新版本时展示顶部更新横幅，点击可查看更新内容并先下载后更新。 */}
+      {!detached && updateInfo?.hasUpdate && !updateBannerDismissed && (
+        <div className="mx-3 mt-2 flex shrink-0 items-center gap-2 rounded-xl border border-accent/40 bg-accentdim px-3 py-2 text-2xs text-txt1">
+          <span className="grid size-6 shrink-0 place-items-center rounded-md bg-accent/20 text-accent">
+            <Download className="size-3.5" />
+          </span>
+          <span className="min-w-0 flex-1 truncate">
+            发现新版本 <strong className="text-accent">v{updateInfo.latestVersion}</strong>
+            （当前 v{updateInfo.currentVersion}）— 可查看更新内容并完整下载后启动安装程序更新
+          </span>
+          <button
+            type="button"
+            onClick={() => setUpdateModalOpen(true)}
+            className="shrink-0 rounded-md bg-accent px-2.5 py-1 font-semibold text-onaccent hover:brightness-110"
+          >
+            立即更新
+          </button>
+          <button
+            type="button"
+            onClick={() => setUpdateBannerDismissed(true)}
+            className="grid size-6 shrink-0 place-items-center rounded-md text-txt3 hover:bg-raised hover:text-txt1"
+            title="稍后提醒"
+          >
+            <X className="size-3.5" />
+          </button>
+        </div>
+      )}
       {/* 凭证按需解密：日常不存在"已锁定"状态；仅在首次未设主口令时提示初始化。 */}
       {vault?.mode === "vault" && !vault.initialized && (
         <div className="mx-3 mt-2 flex shrink-0 items-center gap-2 rounded-xl border border-warn/40 bg-warn/10 px-3 py-2 text-2xs text-txt2">
@@ -1790,8 +1866,25 @@ export default function App() {
         )}
         <span className="font-mono text-txt3">会话 {sessions.length}</span>
         <span className="h-3 w-px bg-line" />
+        <button
+          type="button"
+          onClick={() => setUpdateModalOpen(true)}
+          className={`flex items-center gap-1 rounded-full border px-2 py-0.5 text-2xs transition ${
+            updateInfo?.hasUpdate
+              ? "border-accent/50 bg-accentdim font-semibold text-accent hover:brightness-110"
+              : "border-line/60 text-txt3 hover:border-accent/50 hover:text-txt1"
+          }`}
+          title={
+            updateInfo?.hasUpdate
+              ? `发现新版本 v${updateInfo.latestVersion}，点击查看更新内容并更新`
+              : "检查软件更新"
+          }
+        >
+          <Download className="size-2.5" />
+          {updateInfo?.hasUpdate ? `更新 v${updateInfo.latestVersion}` : "检查更新"}
+        </button>
         <span className="rounded-full border border-line/60 px-1.5 py-0.5 text-2xs text-txt3">
-          v0.1.0 · {isTauri ? "Tauri" : "浏览器预览"}
+          v{pkg.version} · {isTauri ? "Tauri" : "浏览器预览"}
         </span>
       </div>
 
@@ -1966,6 +2059,13 @@ export default function App() {
             )}
           </div>
         </div>
+      )}
+      {updateModalOpen && (
+        <UpdateModal
+          initialResult={updateInfo}
+          onResult={(res) => setUpdateInfo(res)}
+          onClose={() => setUpdateModalOpen(false)}
+        />
       )}
       {settingsOpen && settings && (
         <SettingsDialog

@@ -27,6 +27,22 @@ scripts/research/clips/
 
 # CI / 发布脚本生成物
 /staging/
+/dist-out/
+release-body.md
+
+# 本地运行数据与审计日志（含 SQLite、vault.key、known_hosts，绝不入库）
+data/
+logs/
+*.log
+*.out.txt
+*.err.txt
+
+# 本地环境变量（如 JSH_UPDATE_REPO）
+.env
+.env.local
+
+# vendored crate 独立构建残留
+vendor/*/target/
 
 # 本地测试环境记录（含凭证，绝不入库）
 tests/TEST-ENV.local.md
