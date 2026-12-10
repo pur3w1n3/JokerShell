@@ -115,15 +115,11 @@ jobs:
         run: npm --prefix ui ci
 
       - name: Build installer and release binary (Tauri 2)
+        working-directory: app
         env:
           # 注入 GitHub 仓库名，供安装版在线更新模块请求 Releases API。
           JSH_UPDATE_REPO: ${{ github.repository }}
-        run: |
-          npx --yes @tauri-apps/cli@2 build \
-            --config app/tauri.conf.json \
-            --target ${{ matrix.target }} \
-            --bundles ${{ matrix.bundle }} \
-            --features custom-protocol
+        run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} --features custom-protocol
 
       - name: Package (Windows installer + portable)
         if: runner.os == 'Windows'
