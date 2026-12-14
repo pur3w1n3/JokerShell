@@ -1285,33 +1285,37 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                         <span>{isAuto ? "跟随主题" : "配色"}</span>
                       </button>
                       {termThemeMenuOpen && (
-                        <div className="animate-jsh-pop jsh-glass-card absolute right-0 top-9 z-40 flex max-h-[440px] w-72 flex-col overflow-hidden rounded-xl border border-linehi/80 bg-panel/96 p-2.5 backdrop-blur-md">
+                        <div className="animate-jsh-pop absolute right-0 top-9 z-40 flex max-h-[440px] w-72 flex-col overflow-hidden rounded-xl border border-linehi/80 bg-panel/96 p-2.5 shadow-2xl backdrop-blur-md">
                           <button
                             type="button"
                             onClick={() => {
                               onChangeTermTheme(AUTO_TERM_THEME_ID);
                               setTermThemeMenuOpen(false);
                             }}
-                            className={`mb-2 flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition ${
+                            className={`mb-2 flex w-full shrink-0 items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left transition ${
                               isAuto
                                 ? "border-accent bg-accentdim/60 text-accent"
-                                : "border-line/70 bg-input/70 text-txt2 hover:border-linehi hover:text-txt1"
+                                : "border-line/80 bg-input/70 text-txt2 hover:border-linehi hover:text-txt1"
                             }`}
                           >
                             <div className="min-w-0">
-                              <div className="text-2xs font-semibold">跟随界面主题（护眼联动）</div>
-                              <div className="text-[10px] text-txt3">浅色→暖纸米白 · 深色→护眼青灰</div>
+                              <div className="text-2xs font-semibold leading-snug">跟随界面主题（护眼联动）</div>
+                              <div className="mt-0.5 text-[10px] leading-snug text-txt3">
+                                浅色→暖纸米白 · 深色→护眼青灰
+                              </div>
                             </div>
                             {isAuto ? (
-                              <Check className="size-3.5 shrink-0 text-accent" />
+                              <span className="flex shrink-0 items-center gap-0.5 rounded-md bg-accent/18 px-1.5 py-0.5 text-[10px] font-semibold text-accent">
+                                <Check className="size-3" />
+                                已启用
+                              </span>
                             ) : (
-                              <span className="flex shrink-0">
-                                <span className="size-3.5 rounded-l border border-line bg-[#1c222b]" />
-                                <span className="size-3.5 rounded-r border border-line bg-[#f6f1e7]" />
+                              <span className="shrink-0 rounded-md border border-linehi/60 bg-raised/75 px-1.5 py-0.5 text-[10px] font-medium text-txt3">
+                                自动
                               </span>
                             )}
                           </button>
-                          <div className="mb-2">
+                          <div className="mb-2 shrink-0">
                             <div className="mb-1 px-0.5 text-[10px] font-semibold text-txt3">护眼底色快选</div>
                             <div className="grid grid-cols-4 gap-1.5">
                               {quickBgSwatches.map((sw) => {
@@ -1337,7 +1341,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                               })}
                             </div>
                           </div>
-                          <div className="flex flex-1 flex-col gap-0.5 overflow-y-auto border-t border-line/60 pt-1.5 pr-0.5">
+                          <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto border-t border-line/60 pt-1.5 pr-0.5">
                             <div className="px-1 pt-0.5 text-[10px] font-semibold text-txt3">护眼柔和（推荐）</div>
                             {softThemes.map(renderThemeRow)}
                             <div className="px-1 pt-1.5 text-[10px] font-semibold text-txt3">深色经典</div>

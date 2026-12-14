@@ -2793,9 +2793,10 @@ export default function SettingsDialog({
                           深色界面自动使用「护眼青灰」，浅色界面自动切换「暖纸米白」
                         </div>
                       </div>
-                      <div className="flex shrink-0 items-center gap-1">
-                        <span className="size-4 rounded-l-md border border-line bg-[#1c222b]" />
-                        <span className="size-4 rounded-r-md border border-line bg-[#f6f1e7]" />
+                      <div className="flex shrink-0 items-center">
+                        <span className="rounded-md border border-linehi/60 bg-raised/75 px-2 py-0.5 text-[10px] font-medium text-txt3">
+                          {terminal.theme === AUTO_TERM_THEME_ID ? "明暗自动" : "点击启用"}
+                        </span>
                       </div>
                     </button>
                     <div className="flex items-center gap-2">
