@@ -40,7 +40,12 @@ import {
   type Profile,
   type VaultStatus,
 } from "../lib/bridge";
-import { DEFAULT_TERM_FONT, TERM_THEMES, getTermTheme } from "../lib/termThemes";
+import {
+  AUTO_TERM_THEME_ID,
+  DEFAULT_TERM_FONT,
+  TERM_THEMES,
+  getTermTheme,
+} from "../lib/termThemes";
 import {
   SHORTCUT_CATALOG,
   formatKeyCombo,
@@ -2764,8 +2769,35 @@ export default function SettingsDialog({
                   <Palette className="size-3.5 text-accent" />
                   配色方案
                 </div>
-                <Labeled label={`配色方案（共 ${TERM_THEMES.length} 套内置，保存后对所有终端生效）`}>
+                <Labeled label={`配色方案（共 ${TERM_THEMES.length} 套内置，支持跟随界面明暗联动）`}>
                   <div className="flex flex-col gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setTerminal({ ...terminal, theme: AUTO_TERM_THEME_ID })}
+                      className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition ${
+                        terminal.theme === AUTO_TERM_THEME_ID
+                          ? "border-accent bg-accentdim/50"
+                          : "border-line bg-input hover:border-linehi"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-txt1">
+                          <span>跟随界面主题（护眼明暗联动）</span>
+                          {terminal.theme === AUTO_TERM_THEME_ID && (
+                            <span className="rounded-full bg-accent px-1.5 py-px text-[10px] font-bold text-onaccent">
+                              已启用
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-2xs text-txt3">
+                          深色界面自动使用「护眼青灰」，浅色界面自动切换「暖纸米白」
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <span className="size-4 rounded-l-md border border-line bg-[#1c222b]" />
+                        <span className="size-4 rounded-r-md border border-line bg-[#f6f1e7]" />
+                      </div>
+                    </button>
                     <div className="flex items-center gap-2">
                       <div className="relative min-w-0 flex-1">
                         <BrandIcon name="search" className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-txt3" />
@@ -2916,7 +2948,7 @@ export default function SettingsDialog({
                     <div>
                       <div className="text-xs font-semibold text-txt1">快捷主题套装</div>
                       <div className="text-2xs text-txt3">
-                        一键搭配背景与强调色，点击即刻预览，保存后同步全部窗口
+                        一键搭配背景、强调色与护眼终端配色，点击即刻预览，保存后同步全部窗口
                       </div>
                     </div>
                     <button
@@ -2926,6 +2958,7 @@ export default function SettingsDialog({
                         applyBackground("joker");
                         setAccent("joker");
                         applyAccent("joker");
+                        setTerminal((cur) => ({ ...cur, theme: "joker-dark" }));
                         setUiScale(100);
                         void applyUiScale(100);
                         setUiFontSize(13);
@@ -2940,12 +2973,12 @@ export default function SettingsDialog({
                   </div>
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                     {[
-                      { name: "Joker 经典", bg: "joker", ac: "joker", tag: "深色" },
-                      { name: "东京夜幕", bg: "tokyo", ac: "indigo", tag: "深色" },
-                      { name: "北欧极光", bg: "nord", ac: "cyan", tag: "深色" },
-                      { name: "纯黑曜石", bg: "obsidian", ac: "emerald", tag: "OLED" },
-                      { name: "极简纸白", bg: "lightpaper", ac: "blue-light", tag: "浅色" },
-                      { name: "暖米日光", bg: "lightwarm", ac: "orange-light", tag: "浅色" },
+                      { name: "Joker 经典", bg: "joker", ac: "joker", term: "joker-dark", tag: "深色" },
+                      { name: "东京夜幕", bg: "tokyo", ac: "indigo", term: "tokyo-night", tag: "深色" },
+                      { name: "北欧极光", bg: "nord", ac: "cyan", term: "twilight-blue", tag: "深色" },
+                      { name: "纯黑曜石", bg: "obsidian", ac: "emerald", term: "soft-slate", tag: "OLED" },
+                      { name: "极简纸白", bg: "lightpaper", ac: "blue-light", term: "soft-daylight", tag: "浅色" },
+                      { name: "暖米日光", bg: "lightwarm", ac: "orange-light", term: "warm-paper", tag: "浅色" },
                     ].map((combo) => {
                       const bgPreset = getBackground(combo.bg);
                       const acPreset = getAccent(combo.ac);
@@ -2961,6 +2994,7 @@ export default function SettingsDialog({
                             applyBackground(combo.bg);
                             setAccent(combo.ac);
                             applyAccent(combo.ac);
+                            setTerminal((cur) => ({ ...cur, theme: combo.term }));
                           }}
                           className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition ${
                             active
@@ -3040,11 +3074,32 @@ export default function SettingsDialog({
                           onClick={() => {
                             setBackground(p.id);
                             applyBackground(p.id);
-                            if (isLightBackground(p.id) !== isLightBackground(background)) {
+                            const nextLight = isLightBackground(p.id);
+                            if (nextLight !== isLightBackground(background)) {
                               const nextAccent = accentForBackground(p.id);
                               setAccent(nextAccent);
                               applyAccent(nextAccent);
                             }
+                            // 若当前不是自动联动模式，切深/浅背景时同步推荐对应的护眼终端配色，避免浅色界面仍留黑框
+                            setTerminal((cur) => {
+                              if (cur.theme === AUTO_TERM_THEME_ID) return cur;
+                              const nextTerm = nextLight
+                                ? p.id === "lightwarm"
+                                  ? "warm-paper"
+                                  : p.id.includes("sage") || p.id.includes("mint") || p.id.includes("cyan")
+                                    ? "sage-light"
+                                    : "soft-daylight"
+                                : p.id.includes("forest") || p.id.includes("green")
+                                  ? "forest-night"
+                                  : p.id.includes("amber") || p.id.includes("espresso")
+                                    ? "warm-espresso"
+                                    : p.id === "nord" || p.id === "midnight"
+                                      ? "twilight-blue"
+                                      : p.id === "tokyo"
+                                        ? "tokyo-night"
+                                        : "soft-slate";
+                              return { ...cur, theme: nextTerm };
+                            });
                           }}
                           className={`flex flex-col gap-1.5 rounded-lg border p-2 text-left transition ${
                             active

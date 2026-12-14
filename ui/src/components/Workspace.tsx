@@ -22,9 +22,11 @@ import {
   Archive,
   Brain,
   Cable,
+  Check,
   ChevronDown,
   ChevronsDownUp,
   ClipboardPaste,
+  Columns2,
   Copy,
   Cpu,
   Download,
@@ -50,9 +52,11 @@ import {
   MonitorDot,
   MoreHorizontal,
   Network,
+  Palette,
   Pencil,
   Plus,
   RefreshCw,
+  Rows2,
   Search,
   Send,
   ShieldCheck,
@@ -92,7 +96,14 @@ import {
   type PaneNode,
   type PaneDirection,
 } from "./SplitView";
-import { DEFAULT_TERM_FONT, getTermTheme, toXtermTheme } from "../lib/termThemes";
+import {
+  AUTO_TERM_THEME_ID,
+  DEFAULT_TERM_FONT,
+  TERM_THEMES,
+  resolveTermTheme,
+  toXtermTheme,
+} from "../lib/termThemes";
+import { colorizePlainTerminalChunk } from "../lib/termColorize";
 import {
   ZmodemDetector,
   zmodemToastText,
@@ -220,6 +231,8 @@ interface WorkspaceProps {
   onToast: (kind: "error" | "info", text: string) => void;
   /** 当前界面背景是否为浅色：吉祥物等品牌资产据此选择明/暗版本。 */
   themeLight?: boolean;
+  /** 在终端顶栏快捷切换终端配色方案（支持 "auto" 跟随界面明暗）。 */
+  onChangeTermTheme?: (themeId: string) => void;
 }
 
 const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function WorkspacePage(
@@ -261,6 +274,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
     onTabDragEnd,
     onToast,
     themeLight = false,
+    onChangeTermTheme,
   },
   ref,
 ) {
@@ -275,6 +289,27 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
   const compact = view === "connections";
   // 工作区主区域：远端文件“拖出下载”的高亮。
   const [mainDropActive, setMainDropActive] = useState(false);
+  // 终端顶栏配色快捷面板开关
+  const [termThemeMenuOpen, setTermThemeMenuOpen] = useState(false);
+  const termThemeMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!termThemeMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (termThemeMenuRef.current && !termThemeMenuRef.current.contains(e.target as Node)) {
+        setTermThemeMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTermThemeMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [termThemeMenuOpen]);
+
   // 标签右键菜单
   const [tagMenu, setTagMenu] = useState<{
     x: number;
@@ -721,6 +756,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                   fontSize={terminalSettings.fontSize}
                   scrollback={terminalSettings.scrollback}
                   themeId={terminalSettings.theme}
+                  themeLight={themeLight}
                   fontFamily={terminalSettings.fontFamily ?? ""}
                   lineHeight={terminalSettings.lineHeight ?? 1.25}
                   cursorStyle={terminalSettings.cursorStyle ?? "block"}
@@ -979,11 +1015,11 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
               handleRemoteDrop(payload);
             }}
           >
-            <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line/70 bg-panel/30 px-3">
+            <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line/60 bg-panel/45 px-3">
               <span className="grid size-6 shrink-0 place-items-center rounded-md bg-accentdim text-accent">
                 <BrandIcon name="terminal" className="size-3.5" />
               </span>
-              <span className="shrink-0 whitespace-nowrap text-xs font-semibold">
+              <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-txt1">
                 {isGraphics
                   ? "图形会话"
                   : active.proto === "FTP"
@@ -992,12 +1028,12 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                       ? "SMB 文件"
                       : "终端"}
               </span>
-              <span className="h-3.5 w-px shrink-0 bg-line" />
+              <span className="h-3.5 w-px shrink-0 bg-line/80" />
               <span
                 className="shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5 font-mono text-2xs font-bold"
                 style={{
                   color: protoIconMeta(active.proto).color,
-                  background: `color-mix(in srgb, ${protoIconMeta(active.proto).color} 12%, transparent)`,
+                  background: `color-mix(in srgb, ${protoIconMeta(active.proto).color} 14%, transparent)`,
                 }}
               >
                 {active.proto}
@@ -1033,49 +1069,90 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                 </span>
               )}
               <div className="flex-1" />
-              <button
-                title="复制当前会话（同配置新开标签）"
-                className="grid size-7 place-items-center rounded-lg text-txt3 transition hover:bg-raised hover:text-txt1"
-                onClick={() => void api.connect(active.profileId)}
-              >
-                <Copy className="size-3.5" />
-              </button>
-              <button
-                title="复制 IP 地址"
-                className="grid size-7 place-items-center rounded-lg text-txt3 transition hover:bg-raised hover:text-txt1"
-                onClick={() => copyIp(active.addr)}
-              >
-                <Network className="size-3.5" />
-              </button>
-              {active.proto !== "FTP" && !(active.proto === "SMB" && !active.smbWmi) && (
+              {/* 分屏控制：单窗格时直接从顶栏拆分，告别双层标题栏 */}
+              <div className="flex items-center rounded-lg border border-line/60 bg-bg/50 p-0.5">
                 <button
-                  title={
-                    reconnecting[activeSid]
-                      ? "正在重新连接…"
-                      : "重新连接（原地重连：保留标签、终端缓冲与分屏）"
-                  }
-                  disabled={reconnecting[activeSid]}
-                  className="grid size-7 place-items-center rounded-lg text-txt3 transition hover:bg-raised hover:text-txt1 disabled:opacity-50"
-                  onClick={() => onReconnect(activeSid)}
+                  type="button"
+                  title="左右分屏"
+                  className="grid size-6 place-items-center rounded-md text-txt3 transition hover:bg-raised hover:text-txt1"
+                  onClick={() => splitPane(activePaneId ?? firstLeafId(paneTree), "horizontal")}
                 >
-                  <BrandIcon
-                    name="refresh"
-                    className={`size-3.5 ${reconnecting[activeSid] ? "animate-spin" : ""}`}
-                  />
+                  <Columns2 className="size-3.5" />
                 </button>
-              )}
+                <button
+                  type="button"
+                  title="上下分屏"
+                  className="grid size-6 place-items-center rounded-md text-txt3 transition hover:bg-raised hover:text-txt1"
+                  onClick={() => splitPane(activePaneId ?? firstLeafId(paneTree), "vertical")}
+                >
+                  <Rows2 className="size-3.5" />
+                </button>
+                {countLeaves(paneTree) > 1 && (
+                  <button
+                    type="button"
+                    title="重置为单窗格布局"
+                    className="grid size-6 place-items-center rounded-md text-accent transition hover:bg-raised"
+                    onClick={() => {
+                      const next = makeLeaf(activeSid);
+                      setPaneTree(next);
+                      setActivePaneId(next.id);
+                    }}
+                  >
+                    <Maximize2 className="size-3.5" />
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center rounded-lg border border-line/60 bg-bg/50 p-0.5">
+                <button
+                  type="button"
+                  title="复制当前会话（同配置新开标签）"
+                  className="grid size-6 place-items-center rounded-md text-txt3 transition hover:bg-raised hover:text-txt1"
+                  onClick={() => void api.connect(active.profileId)}
+                >
+                  <Copy className="size-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="复制 IP 地址"
+                  className="grid size-6 place-items-center rounded-md text-txt3 transition hover:bg-raised hover:text-txt1"
+                  onClick={() => copyIp(active.addr)}
+                >
+                  <Network className="size-3.5" />
+                </button>
+                {active.proto !== "FTP" && !(active.proto === "SMB" && !active.smbWmi) && (
+                  <button
+                    type="button"
+                    title={
+                      reconnecting[activeSid]
+                        ? "正在重新连接…"
+                        : "重新连接（原地重连：保留标签、终端缓冲与分屏）"
+                    }
+                    disabled={reconnecting[activeSid]}
+                    className="grid size-6 place-items-center rounded-md text-txt3 transition hover:bg-raised hover:text-txt1 disabled:opacity-50"
+                    onClick={() => onReconnect(activeSid)}
+                  >
+                    <BrandIcon
+                      name="refresh"
+                      className={`size-3.5 ${reconnecting[activeSid] ? "animate-spin" : ""}`}
+                    />
+                  </button>
+                )}
+              </div>
               {!isGraphics &&
                 active.proto !== "FTP" &&
                 !(active.proto === "SMB" && !active.smbWmi) && (
                   <>
                     <button
+                      type="button"
                       title={
                         recordingEnabled
                           ? `关闭会话录像（文件在用户数据目录 sessions/；已录 ${recStatus?.bytes ?? 0} 字节）`
                           : "开启会话录像（默认关闭；含敏感输出，仅存本机）"
                       }
-                      className={`inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 text-2xs font-semibold transition hover:bg-raised ${
-                        recordingEnabled ? "bg-danger/10 text-danger" : "text-txt3"
+                      className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2 text-2xs font-semibold transition ${
+                        recordingEnabled
+                          ? "border-danger/40 bg-danger/10 text-danger"
+                          : "border-line/60 bg-bg/50 text-txt3 hover:bg-raised hover:text-txt1"
                       }`}
                       onClick={() => {
                         const next = !recordingEnabled;
@@ -1085,12 +1162,16 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                         );
                       }}
                     >
-                      <span>●</span>
+                      <span
+                        className={`size-1.5 rounded-full ${
+                          recordingEnabled ? "animate-pulse bg-danger" : "bg-txt3/70"
+                        }`}
+                      />
                       <span>录像</span>
                     </button>
                     {recordingEnabled && recStatus?.active && (
                       <span
-                        className="max-w-[220px] truncate text-2xs text-danger"
+                        className="max-w-[200px] truncate text-2xs text-danger"
                         title={recStatus.path}
                       >
                         REC {recStatus.path}
@@ -1100,13 +1181,16 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                 )}
               {proto === "SSH" && (
                 <button
+                  type="button"
                   title={
                     agentForwarding
                       ? "SSH Agent 转发已开启（需本机 ssh-agent；关闭以提升安全性）"
                       : "开启 SSH Agent 转发（默认关闭，需本机 ssh-agent，对新建连接生效）"
                   }
-                  className={`inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 text-2xs font-semibold transition hover:bg-raised ${
-                    agentForwarding ? "bg-ok/10 text-ok" : "text-txt3"
+                  className={`inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 text-2xs font-semibold transition ${
+                    agentForwarding
+                      ? "border-ok/40 bg-ok/10 text-ok"
+                      : "border-line/60 bg-bg/50 text-txt3 hover:bg-raised hover:text-txt1"
                   }`}
                   onClick={() => {
                     const next = !agentForwarding;
@@ -1122,31 +1206,171 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                   Agent转发 {agentForwarding ? "开" : "关"}
                 </button>
               )}
-              {countLeaves(paneTree) > 1 && (
-                <button
-                  title="重置为单窗格布局"
-                  className="grid size-7 place-items-center rounded-lg text-txt3 transition hover:bg-raised hover:text-txt1"
-                  onClick={() => {
-                    const next = makeLeaf(activeSid);
-                    setPaneTree(next);
-                    setActivePaneId(next.id);
-                  }}
-                >
-                  <Maximize2 className="size-3.5" />
-                </button>
-              )}
+              {!isGraphics &&
+                active.proto !== "FTP" &&
+                !(active.proto === "SMB" && !active.smbWmi) &&
+                onChangeTermTheme && (() => {
+                  const resolved = resolveTermTheme(terminalSettings.theme, themeLight);
+                  const isAuto = terminalSettings.theme === AUTO_TERM_THEME_ID;
+                  const quickBgSwatches = [
+                    { id: "warm-paper", label: "暖纸", bg: "#f6f1e7", fg: "#3b352c" },
+                    { id: "sage-light", label: "豆沙绿", bg: "#edf3ee", fg: "#2a3830" },
+                    { id: "soft-daylight", label: "柔白", bg: "#f2f4f7", fg: "#2d3540" },
+                    { id: "soft-slate", label: "青灰", bg: "#1c222b", fg: "#cbd5e1" },
+                    { id: "forest-night", label: "松林", bg: "#1d2622", fg: "#cfd9cf" },
+                    { id: "warm-espresso", label: "暖咖", bg: "#241f1c", fg: "#dad2c8" },
+                    { id: "twilight-blue", label: "暮蓝", bg: "#1b2333", fg: "#cdd7e6" },
+                    { id: "joker-dark", label: "深黑", bg: "#0a0e13", fg: "#d8e2ec" },
+                  ] as const;
+                  const softIds = new Set([
+                    "soft-slate",
+                    "forest-night",
+                    "warm-espresso",
+                    "twilight-blue",
+                    "warm-paper",
+                    "sage-light",
+                    "soft-daylight",
+                  ]);
+                  const hiIds = new Set(["high-contrast-dark", "high-contrast-light", "cyber-vivid"]);
+                  const softThemes = TERM_THEMES.filter((t) => softIds.has(t.id));
+                  const otherDark = TERM_THEMES.filter((t) => t.dark && !softIds.has(t.id) && !hiIds.has(t.id));
+                  const otherLight = TERM_THEMES.filter((t) => !t.dark && !softIds.has(t.id) && !hiIds.has(t.id));
+                  const hiThemes = TERM_THEMES.filter((t) => hiIds.has(t.id));
+                  const renderThemeRow = (t: (typeof TERM_THEMES)[number]) => {
+                    const selected = !isAuto && terminalSettings.theme === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          onChangeTermTheme(t.id);
+                          setTermThemeMenuOpen(false);
+                        }}
+                        className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-2xs transition ${
+                          selected
+                            ? "bg-accentdim font-semibold text-accent"
+                            : "text-txt2 hover:bg-raised hover:text-txt1"
+                        }`}
+                      >
+                        <span
+                          className="flex h-4 w-7 shrink-0 items-center justify-center gap-0.5 rounded border border-line/70 px-0.5"
+                          style={{ background: t.colors.bg }}
+                        >
+                          <span className="size-1.5 rounded-full" style={{ background: t.colors.blue }} />
+                          <span className="size-1.5 rounded-full" style={{ background: t.colors.green }} />
+                          <span className="size-1.5 rounded-full" style={{ background: t.colors.red }} />
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">{t.name}</span>
+                        {selected && <Check className="size-3 shrink-0 text-accent" />}
+                      </button>
+                    );
+                  };
+                  return (
+                    <div ref={termThemeMenuRef} className="relative">
+                      <button
+                        type="button"
+                        title="切换终端底色与配色方案（支持护眼非黑底色与跟随界面明暗）"
+                        className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border px-2 text-2xs transition ${
+                          termThemeMenuOpen
+                            ? "border-accent/60 bg-accentdim text-accent"
+                            : "border-line/60 bg-bg/50 text-txt2 hover:border-accent/50 hover:bg-raised hover:text-txt1"
+                        }`}
+                        onClick={() => setTermThemeMenuOpen((v) => !v)}
+                      >
+                        <span
+                          className="size-2.5 rounded-full border border-linehi/80"
+                          style={{ background: resolved.colors.bg, boxShadow: `inset 0 0 0 1px ${resolved.colors.cursor}` }}
+                        />
+                        <Palette className="size-3 text-txt3" />
+                        <span>{isAuto ? "跟随主题" : "配色"}</span>
+                      </button>
+                      {termThemeMenuOpen && (
+                        <div className="animate-jsh-pop jsh-glass-card absolute right-0 top-9 z-40 flex max-h-[440px] w-72 flex-col overflow-hidden rounded-xl border border-linehi/80 bg-panel/96 p-2.5 backdrop-blur-md">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onChangeTermTheme(AUTO_TERM_THEME_ID);
+                              setTermThemeMenuOpen(false);
+                            }}
+                            className={`mb-2 flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition ${
+                              isAuto
+                                ? "border-accent bg-accentdim/60 text-accent"
+                                : "border-line/70 bg-input/70 text-txt2 hover:border-linehi hover:text-txt1"
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="text-2xs font-semibold">跟随界面主题（护眼联动）</div>
+                              <div className="text-[10px] text-txt3">浅色→暖纸米白 · 深色→护眼青灰</div>
+                            </div>
+                            {isAuto ? (
+                              <Check className="size-3.5 shrink-0 text-accent" />
+                            ) : (
+                              <span className="flex shrink-0">
+                                <span className="size-3.5 rounded-l border border-line bg-[#1c222b]" />
+                                <span className="size-3.5 rounded-r border border-line bg-[#f6f1e7]" />
+                              </span>
+                            )}
+                          </button>
+                          <div className="mb-2">
+                            <div className="mb-1 px-0.5 text-[10px] font-semibold text-txt3">护眼底色快选</div>
+                            <div className="grid grid-cols-4 gap-1.5">
+                              {quickBgSwatches.map((sw) => {
+                                const activeSw = !isAuto && terminalSettings.theme === sw.id;
+                                return (
+                                  <button
+                                    key={sw.id}
+                                    type="button"
+                                    onClick={() => {
+                                      onChangeTermTheme(sw.id);
+                                      setTermThemeMenuOpen(false);
+                                    }}
+                                    className={`flex h-7 items-center justify-center rounded-lg border text-[10px] font-medium transition ${
+                                      activeSw
+                                        ? "border-accent ring-1 ring-accent"
+                                        : "border-line/80 hover:border-linehi"
+                                    }`}
+                                    style={{ background: sw.bg, color: sw.fg }}
+                                  >
+                                    {sw.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                          <div className="flex flex-1 flex-col gap-0.5 overflow-y-auto border-t border-line/60 pt-1.5 pr-0.5">
+                            <div className="px-1 pt-0.5 text-[10px] font-semibold text-txt3">护眼柔和（推荐）</div>
+                            {softThemes.map(renderThemeRow)}
+                            <div className="px-1 pt-1.5 text-[10px] font-semibold text-txt3">深色经典</div>
+                            {otherDark.map(renderThemeRow)}
+                            <div className="px-1 pt-1.5 text-[10px] font-semibold text-txt3">浅色经典</div>
+                            {otherLight.map(renderThemeRow)}
+                            <div className="px-1 pt-1.5 text-[10px] font-semibold text-txt3">高对比 / 鲜彩</div>
+                            {hiThemes.map(renderThemeRow)}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               {!isGraphics &&
                 active.proto !== "FTP" &&
                 !(active.proto === "SMB" && !active.smbWmi) && (
-                <span className="ml-1 flex items-center gap-1 text-2xs text-txt3">
-                  <kbd className="rounded border border-line/80 bg-input px-1 py-px font-mono text-2xs">
-                    Ctrl
+                <button
+                  type="button"
+                  title="搜索终端内容 (Ctrl+F)"
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-line/60 bg-bg/50 px-2 text-2xs text-txt2 transition hover:border-accent/50 hover:bg-raised hover:text-txt1"
+                  onClick={() =>
+                    window.dispatchEvent(
+                      new CustomEvent("jsh:term-search", { detail: { sid: activeSid } }),
+                    )
+                  }
+                >
+                  <Search className="size-3 text-txt3" />
+                  <span>搜索</span>
+                  <kbd className="rounded bg-input px-1 py-px font-mono text-[10px] text-txt3">
+                    Ctrl+F
                   </kbd>
-                  <kbd className="rounded border border-line/80 bg-input px-1 py-px font-mono text-2xs">
-                    F
-                  </kbd>
-                  搜索
-                </span>
+                </button>
               )}
             </div>
             {/* 会话级状态/错误内联横幅：重连/断联/失败均保留标签与终端缓冲，可重试 / 编辑连接 / 关闭。 */}
@@ -1220,39 +1444,42 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
               );
             })()}
             {/* 每个标签一棵窗格树，全部常驻挂载（非活动标签 display:none）：
-                切标签只切可见性，终端实例不卸载，缓冲/回滚不丢。 */}
-            <div className="relative flex min-h-0 flex-1 flex-col">
-              {sessions.map((s) => {
-                const tree = paneTrees[s.sid];
-                if (!tree) return null; // ensure effect 会在下一帧补齐
-                const isCurrent = s.sid === activeSid;
-                return (
-                  <div
-                    key={s.sid}
-                    className="min-h-0 flex-1 flex-col"
-                    style={{ display: isCurrent ? "flex" : "none" }}
-                  >
-                    <SplitView
-                      tree={tree}
-                      sessions={sessions}
-                      activePaneId={
-                        isCurrent ? activePaneId : (activePanes[s.sid] ?? null)
-                      }
-                      onFocusPane={focusPane}
-                      onSplitPane={splitPane}
-                      onClosePane={closePane}
-                      onRatioChange={(splitId, ratio) =>
-                        setPaneTrees((cur) => ({
-                          ...cur,
-                          [s.sid]: setSplitRatio(cur[s.sid] ?? tree, splitId, ratio),
-                        }))
-                      }
-                      onAssignSession={assignSession}
-                      renderLeaf={renderLeaf}
-                    />
-                  </div>
-                );
-              })}
+                切标签只切可见性，终端实例不卸载，缓冲/回滚不丢。
+                外层留出呼吸边距并用圆角卡片包裹，深浅主题下都呈现柔和精致的终端画布。 */}
+            <div className="relative flex min-h-0 flex-1 flex-col bg-bg/40 p-2">
+              <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line/80 shadow-[0_8px_28px_-14px_rgba(0,0,0,0.45)]">
+                {sessions.map((s) => {
+                  const tree = paneTrees[s.sid];
+                  if (!tree) return null; // ensure effect 会在下一帧补齐
+                  const isCurrent = s.sid === activeSid;
+                  return (
+                    <div
+                      key={s.sid}
+                      className="min-h-0 flex-1 flex-col"
+                      style={{ display: isCurrent ? "flex" : "none" }}
+                    >
+                      <SplitView
+                        tree={tree}
+                        sessions={sessions}
+                        activePaneId={
+                          isCurrent ? activePaneId : (activePanes[s.sid] ?? null)
+                        }
+                        onFocusPane={focusPane}
+                        onSplitPane={splitPane}
+                        onClosePane={closePane}
+                        onRatioChange={(splitId, ratio) =>
+                          setPaneTrees((cur) => ({
+                            ...cur,
+                            [s.sid]: setSplitRatio(cur[s.sid] ?? tree, splitId, ratio),
+                          }))
+                        }
+                        onAssignSession={assignSession}
+                        renderLeaf={renderLeaf}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
           {/* 右侧面板 */}
@@ -1598,6 +1825,7 @@ function TerminalView({
   fontSize,
   scrollback,
   themeId,
+  themeLight = false,
   fontFamily,
   lineHeight,
   cursorStyle,
@@ -1618,6 +1846,7 @@ function TerminalView({
   fontSize: number;
   scrollback: number;
   themeId: string;
+  themeLight?: boolean;
   /** 空串 = 默认等宽栈（DEFAULT_TERM_FONT）。 */
   fontFamily: string;
   lineHeight: number;
@@ -1685,6 +1914,7 @@ function TerminalView({
     fontSize,
     scrollback,
     themeId,
+    themeLight,
     fontFamily,
     lineHeight,
     cursorStyle,
@@ -1693,6 +1923,7 @@ function TerminalView({
     fontSize,
     scrollback,
     themeId,
+    themeLight,
     fontFamily,
     lineHeight,
     cursorStyle,
@@ -1812,7 +2043,7 @@ function TerminalView({
       if (disposed || !containerRef.current) return;
 
       const latest = settingsRef.current;
-      const theme = getTermTheme(latest.themeId);
+      const theme = resolveTermTheme(latest.themeId, latest.themeLight);
       const term = new Terminal({
         // 中文由字体栈里的 CJK fallback 逐字符接管；空串表示用户没覆盖默认栈。
         fontFamily: latest.fontFamily.trim() || DEFAULT_TERM_FONT,
@@ -1959,6 +2190,8 @@ function TerminalView({
       term.onData((data) => void api.terminalInput(sid, data));
 
       let receivedLiveOut = false;
+      let fallbackFirstLine = "";
+      const outDecoder = new TextDecoder("utf-8", { fatal: false });
       const u = await onEvent(
         "term:out",
         (p: { sid: number; data: string }) => {
@@ -1977,7 +2210,30 @@ function TerminalView({
             onToastRef.current("info", zmodemToastText(signal));
           }
 
-          term.write(bytes);
+          // 无 ANSI 色彩的纯文本目录输出（如 Windows cmd `dir`、无 --color 的 `ls -l`）做智能文件类型着色；
+          // 未命中时原样透传原始字节，绝不干扰 vim / htop / 自带 ANSI 色彩的会话。
+          const decoded = outDecoder.decode(bytes, { stream: true });
+
+          // 若此前兜底逻辑写入过 TerminalGrid 静态快照，而随后 ConPTY 因 resize 重绘
+          // 推送了完整首屏（含归位/清屏或与首行重复的版本头），先清空静态快照避免出现两遍版本头。
+          if (fallbackFirstLine) {
+            const normFirst = fallbackFirstLine.replace(/\s+/g, "");
+            const normIn = decoded.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\s+/g, "");
+            if (
+              /\x1b\[(?:1;1)?H|\x1b\[2J/.test(decoded) ||
+              (normFirst.length >= 6 && normIn.includes(normFirst.slice(0, 12)))
+            ) {
+              term.reset();
+            }
+            fallbackFirstLine = "";
+          }
+
+          const colorized = colorizePlainTerminalChunk(decoded);
+          if (colorized !== decoded) {
+            term.write(colorized);
+          } else {
+            term.write(bytes);
+          }
         },
       );
       if (disposed) {
@@ -1986,38 +2242,41 @@ function TerminalView({
       }
       unlistenOut = u;
       doFit();
-      // 兜底首屏竞态：等待 120ms 给 bridge 正常刷新首包 term:out（避免与实时输出重复
-      // 写出两份提示符，如 Telnet 的双 `/ #`）；若仍未收到任何实时输出，再从后端网格
-      // 补拉首屏内容，并裁掉 TerminalGrid 尾部空行避免中间出现大段空缺。
+      // 兜底首屏竞态：等待 260ms 给 bridge 与 ConPTY resize 正常刷新首包 term:out
+      // （避免与实时输出重复写出两份提示符/版本头）；若仍未收到实时输出，再补拉后端网格。
       if (!prefill && !terminalSnapshots.has(sid) && !receivedLiveOut) {
+        const writeFallback = (raw: string) => {
+          const cleaned = raw.replace(/(?:\r?\n)+$/, "");
+          if (disposed || receivedLiveOut || cleaned.trim().length === 0) return false;
+          fallbackFirstLine =
+            cleaned
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .find((l) => l.length > 0) ?? "";
+          term.write(cleaned.replace(/\r?\n/g, "\r\n"));
+          term.refresh(0, Math.max(0, term.rows - 1));
+          return true;
+        };
         snapshotFallbackTimer = setTimeout(() => {
           if (disposed || receivedLiveOut) return;
           void api
             .terminalText(sid)
             .then((raw) => {
-              const cleaned = raw.replace(/(?:\r?\n)+$/, "");
-              if (!disposed && !receivedLiveOut && cleaned.trim().length > 0) {
-                term.write(cleaned.replace(/\r?\n/g, "\r\n"));
-                term.refresh(0, Math.max(0, term.rows - 1));
-              } else if (!disposed && !receivedLiveOut) {
-                // ConPTY DSR 兜底在 120ms 后触发，再给一次 300ms 延迟补拉。
+              if (!writeFallback(raw) && !disposed && !receivedLiveOut) {
+                // ConPTY DSR 兜底后再给一次 350ms 延迟补拉。
                 snapshotFallbackTimer = setTimeout(() => {
                   if (disposed || receivedLiveOut) return;
                   void api
                     .terminalText(sid)
                     .then((late) => {
-                      const lateClean = late.replace(/(?:\r?\n)+$/, "");
-                      if (!disposed && !receivedLiveOut && lateClean.trim().length > 0) {
-                        term.write(lateClean.replace(/\r?\n/g, "\r\n"));
-                        term.refresh(0, Math.max(0, term.rows - 1));
-                      }
+                      writeFallback(late);
                     })
                     .catch(() => {});
-                }, 300);
+                }, 350);
               }
             })
             .catch(() => {});
-        }, 120);
+        }, 260);
       }
       term.refresh(0, Math.max(0, term.rows - 1));
       if (visibleRef.current && activeRef.current) {
@@ -2067,7 +2326,7 @@ function TerminalView({
   useEffect(() => {
     const t = termRef.current;
     if (t) {
-      t.options.theme = toXtermTheme(getTermTheme(themeId));
+      t.options.theme = toXtermTheme(resolveTermTheme(themeId, themeLight));
       if (t.options.fontSize !== font) t.options.fontSize = font;
       if (t.options.fontFamily !== termFontFamily) {
         t.options.fontFamily = termFontFamily;
@@ -2089,6 +2348,7 @@ function TerminalView({
     visible,
     font,
     themeId,
+    themeLight,
     scrollback,
     termFontFamily,
     termLineHeight,
@@ -2123,11 +2383,19 @@ function TerminalView({
       }
     };
     window.addEventListener("focus", onWinFocus);
+    const onOpenSearch = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ sid?: number }>).detail;
+      if (detail?.sid === sid && activeRef.current && visibleRef.current) {
+        setShowSearch(true);
+      }
+    };
+    window.addEventListener("jsh:term-search", onOpenSearch);
     return () => {
       clearTimeout(id);
       window.removeEventListener("focus", onWinFocus);
+      window.removeEventListener("jsh:term-search", onOpenSearch);
     };
-  }, [active, visible]);
+  }, [active, visible, sid]);
 
   // Ctrl+滚轮缩放：React 的 wheel 监听是 passive 的，preventDefault 会被忽略，
   // 页面仍会缩放/滚动。必须显式注册非 passive 的原生监听。
@@ -2143,7 +2411,7 @@ function TerminalView({
     return () => el.removeEventListener("wheel", onWheelNative);
   }, []);
 
-  const currentTheme = getTermTheme(themeId);
+  const currentTheme = resolveTermTheme(themeId, themeLight);
 
   return (
     <div

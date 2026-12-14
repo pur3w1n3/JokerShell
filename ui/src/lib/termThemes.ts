@@ -42,25 +42,295 @@ export const TERM_THEMES: TermTheme[] = [
     dark: true,
     colors: {
       bg: "#0a0e13",
-      fg: "#c3d0dc",
+      fg: "#d8e2ec",
       cursor: "#2dd4a7",
-      selection: "#2dd4a740",
+      selection: "#2dd4a7",
       black: "#0a0e13",
-      red: "#e2685a",
-      green: "#63c07f",
-      yellow: "#d9a13f",
-      blue: "#5aa2e0",
-      magenta: "#b48ee0",
-      cyan: "#3ecfa6",
-      white: "#c3d0dc",
-      brightBlack: "#5c6c7c",
-      brightRed: "#ff8a7a",
-      brightGreen: "#8fe0a8",
-      brightYellow: "#ffcf70",
-      brightBlue: "#8ec2ff",
-      brightMagenta: "#d9b3ff",
-      brightCyan: "#7ff0cf",
-      brightWhite: "#eef4fa",
+      red: "#f87171",
+      green: "#4ade80",
+      yellow: "#fbbf24",
+      blue: "#60a5fa",
+      magenta: "#c084fc",
+      cyan: "#2dd4bf",
+      white: "#d8e2ec",
+      brightBlack: "#64748b",
+      brightRed: "#fca5a5",
+      brightGreen: "#86efac",
+      brightYellow: "#fde047",
+      brightBlue: "#93c5fd",
+      brightMagenta: "#d8b4fe",
+      brightCyan: "#5eead4",
+      brightWhite: "#f8fafc",
+    },
+  },
+  {
+    id: "soft-slate",
+    name: "护眼青灰 (Soft Slate)",
+    dark: true,
+    colors: {
+      bg: "#1c222b",
+      fg: "#cbd5e1",
+      cursor: "#5eead4",
+      selection: "#4b6b8a",
+      black: "#242c37",
+      red: "#e07a7a",
+      green: "#7bc696",
+      yellow: "#dfc17b",
+      blue: "#7aa8d9",
+      magenta: "#b89ad4",
+      cyan: "#6ec4c0",
+      white: "#cbd5e1",
+      brightBlack: "#7b8a9e",
+      brightRed: "#eb9a9a",
+      brightGreen: "#9ad6af",
+      brightYellow: "#ebd399",
+      brightBlue: "#9bc0e6",
+      brightMagenta: "#ccb4e2",
+      brightCyan: "#8fd6d2",
+      brightWhite: "#e2e8f0",
+    },
+  },
+  {
+    id: "forest-night",
+    name: "松林护眼 (Forest Night)",
+    dark: true,
+    colors: {
+      bg: "#1d2622",
+      fg: "#cfd9cf",
+      cursor: "#8cc49e",
+      selection: "#3f5d4d",
+      black: "#25302b",
+      red: "#dc827b",
+      green: "#8cc49e",
+      yellow: "#d8be7e",
+      blue: "#7db2b8",
+      magenta: "#c29bb8",
+      cyan: "#7cc2ac",
+      white: "#cfd9cf",
+      brightBlack: "#7e9185",
+      brightRed: "#e7a19b",
+      brightGreen: "#a7d4b5",
+      brightYellow: "#e5d09c",
+      brightBlue: "#9cc6cb",
+      brightMagenta: "#d4b5cc",
+      brightCyan: "#9ad4c2",
+      brightWhite: "#e4ece4",
+    },
+  },
+  {
+    id: "warm-espresso",
+    name: "暖咖护眼 (Warm Espresso)",
+    dark: true,
+    colors: {
+      bg: "#241f1c",
+      fg: "#dad2c8",
+      cursor: "#e0a972",
+      selection: "#665242",
+      black: "#2e2824",
+      red: "#dc7f72",
+      green: "#8ec08c",
+      yellow: "#dfb874",
+      blue: "#7ea8c9",
+      magenta: "#c496b4",
+      cyan: "#7cbab0",
+      white: "#dad2c8",
+      brightBlack: "#8f8377",
+      brightRed: "#e89d92",
+      brightGreen: "#aad1a8",
+      brightYellow: "#ebd096",
+      brightBlue: "#9ec0da",
+      brightMagenta: "#d6b2c9",
+      brightCyan: "#9bcfc6",
+      brightWhite: "#ece5dc",
+    },
+  },
+  {
+    id: "twilight-blue",
+    name: "暮蓝护眼 (Twilight Blue)",
+    dark: true,
+    colors: {
+      bg: "#1b2333",
+      fg: "#cdd7e6",
+      cursor: "#7eb6f2",
+      selection: "#46628a",
+      black: "#232d40",
+      red: "#df808a",
+      green: "#7dc69c",
+      yellow: "#dfc27e",
+      blue: "#7eb6f2",
+      magenta: "#b89ce0",
+      cyan: "#70c4d4",
+      white: "#cdd7e6",
+      brightBlack: "#7c8ca6",
+      brightRed: "#eba0a8",
+      brightGreen: "#9dd6b5",
+      brightYellow: "#ecd59c",
+      brightBlue: "#9ecaf7",
+      brightMagenta: "#ccb7ec",
+      brightCyan: "#92d6e2",
+      brightWhite: "#e5ecf5",
+    },
+  },
+  {
+    id: "warm-paper",
+    name: "暖纸米白 (Warm Paper)",
+    dark: false,
+    colors: {
+      bg: "#f6f1e7",
+      fg: "#3b352c",
+      cursor: "#b86b35",
+      selection: "#d6c3a5",
+      black: "#3b352c",
+      red: "#b84a45",
+      green: "#477d56",
+      yellow: "#9c6d24",
+      blue: "#396a94",
+      magenta: "#855285",
+      cyan: "#327a78",
+      white: "#7d7466",
+      brightBlack: "#8c8273",
+      brightRed: "#cc5c56",
+      brightGreen: "#559165",
+      brightYellow: "#b07d2c",
+      brightBlue: "#457ca8",
+      brightMagenta: "#996299",
+      brightCyan: "#3d8f8c",
+      brightWhite: "#26221c",
+    },
+  },
+  {
+    id: "sage-light",
+    name: "豆沙浅绿 (Sage Mist)",
+    dark: false,
+    colors: {
+      bg: "#edf3ee",
+      fg: "#2a3830",
+      cursor: "#3a7d5c",
+      selection: "#bdd6c4",
+      black: "#2a3830",
+      red: "#b34b4b",
+      green: "#347851",
+      yellow: "#946c26",
+      blue: "#356a8f",
+      magenta: "#7e548a",
+      cyan: "#2c7873",
+      white: "#6c7d73",
+      brightBlack: "#7c8e83",
+      brightRed: "#c75d5d",
+      brightGreen: "#428c61",
+      brightYellow: "#a87d32",
+      brightBlue: "#437ca3",
+      brightMagenta: "#91659e",
+      brightCyan: "#388c86",
+      brightWhite: "#1c2620",
+    },
+  },
+  {
+    id: "soft-daylight",
+    name: "柔白浅灰 (Soft Daylight)",
+    dark: false,
+    colors: {
+      bg: "#f2f4f7",
+      fg: "#2d3540",
+      cursor: "#3b76b8",
+      selection: "#c4d6ea",
+      black: "#2d3540",
+      red: "#ba4a52",
+      green: "#3a7c58",
+      yellow: "#9a6c22",
+      blue: "#3469a3",
+      magenta: "#805294",
+      cyan: "#2b7885",
+      white: "#6e7a8a",
+      brightBlack: "#7e8a9a",
+      brightRed: "#cc5c64",
+      brightGreen: "#488f68",
+      brightYellow: "#ad7c2e",
+      brightBlue: "#427ab8",
+      brightMagenta: "#9464a8",
+      brightCyan: "#378c9a",
+      brightWhite: "#1b2028",
+    },
+  },
+  {
+    id: "high-contrast-dark",
+    name: "高对比深色 (High Contrast)",
+    dark: true,
+    colors: {
+      bg: "#06090f",
+      fg: "#f1f5f9",
+      cursor: "#38bdf8",
+      selection: "#0ea5e9",
+      black: "#0f172a",
+      red: "#fb7185",
+      green: "#34d399",
+      yellow: "#facc15",
+      blue: "#38bdf8",
+      magenta: "#e879f9",
+      cyan: "#22d3ee",
+      white: "#e2e8f0",
+      brightBlack: "#94a3b8",
+      brightRed: "#fda4af",
+      brightGreen: "#6ee7b7",
+      brightYellow: "#fef08a",
+      brightBlue: "#7dd3fc",
+      brightMagenta: "#f0abfc",
+      brightCyan: "#67e8f9",
+      brightWhite: "#ffffff",
+    },
+  },
+  {
+    id: "high-contrast-light",
+    name: "高对比浅色 (High Contrast)",
+    dark: false,
+    colors: {
+      bg: "#fcfcfd",
+      fg: "#0f172a",
+      cursor: "#0284c7",
+      selection: "#0284c7",
+      black: "#0f172a",
+      red: "#be123c",
+      green: "#047857",
+      yellow: "#b45309",
+      blue: "#0369a1",
+      magenta: "#7e22ce",
+      cyan: "#0e7490",
+      white: "#475569",
+      brightBlack: "#64748b",
+      brightRed: "#e11d48",
+      brightGreen: "#059669",
+      brightYellow: "#d97706",
+      brightBlue: "#0284c7",
+      brightMagenta: "#9333ea",
+      brightCyan: "#0891b2",
+      brightWhite: "#020617",
+    },
+  },
+  {
+    id: "cyber-vivid",
+    name: "极客鲜彩 (Vivid Dark)",
+    dark: true,
+    colors: {
+      bg: "#0b1120",
+      fg: "#e6edf7",
+      cursor: "#00f5d4",
+      selection: "#06b6d4",
+      black: "#111827",
+      red: "#ff5c8a",
+      green: "#00e676",
+      yellow: "#ffd166",
+      blue: "#4cc9f0",
+      magenta: "#c77dff",
+      cyan: "#00f5d4",
+      white: "#e2e8f0",
+      brightBlack: "#7b8ca8",
+      brightRed: "#ff85a1",
+      brightGreen: "#69f0ae",
+      brightYellow: "#ffe066",
+      brightBlue: "#80d8ff",
+      brightMagenta: "#e0aaff",
+      brightCyan: "#72efdd",
+      brightWhite: "#ffffff",
     },
   },
   {
@@ -524,12 +794,26 @@ export const TERM_THEMES: TermTheme[] = [
   },
 ];
 
+/** 虚拟主题 ID：跟随界面明暗自动切换高对比深色 / 浅色终端主题。 */
+export const AUTO_TERM_THEME_ID = "auto";
+
 /** 按 id 取主题（未知 id 回退默认）。 */
 export function getTermTheme(id: string | undefined): TermTheme {
   return (
     TERM_THEMES.find((t) => t.id === id) ??
     TERM_THEMES.find((t) => t.id === "joker-dark")!
   );
+}
+
+/** 结合当前界面明暗解析最终终端主题：支持 "auto" 随界面自动切换护眼深/浅主题。 */
+export function resolveTermTheme(
+  id: string | undefined,
+  uiLight: boolean,
+): TermTheme {
+  if (id === AUTO_TERM_THEME_ID) {
+    return getTermTheme(uiLight ? "warm-paper" : "soft-slate");
+  }
+  return getTermTheme(id);
 }
 
 /**
@@ -573,29 +857,48 @@ function hexWithAlpha(hex: string, alpha: number): string {
   return hex;
 }
 
-/** 选区色规范化：6 位实心 hex 转为通透半透明选区，8 位带 alpha 的保留原通透感。 */
+function parseHexRgb(hex: string): [number, number, number] | null {
+  const clean = hex.trim().replace(/^#/, "");
+  if (clean.length !== 6 && clean.length !== 8) return null;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+  return [r, g, b];
+}
+
+/** 选区色规范化：柔和通透、辨识清晰且不刺眼，保留文字舒适可读性。 */
 function buildSelectionColors(t: TermTheme): {
   active: string;
   inactive: string;
+  fg: string;
 } {
   const raw = t.colors.selection.trim();
-  const hexLen = raw.startsWith("#") ? raw.length - 1 : 0;
-  if (hexLen === 8) {
+  const rgb = parseHexRgb(raw);
+  const fg = t.dark ? "#f1f5f9" : "#1e293b";
+  if (!rgb) return { active: raw, inactive: raw, fg };
+
+  let [r, g, b] = rgb;
+  if (t.dark) {
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const accent = parseHexRgb(t.colors.cursor) ?? parseHexRgb(t.colors.blue);
+    if (lum < 115 && accent) {
+      r = Math.round(r * 0.65 + accent[0] * 0.35);
+      g = Math.round(g * 0.65 + accent[1] * 0.35);
+      b = Math.round(b * 0.65 + accent[2] * 0.35);
+    }
     return {
-      active: hexWithAlpha(raw, 1),
-      inactive: hexWithAlpha(raw, 0.55),
+      active: `rgba(${r}, ${g}, ${b}, 0.42)`,
+      inactive: `rgba(${r}, ${g}, ${b}, 0.22)`,
+      fg,
     };
   }
-  if (hexLen === 6) {
-    // 深色主题用 0.46 透明度保留 ANSI 语法高亮，浅色主题用 0.58 保证清晰度
-    const activeAlpha = t.dark ? 0.46 : 0.58;
-    const inactiveAlpha = t.dark ? 0.24 : 0.32;
-    return {
-      active: hexWithAlpha(raw, activeAlpha),
-      inactive: hexWithAlpha(raw, inactiveAlpha),
-    };
-  }
-  return { active: raw, inactive: raw };
+
+  return {
+    active: `rgba(${r}, ${g}, ${b}, 0.45)`,
+    inactive: `rgba(${r}, ${g}, ${b}, 0.24)`,
+    fg,
+  };
 }
 
 /** xterm.js ITheme 形状转换。 */
@@ -608,6 +911,7 @@ export function toXtermTheme(t: TermTheme) {
     cursorAccent: t.colors.bg,
     selectionBackground: sel.active,
     selectionInactiveBackground: sel.inactive,
+    selectionForeground: sel.fg,
     black: t.colors.black,
     red: t.colors.red,
     green: t.colors.green,

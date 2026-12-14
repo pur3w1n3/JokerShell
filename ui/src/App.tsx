@@ -1852,7 +1852,7 @@ export default function App() {
             if (sid == null) return;
             setAiBusy((cur) => (cur[sid] ? cur : { ...cur, [sid]: true }));
           }}
-          onOpenSettings={() => openSettings("ai")}
+          onOpenSettings={() => openSettings("appearance")}
           onBackToConnections={() => setView("connections")}
           sessionErrors={sessionErrors}
           sessionStates={sessionStates}
@@ -1877,6 +1877,21 @@ export default function App() {
           onTabDragEnd={(sid, sx, sy) => void handleTabDragEnd(sid, sx, sy)}
           onToast={pushToast}
           themeLight={isLightBackground(settings?.background)}
+          onChangeTermTheme={(themeId) => {
+            setTerminalSettings((cur) => ({ ...cur, theme: themeId }));
+            void api
+              .getSettings()
+              .then(async (cur) => {
+                const next: AppSettings = {
+                  ...cur,
+                  terminal: { ...cur.terminal, theme: themeId },
+                };
+                await api.saveSettings(next);
+                setSettings(next);
+                setTerminalSettings(next.terminal);
+              })
+              .catch(() => {});
+          }}
         />
       ) : detached ? (
         <div className="grid flex-1 place-items-center text-txt2">
@@ -1944,7 +1959,7 @@ export default function App() {
           profiles={profiles}
           onRefresh={refreshProfiles}
           onToast={pushToast}
-          onOpenSettings={() => openSettings("ai")}
+          onOpenSettings={() => openSettings("appearance")}
           editProfileId={editProfileId}
           onEditHandled={() => setEditProfileId(null)}
           createRequest={createRequest}

@@ -148,10 +148,12 @@ export function SplitView({
   onAssignSession: (paneId: string, sid: number | null) => void;
   renderLeaf: (sid: number | null, paneId: string) => ReactNode;
 }) {
+  const isSplit = hasSplit(tree);
   return (
     <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
       <PaneNodeView
         node={tree}
+        isSplit={isSplit}
         sessions={sessions}
         activePaneId={activePaneId}
         onFocusPane={onFocusPane}
@@ -167,6 +169,7 @@ export function SplitView({
 
 function PaneNodeView({
   node,
+  isSplit,
   sessions,
   activePaneId,
   onFocusPane,
@@ -177,6 +180,7 @@ function PaneNodeView({
   renderLeaf,
 }: {
   node: PaneNode;
+  isSplit: boolean;
   sessions: SessionInfo[];
   activePaneId: string | null;
   onFocusPane: (paneId: string, sid: number | null) => void;
@@ -191,59 +195,69 @@ function PaneNodeView({
     const session = sessions.find((s) => s.sid === node.sessionId);
     return (
       <div
-        className={`relative flex min-h-0 min-w-0 flex-1 flex-col ${active ? "ring-1 ring-inset ring-accent/50" : ""}`}
+        className={`relative flex min-h-0 min-w-0 flex-1 flex-col ${
+          isSplit && active ? "ring-1 ring-inset ring-accent/55" : ""
+        }`}
         onMouseDown={() => onFocusPane(node.id, node.sessionId)}
       >
-        {/* 窗格头：会话选择 + 拆分 + 关闭 */}
-        <div
-          className={`flex h-7 shrink-0 items-center gap-1 border-b px-1.5 ${
-            active ? "border-accent/40 bg-raised/60" : "border-line bg-bg"
-          }`}
-        >
-          <select
-            value={node.sessionId ?? ""}
-            onChange={(e) =>
-              onAssignSession(
-                node.id,
-                e.target.value ? Number(e.target.value) : null,
-              )
-            }
-            onMouseDown={(e) => e.stopPropagation()}
-            className="h-5 min-w-0 max-w-[160px] flex-1 rounded border border-line bg-input px-1 text-2xs text-txt2 outline-none focus:border-accent"
-            title="切换本窗格显示的会话"
+        {/* 仅在分屏模式下显示窗格头：单窗格时分屏入口已在主顶栏，避免双层标题栏堆叠 */}
+        {isSplit && (
+          <div
+            className={`flex h-7 shrink-0 items-center gap-1 border-b px-2 ${
+              active ? "border-accent/40 bg-raised/70" : "border-line/70 bg-panel/60"
+            }`}
           >
-            <option value="">— 空窗格 —</option>
-            {sessions.map((s) => (
-              <option key={s.sid} value={s.sid}>
-                {s.proto} · {s.name}
-              </option>
-            ))}
-          </select>
-          <button
-            title="水平拆分（左右）"
-            className="grid size-5 shrink-0 place-items-center rounded text-txt3 hover:bg-line hover:text-txt1"
-            onMouseDown={(e) => e.stopPropagation()}
-            onClick={() => onSplitPane(node.id, "horizontal")}
-          >
-            <Columns2 className="size-3.5" />
-          </button>
-          <button
-            title="垂直拆分（上下）"
-            className="grid size-5 shrink-0 place-items-center rounded text-txt3 hover:bg-line hover:text-txt1"
-            onMouseDown={(e) => e.stopPropagation()}
-            onClick={() => onSplitPane(node.id, "vertical")}
-          >
-            <Rows2 className="size-3.5" />
-          </button>
-          <button
-            title="关闭窗格（不关闭会话）"
-            className="grid size-5 shrink-0 place-items-center rounded text-txt3 hover:bg-line hover:text-danger"
-            onMouseDown={(e) => e.stopPropagation()}
-            onClick={() => onClosePane(node.id)}
-          >
-            <X className="size-3" />
-          </button>
-        </div>
+            <span
+              className={`size-1.5 shrink-0 rounded-full ${
+                active ? "bg-accent" : "bg-txt3/40"
+              }`}
+            />
+            <select
+              value={node.sessionId ?? ""}
+              onChange={(e) =>
+                onAssignSession(
+                  node.id,
+                  e.target.value ? Number(e.target.value) : null,
+                )
+              }
+              onMouseDown={(e) => e.stopPropagation()}
+              className="h-5 min-w-0 max-w-[180px] flex-1 rounded-md border border-line/70 bg-input/80 px-1.5 text-2xs text-txt2 outline-none focus:border-accent"
+              title="切换本窗格显示的会话"
+            >
+              <option value="">— 空窗格 —</option>
+              {sessions.map((s) => (
+                <option key={s.sid} value={s.sid}>
+                  {s.proto} · {s.name}
+                </option>
+              ))}
+            </select>
+            <div className="flex-1" />
+            <button
+              title="水平拆分（左右）"
+              className="grid size-5 shrink-0 place-items-center rounded text-txt3 hover:bg-raised hover:text-txt1"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => onSplitPane(node.id, "horizontal")}
+            >
+              <Columns2 className="size-3.5" />
+            </button>
+            <button
+              title="垂直拆分（上下）"
+              className="grid size-5 shrink-0 place-items-center rounded text-txt3 hover:bg-raised hover:text-txt1"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => onSplitPane(node.id, "vertical")}
+            >
+              <Rows2 className="size-3.5" />
+            </button>
+            <button
+              title="关闭窗格（不关闭会话）"
+              className="grid size-5 shrink-0 place-items-center rounded text-txt3 hover:bg-raised hover:text-danger"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => onClosePane(node.id)}
+            >
+              <X className="size-3" />
+            </button>
+          </div>
+        )}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {session ? (
             renderLeaf(session.sid, node.id)
@@ -261,15 +275,12 @@ function PaneNodeView({
   return (
     <div className={`flex min-h-0 min-w-0 flex-1 ${horizontal ? "flex-row" : "flex-col"}`}>
       <div
-        className="min-h-0 min-w-0"
-        style={
-          horizontal
-            ? { flex: `0 0 ${node.ratio * 100}%` }
-            : { flex: `0 0 ${node.ratio * 100}%` }
-        }
+        className="flex min-h-0 min-w-0"
+        style={{ flex: `0 0 ${node.ratio * 100}%` }}
       >
         <PaneNodeView
           node={node.first}
+          isSplit={isSplit}
           sessions={sessions}
           activePaneId={activePaneId}
           onFocusPane={onFocusPane}
@@ -284,9 +295,10 @@ function PaneNodeView({
         direction={node.direction}
         onRatio={(r) => onRatioChange(node.id, r)}
       />
-      <div className="min-h-0 min-w-0 flex-1">
+      <div className="flex min-h-0 min-w-0 flex-1">
         <PaneNodeView
           node={node.second}
+          isSplit={isSplit}
           sessions={sessions}
           activePaneId={activePaneId}
           onFocusPane={onFocusPane}
