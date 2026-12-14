@@ -4831,6 +4831,18 @@ function FilePanel({
   // dragDropEnabled=true 时 WebView 不派发带 Files 的 DOM drop，必须订阅
   // webview 原生事件（与 GraphicsView 相同）。回调放 ref，只订阅一次。
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const onFileSearch = () => {
+      const el = filterInputRef.current;
+      if (!el) return;
+      el.focus();
+      el.select();
+    };
+    window.addEventListener("jsh:file-search", onFileSearch);
+    return () => window.removeEventListener("jsh:file-search", onFileSearch);
+  }, []);
   const osDropRef = useRef<(paths: string[]) => void>(() => {});
   osDropRef.current = (paths) => {
     void (async () => {
@@ -4899,6 +4911,13 @@ function FilePanel({
   }, []);
 
   const handlePanelKeyDown = (ev: React.KeyboardEvent<HTMLDivElement>) => {
+    if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "f") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      filterInputRef.current?.focus();
+      filterInputRef.current?.select();
+      return;
+    }
     const tag = (ev.target as HTMLElement | null)?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA") return;
     if (ev.key === "F5") {
@@ -4944,6 +4963,7 @@ function FilePanel({
   return (
     <div
       ref={panelRef}
+      data-file-panel="true"
       tabIndex={-1}
       title="拖出下载 · 拖入上传"
       className={`${
@@ -5326,21 +5346,40 @@ function FilePanel({
       </div>
       {/* 过滤搜索 + 排序 + 目录树全部折叠 */}
       <div className="flex items-center gap-1 border-b border-line/35 px-2.5 py-1">
-        <div className="flex h-6.5 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-line/50 bg-input/60 px-2 transition focus-within:border-accent/50 focus-within:bg-input">
+        <div className="flex h-6.5 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-line/50 bg-input/60 px-2 transition focus-within:border-accent/60 focus-within:bg-input">
           <Search className="size-3 shrink-0 text-txt3" />
           <input
+            ref={filterInputRef}
             type="text"
             value={filterQuery}
             onChange={(ev) => setFilterQuery(ev.target.value)}
-            placeholder={fileView === "tree" ? "过滤已加载节点…" : "过滤当前目录…"}
+            onKeyDown={(ev) => {
+              if (ev.key === "Escape") {
+                ev.preventDefault();
+                if (filterQuery) {
+                  setFilterQuery("");
+                } else {
+                  panelRef.current?.focus();
+                }
+              }
+            }}
+            placeholder={fileView === "tree" ? "查找文件 (Ctrl+F)…" : "查找当前目录 (Ctrl+F)…"}
             className="min-w-0 flex-1 bg-transparent text-2xs text-txt1 placeholder:text-txt3/75 focus:outline-none"
           />
+          {filterQuery.trim() && fileView === "flat" && (
+            <span className="shrink-0 rounded bg-raised/90 px-1 py-px font-mono text-[10px] text-txt3">
+              {displayed.length} 项
+            </span>
+          )}
           {filterQuery && (
             <button
               type="button"
               className="grid size-4 shrink-0 place-items-center rounded text-txt3 hover:text-txt1"
-              title="清除过滤"
-              onClick={() => setFilterQuery("")}
+              title="清除查找 (Esc)"
+              onClick={() => {
+                setFilterQuery("");
+                filterInputRef.current?.focus();
+              }}
             >
               <X className="size-3" />
             </button>
@@ -5406,6 +5445,18 @@ function FilePanel({
                     ? "目录为空"
                     : status || "目录为空"}
             </span>
+            {filterQuery.trim() && (
+              <button
+                type="button"
+                className="mt-1 rounded-md border border-line/70 bg-raised/70 px-2 py-0.5 text-2xs text-txt2 transition hover:border-accent/50 hover:text-accent"
+                onClick={() => {
+                  setFilterQuery("");
+                  filterInputRef.current?.focus();
+                }}
+              >
+                清除查找
+              </button>
+            )}
           </div>
         ) : (
           displayed.map((e) => {

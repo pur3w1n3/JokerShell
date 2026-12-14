@@ -1524,6 +1524,46 @@ export default function App() {
         void quitApplication();
         return;
       }
+      // 全局屏蔽 WebView2 / 浏览器原生白色查找框（Ctrl+F），按焦点所在区域路由到内置查找：
+      // 文件功能区内 → 聚焦文件查找框；工作区非终端处 → 打开当前终端搜索（纯文件会话路由到文件查找）。
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "f"
+      ) {
+        const targetEl = e.target as HTMLElement | null;
+        if (targetEl?.closest("[data-file-panel='true']")) {
+          e.preventDefault();
+          e.stopPropagation();
+          window.dispatchEvent(new CustomEvent("jsh:file-search"));
+          return;
+        }
+        const terminal = isTerminalLikeTarget(e.target);
+        if (!terminal) {
+          e.preventDefault();
+          if (
+            !paletteOpen &&
+            !settingsOpen &&
+            !shortcutsOpen &&
+            view === "workspace" &&
+            activeSidRef.current != null
+          ) {
+            const curSess = sessionsRef.current.find((s) => s.sid === activeSidRef.current);
+            const pureFileSess =
+              curSess &&
+              (curSess.proto === "FTP" || (curSess.proto === "SMB" && !curSess.smbWmi));
+            if (pureFileSess) {
+              window.dispatchEvent(new CustomEvent("jsh:file-search"));
+            } else {
+              window.dispatchEvent(
+                new CustomEvent("jsh:term-search", { detail: { sid: activeSidRef.current } }),
+              );
+            }
+          }
+        }
+        return;
+      }
       if (paletteOpen || settingsOpen || shortcutsOpen) return;
       const terminal = isTerminalLikeTarget(e.target);
       // 普通输入框（搜索框 / 对话框表单）优先；终端的隐藏 textarea 不在此列。
