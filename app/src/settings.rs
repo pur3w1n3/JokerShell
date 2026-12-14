@@ -280,8 +280,7 @@ impl Default for TerminalSettings {
     fn default() -> Self {
         Self {
             font_size: 13,
-            // 2000 行默认回滚兼顾日常排查与 WebView2 渲染内存占用（可在设置中调高）。
-            scrollback: 2000,
+            scrollback: 5000,
             theme: "joker-dark".into(),
             font_family: String::new(),
             line_height: default_line_height(),

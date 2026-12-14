@@ -797,7 +797,7 @@ function normalizeSettings(raw: AppSettings): AppSettings {
     },
     terminal: {
       fontSize: raw.terminal?.fontSize ?? 13,
-      scrollback: raw.terminal?.scrollback ?? 2000,
+      scrollback: raw.terminal?.scrollback ?? 5000,
       theme: raw.terminal?.theme || "joker-dark",
       fontFamily: raw.terminal?.fontFamily ?? "",
       lineHeight: raw.terminal?.lineHeight ?? 1.25,
