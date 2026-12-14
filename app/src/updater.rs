@@ -490,8 +490,13 @@ pub fn install_downloaded_update(app: tauri::AppHandle, file_path: String) -> Re
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // 延迟 ~1 秒待当前进程退出释放 JokerShell.exe 文件锁后再启动 NSIS 安装程序。
-        let escaped = canon_target.to_string_lossy().replace('"', "");
+        // 延迟 ~1 秒待当前进程退出释放 app.exe 文件锁后再启动 NSIS 安装程序。
+        // canonicalize 在 Windows 上会带 `\\?\` 扩展前缀，cmd `start` 不识别该前缀，必须剥离。
+        let raw = canon_target.to_string_lossy();
+        let escaped = raw
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&raw)
+            .replace('"', "");
         std::process::Command::new("cmd")
             .creation_flags(CREATE_NO_WINDOW)
             .args([

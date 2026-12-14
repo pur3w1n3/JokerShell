@@ -157,7 +157,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3235,7 +3235,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpsec"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "md-5 0.10.6",
  "num-bigint 0.4.8",
@@ -3458,7 +3458,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-ai"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "futures",
@@ -3471,7 +3471,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-clipboard"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -3483,7 +3483,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-core"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3494,7 +3494,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-forward"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "jsh-core",
  "jsh-ssh",
@@ -3506,7 +3506,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-ftp"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "jsh-core",
  "rustls",
@@ -3521,7 +3521,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-gfx"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "libloading 0.8.9",
  "serde",
@@ -3532,7 +3532,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-gfx-ffmpeg"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "ffmpeg-sys-next",
  "jsh-gfx",
@@ -3540,7 +3540,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-mcp"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3554,7 +3554,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-protocol"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "dashmap",
  "jsh-core",
@@ -3565,7 +3565,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-pty"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "jsh-core",
  "portable-pty",
@@ -3576,7 +3576,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-rdp"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "ironrdp-blocking",
@@ -3607,7 +3607,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-serial"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "jsh-core",
  "serde",
@@ -3620,7 +3620,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-session"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "chrono",
  "dashmap",
@@ -3630,7 +3630,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-sftp"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "flate2",
@@ -3646,7 +3646,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-smb"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "dcerpc",
  "jsh-core",
@@ -3659,7 +3659,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-ssh"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3675,7 +3675,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-store"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3693,7 +3693,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-telnet"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "jsh-core",
  "tokio",
@@ -3701,7 +3701,7 @@ dependencies = [
 
 [[package]]
 name = "jsh-vnc"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "des 0.8.1",
  "flate2",
