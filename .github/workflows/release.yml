@@ -186,6 +186,7 @@ jobs:
           name: JokerShell-${{ matrix.platform }}-${{ matrix.arch }}
           path: dist-out/*
           if-no-files-found: error
+          retention-days: 1
 
   release:
     name: Publish GitHub Release
