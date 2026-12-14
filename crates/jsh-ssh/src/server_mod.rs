@@ -306,13 +306,16 @@ pub fn parse_restore(uid: Option<u32>, code: i32, out: &str) -> Result<String, S
 pub fn auto_cleanup_command(elevated: bool) -> String {
     let elev = elevate(elevated);
     // awk 扫描脚本作为 format 参数注入（shell 的 { } 在格式串中转义为 {{ }}）。
+    // 使用 `| while IFS= read -r O` 替代 `for O in $(...)`：
+    // zsh 默认关闭 SH_WORD_SPLIT，多行偏移会被当成单个含换行字符串，导致 `$((O+8))`
+    // 报 bad math expression 并以退出码 1 立即中止整个脚本（根本到不了验证段）。
     let utmp_seg = format!(
-        "for F in /run/utmp /var/log/wtmp;          do if test -f \"$F\"; then {{          for O in $(od -v -x \"$F\" 2>/dev/null          | awk -v UN=\"$U\" -v PT=\"$PTS\" -v SR=\"$SRC\" -v SH=\"$SRCH\" '{awk}'); do          {elev}dd if=/dev/zero of=\"$F\" bs=1 seek=$((O+8)) count=32 conv=notrunc 2>/dev/null;          {elev}dd if=/dev/zero of=\"$F\" bs=1 seek=$((O+44)) count=32 conv=notrunc 2>/dev/null;          {elev}dd if=/dev/zero of=\"$F\" bs=1 seek=$((O+76)) count=256 conv=notrunc 2>/dev/null;          done; }}; fi; done",
+        "for F in /run/utmp /var/log/wtmp;          do if test -f \"$F\"; then {{          od -v -x \"$F\" 2>/dev/null          | awk -v UN=\"$U\" -v PT=\"$PTS\" -v SR=\"$SRC\" -v SH=\"$SRCH\" '{awk}'          | while IFS= read -r O; do          case \"$O\" in ''|*[!0-9]*) continue;; esac;          {elev}dd if=/dev/zero of=\"$F\" bs=1 seek=$((O+8)) count=32 conv=notrunc 2>/dev/null;          {elev}dd if=/dev/zero of=\"$F\" bs=1 seek=$((O+44)) count=32 conv=notrunc 2>/dev/null;          {elev}dd if=/dev/zero of=\"$F\" bs=1 seek=$((O+76)) count=256 conv=notrunc 2>/dev/null;          done; }}; fi; done",
         awk = UTMPCLEAN_AWK,
         elev = elev
     );
     let btmp_seg = format!(
-        "if test -f /var/log/btmp; then {{          for O in $(od -v -x /var/log/btmp 2>/dev/null          | awk -v UN=\"$U\" -v SR=\"$SRC\" -v SH=\"$SRCH\" '{awk}'); do          {elev}dd if=/dev/zero of=/var/log/btmp bs=1 seek=$((O+44)) count=32 conv=notrunc 2>/dev/null;          {elev}dd if=/dev/zero of=/var/log/btmp bs=1 seek=$((O+76)) count=256 conv=notrunc 2>/dev/null;          done; }}; fi",
+        "if test -f /var/log/btmp; then {{          od -v -x /var/log/btmp 2>/dev/null          | awk -v UN=\"$U\" -v SR=\"$SRC\" -v SH=\"$SRCH\" '{awk}'          | while IFS= read -r O; do          case \"$O\" in ''|*[!0-9]*) continue;; esac;          {elev}dd if=/dev/zero of=/var/log/btmp bs=1 seek=$((O+44)) count=32 conv=notrunc 2>/dev/null;          {elev}dd if=/dev/zero of=/var/log/btmp bs=1 seek=$((O+76)) count=256 conv=notrunc 2>/dev/null;          done; }}; fi",
         awk = BTMPCLEAN_AWK,
         elev = elev
     );
@@ -354,7 +357,7 @@ const CLEANUP_AUTH: &str = "sh -c 'for L in /var/log/auth.log /var/log/secure; d
 
 /// ⑥ 验证段：who 按本会话 pts、last 按本会话源 IP（反查缺失时按用户名近似；
 /// 目标缺 who/last 时输出 `__NV__`，由 [`parse_auto_cleanup`] 如实标注）。
-const CLEANUP_VERIFY: &str = "if command -v who >/dev/null 2>&1 && test -n \"$PTS\"; then printf '__WHO_LEFT=%s\n' \"$(who 2>/dev/null | grep -cF \"$PTS\")\"; else printf '__WHO_LEFT=__NV__\n'; fi; if command -v last >/dev/null 2>&1 && test -n \"$SRC\"; then printf '__LAST_LEFT=%s\n' \"$(last -n 100 2>/dev/null | grep -cF \"$SRC\")\"; else printf '__LAST_LEFT=__NV__\n'; fi";
+const CLEANUP_VERIFY: &str = "if command -v who >/dev/null 2>&1 && test -n \"$PTS\"; then printf '__WHO_LEFT=%s\\n' \"$(who 2>/dev/null | grep -cF \"$PTS\")\"; else printf '__WHO_LEFT=__NV__\\n'; fi; if command -v last >/dev/null 2>&1 && test -n \"$SRC\"; then printf '__LAST_LEFT=%s\\n' \"$(last -n 100 2>/dev/null | grep -cF \"$SRC\")\"; else printf '__LAST_LEFT=__NV__\\n'; fi";
 
 /// utmp/wtmp 扫描 awk（POSIX，BusyBox 兼容）：
 /// `od -v -x` 每行 16 个小写十六进制字段；兼容 POSIX od 的 `*` 压缩行；
@@ -445,10 +448,20 @@ function chr(h,  a, b) {
 /// 需要提权时直接 `sudo -n` 执行,失败由验证计数如实报告。
 pub fn cleanup_capability_command() -> String {
     concat!(
-        "printf '__UID=%s\n' \"$(id -u)\";",
-        "printf '__WTMP_W=%s\n' \"$(test -w /var/log/wtmp && echo 1 || echo 0)\"",
+        "printf '__UID=%s\\n' \"$(id -u)\";",
+        "printf '__WTMP_W=%s\\n' \"$(test -w /var/log/wtmp && echo 1 || echo 0)\"",
     )
     .to_string()
+}
+
+/// 探测输出是否来自可用的 POSIX shell（含有效 `__UID=<数字>`）。
+/// Windows OpenSSH、路由器 CLI 或受限 shell 不含 `__UID=`，应跳过 Linux 日志清理。
+pub fn has_posix_cleanup_capability(out: &str) -> bool {
+    out.lines().any(|line| {
+        line.strip_prefix("__UID=")
+            .and_then(|rest| rest.trim().parse::<u32>().ok())
+            .is_some()
+    })
 }
 
 /// 解析 `cleanup_capability_command`:返回 elevated(root 为 false,非 root 恒
@@ -504,9 +517,21 @@ pub fn parse_auto_cleanup(code: i32, out: &str) -> Result<String, String> {
     let available: Vec<u32> = counts.iter().filter_map(|c| *c).collect();
     if available.is_empty() && nv_seen == 0 {
         // 输出既无计数也无 NV 标记：探测/执行中断，无法确认——绝不假成功。
-        return Err(format!(
-            "清理输出缺少验证信息（退出码 {code}），无法确认清理结果"
-        ));
+        // 附带脱敏后的首段诊断输出，便于排查远端 shell/权限报错原因。
+        let snippet: String = out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("__FP="))
+            .collect::<Vec<_>>()
+            .join(" | ")
+            .chars()
+            .take(160)
+            .collect();
+        return Err(if snippet.is_empty() {
+            format!("清理输出缺少验证信息（退出码 {code}），无法确认清理结果")
+        } else {
+            format!("清理输出缺少验证信息（退出码 {code}，远端输出：{snippet}）")
+        });
     }
     if available.iter().all(|c| *c == 0) {
         Ok(format!(

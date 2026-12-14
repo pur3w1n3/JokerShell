@@ -3634,6 +3634,11 @@ pub(crate) async fn run_login_auto_cleanup(
             return;
         }
     };
+    // 非 POSIX/Linux 目标（如 Windows OpenSSH / 网络设备 CLI）不含 __UID=，直接跳过。
+    if !sshmod::has_posix_cleanup_capability(&cap_out) {
+        tracing::debug!("auto-cleanup-login 目标非 POSIX 环境（sid={sid:?}），跳过");
+        return;
+    }
     // 非 root 恒走 sudo -n（NOPASSWD 是否可用由执行自证，失败时验证计数如实报告）。
     let elevated = sshmod::parse_cleanup_capability(&cap_out);
     let (code, out) = match tokio::time::timeout(

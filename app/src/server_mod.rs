@@ -246,6 +246,10 @@ pub(crate) async fn auto_cleanup_on_close(state: &AppState, sid: SessionId) {
         Ok(Ok(r)) => r,
         _ => return, // 探测失败（连接已断/超时）：关闭优先。
     };
+    if !sshmod::has_posix_cleanup_capability(&cap_out) {
+        tracing::debug!("auto-cleanup-close 目标非 POSIX 环境（sid={sid:?}），跳过");
+        return;
+    }
     let elevated = sshmod::parse_cleanup_capability(&cap_out);
     let (code, out) = match tokio::time::timeout(
         CLEANUP_TIMEOUT,
