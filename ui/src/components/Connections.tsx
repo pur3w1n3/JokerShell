@@ -2592,7 +2592,27 @@ function NewConnectionDialog({
                       { label: "Agent", icon: KeyRound, value: 3 },
                     ]}
                     value={authMethod}
-                    onChange={setAuthMethod}
+                    onChange={(next) => {
+                      setAuthMethod(next);
+                      setCertOpenFor(null);
+                      if (next === 2) {
+                        setKeys((ks) =>
+                          ks.length === 0
+                            ? [{ content: "", passphrase: "", certificate: "" }]
+                            : ks,
+                        );
+                      } else {
+                        // 离开「私钥」模式时清掉未填写的空白占位项，避免切回「自动」后子面板仍展开残留。
+                        setKeys((ks) =>
+                          ks.filter(
+                            (k) =>
+                              k.content.trim().length > 0 ||
+                              k.passphrase.trim().length > 0 ||
+                              (k.certificate ?? "").trim().length > 0,
+                          ),
+                        );
+                      }
+                    }}
                   />
                   {authMethod === 0 && (
                     <div className="pt-1.5 text-2xs leading-relaxed text-txt3">
@@ -2942,7 +2962,7 @@ function NewConnectionDialog({
                   <Label tight>端口</Label>
                   <div className="flex gap-2">
                     <select
-                      className={`${inputCls} h-8 flex-1`}
+                      className={`${inputCls} h-8 min-w-0 flex-1`}
                       value={serialPort}
                       onChange={(e) => setSerialPort(e.target.value)}
                     >
@@ -3162,7 +3182,7 @@ function NewConnectionDialog({
                               <option value="window">跟随窗口</option>
                             </select>
                             <select
-                              className={`${inputCls} h-8 w-32`}
+                              className={`${inputCls} h-8 !w-36 shrink-0`}
                               value={rdpFps ?? ""}
                               onChange={(e) =>
                                 setRdpFps(e.target.value ? Number(e.target.value) : null)
@@ -3210,14 +3230,14 @@ function NewConnectionDialog({
                     <div className="mt-2 flex flex-col gap-1.5 rounded-md border border-line bg-input p-2.5">
                       <div className="flex gap-2">
                         <input
-                          className={`${inputCls} h-7 flex-1`}
-                          placeholder="代理主机"
+                          className={`${inputCls} h-7 min-w-0 flex-1`}
+                          placeholder="代理主机（如 127.0.0.1）"
                           value={proxyHost}
                           onChange={(e) => setProxyHost(e.target.value)}
                           onBlur={() => touch("proxyHost")}
                         />
                         <input
-                          className={`${inputCls} h-7 w-20 font-mono`}
+                          className={`${inputCls} h-7 !w-24 shrink-0 font-mono`}
                           placeholder={proxyKind === 1 ? "8080" : "1080"}
                           value={proxyPort}
                           onChange={(e) => setProxyPort(e.target.value)}
@@ -3403,7 +3423,7 @@ function NewConnectionDialog({
                                   />
                                   <FieldError text={errFor(`jumpHost-${i}-host`)} />
                                 </div>
-                                <div className="w-16">
+                                <div className="w-20 shrink-0">
                                   <input
                                     className={`${inputCls} h-7 font-mono`}
                                     placeholder="22"

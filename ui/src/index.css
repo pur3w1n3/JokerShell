@@ -234,6 +234,74 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
     0 22px 54px -16px rgba(0, 0, 0, 0.78);
 }
 
+/* ── 终端（xterm.js）视觉美化 ─────────────────────────────────────────────── */
+.jsh-term-host .xterm {
+  height: 100%;
+  padding: 2px 4px;
+}
+
+.jsh-term-host .xterm-screen {
+  font-feature-settings: "liga" 1, "calt" 1;
+}
+
+/* 选中高亮：柔和圆角，避免传统终端生硬的直角大色块 */
+.jsh-term-host .xterm-selection div {
+  border-radius: 3px;
+  transition: background-color 120ms ease;
+}
+
+/* 终端独立细滚动条：贴合当前终端明暗主题，静止时半隐、悬停提亮 */
+.jsh-term-host .xterm-viewport {
+  scrollbar-width: thin;
+}
+.jsh-term-host .xterm-viewport::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.jsh-term-host .xterm-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+.jsh-term-host[data-term-dark="true"] .xterm-viewport::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.jsh-term-host[data-term-dark="true"] .xterm-viewport::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--color-accent) 55%, rgba(255, 255, 255, 0.25));
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.jsh-term-host[data-term-dark="false"] .xterm-viewport::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.18);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.jsh-term-host[data-term-dark="false"] .xterm-viewport::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--color-accent) 55%, rgba(15, 23, 42, 0.3));
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+/* 活跃终端窗格顶部细强调线，分屏时一眼识别当前输入焦点 */
+.jsh-term-host[data-term-active="true"]::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 1.5px;
+  pointer-events: none;
+  z-index: 5;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--color-accent) 52%, transparent) 22%,
+    color-mix(in srgb, var(--color-accent) 52%, transparent) 78%,
+    transparent 100%
+  );
+  opacity: 0.7;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-jsh-fade,
   .animate-jsh-pop,

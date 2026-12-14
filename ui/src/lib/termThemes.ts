@@ -551,14 +551,63 @@ export function applyTermThemeTokens(t: TermTheme) {
   root.style.setProperty("--term-fg", t.colors.fg);
 }
 
+/** 把 hex 颜色转为带透明度的 rgba，避免选区变成生硬的纯色实心块。 */
+function hexWithAlpha(hex: string, alpha: number): string {
+  const clean = hex.trim().replace(/^#/, "");
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+  } else if (clean.length === 8) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    const a = parseInt(clean.slice(6, 8), 16) / 255;
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b) && !Number.isNaN(a)) {
+      return `rgba(${r}, ${g}, ${b}, ${Math.min(1, Math.max(0.12, +(a * alpha).toFixed(2)))})`;
+    }
+  }
+  return hex;
+}
+
+/** 选区色规范化：6 位实心 hex 转为通透半透明选区，8 位带 alpha 的保留原通透感。 */
+function buildSelectionColors(t: TermTheme): {
+  active: string;
+  inactive: string;
+} {
+  const raw = t.colors.selection.trim();
+  const hexLen = raw.startsWith("#") ? raw.length - 1 : 0;
+  if (hexLen === 8) {
+    return {
+      active: hexWithAlpha(raw, 1),
+      inactive: hexWithAlpha(raw, 0.55),
+    };
+  }
+  if (hexLen === 6) {
+    // 深色主题用 0.46 透明度保留 ANSI 语法高亮，浅色主题用 0.58 保证清晰度
+    const activeAlpha = t.dark ? 0.46 : 0.58;
+    const inactiveAlpha = t.dark ? 0.24 : 0.32;
+    return {
+      active: hexWithAlpha(raw, activeAlpha),
+      inactive: hexWithAlpha(raw, inactiveAlpha),
+    };
+  }
+  return { active: raw, inactive: raw };
+}
+
 /** xterm.js ITheme 形状转换。 */
 export function toXtermTheme(t: TermTheme) {
+  const sel = buildSelectionColors(t);
   return {
     background: t.colors.bg,
     foreground: t.colors.fg,
     cursor: t.colors.cursor,
     cursorAccent: t.colors.bg,
-    selectionBackground: t.colors.selection,
+    selectionBackground: sel.active,
+    selectionInactiveBackground: sel.inactive,
     black: t.colors.black,
     red: t.colors.red,
     green: t.colors.green,

@@ -3631,255 +3631,6 @@ export default function SettingsDialog({
               </div>
             )}
 
-            {shown.has("audit") && (
-              <SubHeading
-                id="audit"
-                title="审计日志"
-                icon={ScrollText}
-                register={registerSub}
-              />
-            )}
-            {shown.has("audit") && (
-              <div className="flex flex-col gap-3">
-                <div className="rounded-lg border border-line bg-input p-3 text-2xs leading-relaxed text-txt2">
-                  <div className="mb-1.5 flex items-center gap-2 font-semibold text-txt1">
-                    <ScrollText className="size-4 text-accent" />
-                    全局审计日志
-                  </div>
-                  日志写入程序自身目录下的 logs/年-月-日/时/ 子目录，与凭证隔离；凭证/密钥永不写入日志。
-                  时间戳格式 yyyy/mm/dd/hh/mm/ss。
-                </div>
-                <label className="flex cursor-pointer items-center gap-2 text-xs">
-                  <input
-                    type="checkbox"
-                    className="accent-accent"
-                    checked={logging.enabled}
-                    onChange={(e) => setLogging({ ...logging, enabled: e.target.checked })}
-                  />
-                  启用全局审计日志（总开关，关闭后以下两类均不写入）
-                </label>
-                <label className="flex cursor-pointer items-start gap-2 text-xs">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 accent-accent"
-                    checked={logging.transferLog}
-                    onChange={(e) => setLogging({ ...logging, transferLog: e.target.checked })}
-                  />
-                  <span>
-                    记录所有上传 / 下载
-                    <span className="block text-2xs text-txt3">
-                      transfers.log：时间戳 · 主机名 · IP · 方向 · 本地路径 ↔ 目标路径
-                    </span>
-                  </span>
-                </label>
-                <label className="flex cursor-pointer items-start gap-2 text-xs">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 accent-accent"
-                    checked={logging.commandLog}
-                    onChange={(e) => setLogging({ ...logging, commandLog: e.target.checked })}
-                  />
-                  <span>
-                    记录所有终端命令与回显
-                    <span className="block text-2xs text-txt3">
-                      commands.log：时间戳 · 主机名 · IP · CMD / OUT（隐私登录会话来源显示为 privacy / ***）
-                    </span>
-                  </span>
-                </label>
-                <div className="rounded-lg border border-line bg-panel p-3 text-2xs text-txt2">
-                  <div className="pb-1 font-semibold text-txt1">隐私登录 vs 合规</div>
-                  隐私登录会隐藏客户端指纹并对日志中的来源主机/IP 脱敏；全局日志开启时命令历史仍会记录，
-                  从而兼顾隐私保护与安全审计。
-                </div>
-                <div>
-                  <button
-                    onClick={() => void api.openLogDir().catch((e) => onToast("error", String(e)))}
-                    className="flex h-8 items-center gap-1.5 rounded-lg border border-line/80 bg-raised/60 px-3 text-xs font-semibold hover:border-accent"
-                  >
-                    <ScrollText className="size-3.5 text-accent" />
-                    打开日志目录
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {shown.has("hostkeys") && (
-              <SubHeading
-                id="hostkeys"
-                title="主机密钥 (known_hosts)"
-                icon={ShieldCheck}
-                register={registerSub}
-              />
-            )}
-            {shown.has("hostkeys") && (
-              <div className="flex flex-col gap-3">
-                <div className="rounded-lg border border-line bg-input p-3 text-2xs leading-relaxed text-txt2">
-                  <div className="mb-1.5 flex items-center gap-2 font-semibold text-txt1">
-                    <ShieldCheck className="size-4 text-accent" />
-                    导入 OpenSSH known_hosts
-                  </div>
-                  支持标准行、`[host]:port`、逗号多主机、通配符与哈希化主机
-                  （`|1|salt|hash`）。已信任的指纹永远不会被覆盖：同主机已有不同指纹时
-                  先报告冲突，由你确认后才追加（多密钥并存）。注释与空行忽略，坏行单独计数。
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={knownHostsBusy}
-                    onClick={() => void pickKnownHostsFile()}
-                    className="flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3 text-xs font-semibold text-onaccent disabled:opacity-50"
-                  >
-                    {knownHostsBusy ? (
-                      <Loader2 className="size-3.5 animate-spin" />
-                    ) : (
-                      <ShieldCheck className="size-3.5" />
-                    )}
-                    选择文件导入…
-                  </button>
-                  <button
-                    type="button"
-                    disabled={knownHostsBusy || !knownHostsText.trim()}
-                    onClick={() => void importKnownHosts({ text: knownHostsText })}
-                    className="flex h-8 items-center gap-1.5 rounded-lg border border-line/80 bg-raised/60 px-3 text-xs font-semibold hover:border-accent disabled:opacity-50"
-                  >
-                    导入下方文本
-                  </button>
-                </div>
-                <textarea
-                  className={`${inputCls} h-28 resize-y font-mono`}
-                  placeholder={"或粘贴 known_hosts 内容，例如：\nexample.com ssh-ed25519 AAAAC3Nza...\n[example.com]:2222 SHA256:..."}
-                  value={knownHostsText}
-                  onChange={(e) => setKnownHostsText(e.target.value)}
-                />
-                {knownHostsResult && (
-                  <div className="rounded-lg border border-line bg-panel p-3 text-2xs text-txt2">
-                    <div className="pb-1 font-semibold text-txt1">导入结果</div>
-                    <div className="flex flex-wrap gap-x-4 gap-y-1">
-                      <span className="text-ok">导入 {knownHostsResult.imported}</span>
-                      <span className="text-txt3">跳过（已存在）{knownHostsResult.skipped}</span>
-                      <span className={knownHostsResult.conflicts ? "text-warn" : "text-txt3"}>
-                        冲突 {knownHostsResult.conflicts}
-                      </span>
-                      <span className={knownHostsResult.invalid ? "text-danger" : "text-txt3"}>
-                        坏行 {knownHostsResult.invalid}
-                      </span>
-                    </div>
-                    {knownHostsResult.conflicts > 0 && (
-                      <>
-                        <div className="pt-2 leading-relaxed text-txt3">
-                          以下主机已信任其它指纹，默认<b className="text-warn">未导入</b>
-                          （防中间人替换）。确认来源可信后可追加为多密钥。
-                        </div>
-                        <div className="max-h-40 overflow-y-auto pt-1.5">
-                          {knownHostsResult.conflictDetails.map((c, i) => (
-                            <div
-                              key={`${c.host}-${c.incoming}-${i}`}
-                              className="border-t border-line/50 py-1 font-mono text-2xs first:border-t-0"
-                            >
-                              <div className="truncate text-txt1" title={c.host}>
-                                {c.host}
-                                {c.algorithm ? (
-                                  <span className="ml-1 text-txt3">[{c.algorithm}]</span>
-                                ) : null}
-                              </div>
-                              <div className="truncate text-warn" title={c.incoming}>
-                                待导入 {c.incoming}
-                              </div>
-                              <div className="truncate text-txt3" title={c.existing.join("\n")}>
-                                已信任 {c.existing.join(", ")}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                        <button
-                          type="button"
-                          disabled={knownHostsBusy}
-                          onClick={() =>
-                            void importKnownHosts(knownHostsSourceRef.current ?? {}, true)
-                          }
-                          className="mt-2 flex h-8 items-center gap-1.5 rounded-lg border border-warn/50 bg-warn/10 px-3 text-xs font-semibold text-warn hover:border-warn disabled:opacity-50"
-                        >
-                          仍要导入冲突条目（追加 {knownHostsResult.conflicts} 条）
-                        </button>
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {shown.has("cleanup") && (
-              <SubHeading
-                id="cleanup"
-                title="会话结束清理"
-                icon={Trash2}
-                register={registerSub}
-              />
-            )}
-            {shown.has("cleanup") && (
-              <div className="flex flex-col gap-3">
-                <div className="rounded-lg border border-line bg-input p-3 text-2xs leading-relaxed text-txt2">
-                  <div className="mb-1.5 flex items-center gap-2 font-semibold text-txt1">
-                    <Trash2 className="size-4 text-accent" />
-                    会话结束清理
-                  </div>
-                  会话断开时，只清理这一个会话在本机产生的痕迹，不影响其他会话，也不整目录清空。
-                  开启「服务端自动清理」后，SSH 登录成功会立即向目标发送自动清理命令，
-                  擦除认证瞬间写入的登录记录（登录 → 清理 → 进入控制台），关闭时再补一次。
-                  单个连接也可在新建/编辑的「高级」区勾选「登录即清」单独开启（优先于这里的全局开关）。
-                </div>
-                <label className="flex cursor-pointer items-center gap-2 text-xs">
-                  <input
-                    type="checkbox"
-                    className="accent-accent"
-                    checked={cleanup.enabled}
-                    onChange={(e) => setCleanup({ ...cleanup, enabled: e.target.checked })}
-                  />
-                  启用会话结束清理（总开关，默认关闭）
-                </label>
-                <label className="flex cursor-pointer items-start gap-2 text-xs">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 accent-accent"
-                    checked={cleanup.purgeAudit}
-                    onChange={(e) =>
-                      setCleanup({ ...cleanup, purgeAudit: e.target.checked })
-                    }
-                  />
-                  <span>
-                    清理该会话的审计日志行
-                    <span className="block text-2xs text-txt3">
-                      commands.log / transfers.log 中仅含该会话 sid 的行；其他会话的行保留
-                    </span>
-                  </span>
-                </label>
-                <label className="flex cursor-pointer items-start gap-2 text-xs">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 accent-accent"
-                    disabled={!cleanup.enabled}
-                    checked={cleanup.enabled && cleanup.server}
-                    onChange={(e) => setCleanup({ ...cleanup, server: e.target.checked })}
-                  />
-                  <span>
-                    服务端自动清理（SSH 登录记录；需先开启上方总开关，开启后默认生效）
-                    <span className="block text-2xs text-txt3">
-                      登录成功后立即擦除目标侧本次登录写入的 utmp/wtmp/btmp/lastlog/auth
-                      条目（登录 → 清理 → 进入控制台，记录只存活秒级，异常断开也干净）；
-                      正常关闭会话时再做一次幂等清理（覆盖期间 sudo 等新产生的行）。
-                      经 exec 通道，需目标 root 或 sudo NOPASSWD，否则自动跳过；每次执行
-                      记入本机 commands.log（SERVER-CHANGE）。断开瞬间仍可能残留一条匿名
-                      dead 行（不含用户名）；journald 持久日志与日志轮转副本不在覆盖内。
-                    </span>
-                  </span>
-                </label>
-                <div className="text-2xs text-txt3">
-                  自动清理由会话关闭触发；MCP 客户端在 dangerous 授权下也可用
-                  ssh_server_modify 直接调整目标审计面。
-                </div>
-              </div>
-            )}
-
             {shown.has("vault") && (
               <SubHeading
                 id="vault"
@@ -4109,6 +3860,255 @@ export default function SettingsDialog({
                     </div>
                   </>
                 )}
+              </div>
+            )}
+
+            {shown.has("hostkeys") && (
+              <SubHeading
+                id="hostkeys"
+                title="主机密钥 (known_hosts)"
+                icon={ShieldCheck}
+                register={registerSub}
+              />
+            )}
+            {shown.has("hostkeys") && (
+              <div className="flex flex-col gap-3">
+                <div className="rounded-lg border border-line bg-input p-3 text-2xs leading-relaxed text-txt2">
+                  <div className="mb-1.5 flex items-center gap-2 font-semibold text-txt1">
+                    <ShieldCheck className="size-4 text-accent" />
+                    导入 OpenSSH known_hosts
+                  </div>
+                  支持标准行、`[host]:port`、逗号多主机、通配符与哈希化主机
+                  （`|1|salt|hash`）。已信任的指纹永远不会被覆盖：同主机已有不同指纹时
+                  先报告冲突，由你确认后才追加（多密钥并存）。注释与空行忽略，坏行单独计数。
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={knownHostsBusy}
+                    onClick={() => void pickKnownHostsFile()}
+                    className="flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3 text-xs font-semibold text-onaccent disabled:opacity-50"
+                  >
+                    {knownHostsBusy ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="size-3.5" />
+                    )}
+                    选择文件导入…
+                  </button>
+                  <button
+                    type="button"
+                    disabled={knownHostsBusy || !knownHostsText.trim()}
+                    onClick={() => void importKnownHosts({ text: knownHostsText })}
+                    className="flex h-8 items-center gap-1.5 rounded-lg border border-line/80 bg-raised/60 px-3 text-xs font-semibold hover:border-accent disabled:opacity-50"
+                  >
+                    导入下方文本
+                  </button>
+                </div>
+                <textarea
+                  className={`${inputCls} h-28 resize-y font-mono`}
+                  placeholder={"或粘贴 known_hosts 内容，例如：\nexample.com ssh-ed25519 AAAAC3Nza...\n[example.com]:2222 SHA256:..."}
+                  value={knownHostsText}
+                  onChange={(e) => setKnownHostsText(e.target.value)}
+                />
+                {knownHostsResult && (
+                  <div className="rounded-lg border border-line bg-panel p-3 text-2xs text-txt2">
+                    <div className="pb-1 font-semibold text-txt1">导入结果</div>
+                    <div className="flex flex-wrap gap-x-4 gap-y-1">
+                      <span className="text-ok">导入 {knownHostsResult.imported}</span>
+                      <span className="text-txt3">跳过（已存在）{knownHostsResult.skipped}</span>
+                      <span className={knownHostsResult.conflicts ? "text-warn" : "text-txt3"}>
+                        冲突 {knownHostsResult.conflicts}
+                      </span>
+                      <span className={knownHostsResult.invalid ? "text-danger" : "text-txt3"}>
+                        坏行 {knownHostsResult.invalid}
+                      </span>
+                    </div>
+                    {knownHostsResult.conflicts > 0 && (
+                      <>
+                        <div className="pt-2 leading-relaxed text-txt3">
+                          以下主机已信任其它指纹，默认<b className="text-warn">未导入</b>
+                          （防中间人替换）。确认来源可信后可追加为多密钥。
+                        </div>
+                        <div className="max-h-40 overflow-y-auto pt-1.5">
+                          {knownHostsResult.conflictDetails.map((c, i) => (
+                            <div
+                              key={`${c.host}-${c.incoming}-${i}`}
+                              className="border-t border-line/50 py-1 font-mono text-2xs first:border-t-0"
+                            >
+                              <div className="truncate text-txt1" title={c.host}>
+                                {c.host}
+                                {c.algorithm ? (
+                                  <span className="ml-1 text-txt3">[{c.algorithm}]</span>
+                                ) : null}
+                              </div>
+                              <div className="truncate text-warn" title={c.incoming}>
+                                待导入 {c.incoming}
+                              </div>
+                              <div className="truncate text-txt3" title={c.existing.join("\n")}>
+                                已信任 {c.existing.join(", ")}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={knownHostsBusy}
+                          onClick={() =>
+                            void importKnownHosts(knownHostsSourceRef.current ?? {}, true)
+                          }
+                          className="mt-2 flex h-8 items-center gap-1.5 rounded-lg border border-warn/50 bg-warn/10 px-3 text-xs font-semibold text-warn hover:border-warn disabled:opacity-50"
+                        >
+                          仍要导入冲突条目（追加 {knownHostsResult.conflicts} 条）
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {shown.has("audit") && (
+              <SubHeading
+                id="audit"
+                title="审计日志"
+                icon={ScrollText}
+                register={registerSub}
+              />
+            )}
+            {shown.has("audit") && (
+              <div className="flex flex-col gap-3">
+                <div className="rounded-lg border border-line bg-input p-3 text-2xs leading-relaxed text-txt2">
+                  <div className="mb-1.5 flex items-center gap-2 font-semibold text-txt1">
+                    <ScrollText className="size-4 text-accent" />
+                    全局审计日志
+                  </div>
+                  日志写入程序自身目录下的 logs/年-月-日/时/ 子目录，与凭证隔离；凭证/密钥永不写入日志。
+                  时间戳格式 yyyy/mm/dd/hh/mm/ss。
+                </div>
+                <label className="flex cursor-pointer items-center gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    className="accent-accent"
+                    checked={logging.enabled}
+                    onChange={(e) => setLogging({ ...logging, enabled: e.target.checked })}
+                  />
+                  启用全局审计日志（总开关，关闭后以下两类均不写入）
+                </label>
+                <label className="flex cursor-pointer items-start gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 accent-accent"
+                    checked={logging.transferLog}
+                    onChange={(e) => setLogging({ ...logging, transferLog: e.target.checked })}
+                  />
+                  <span>
+                    记录所有上传 / 下载
+                    <span className="block text-2xs text-txt3">
+                      transfers.log：时间戳 · 主机名 · IP · 方向 · 本地路径 ↔ 目标路径
+                    </span>
+                  </span>
+                </label>
+                <label className="flex cursor-pointer items-start gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 accent-accent"
+                    checked={logging.commandLog}
+                    onChange={(e) => setLogging({ ...logging, commandLog: e.target.checked })}
+                  />
+                  <span>
+                    记录所有终端命令与回显
+                    <span className="block text-2xs text-txt3">
+                      commands.log：时间戳 · 主机名 · IP · CMD / OUT（隐私登录会话来源显示为 privacy / ***）
+                    </span>
+                  </span>
+                </label>
+                <div className="rounded-lg border border-line bg-panel p-3 text-2xs text-txt2">
+                  <div className="pb-1 font-semibold text-txt1">隐私登录 vs 合规</div>
+                  隐私登录会隐藏客户端指纹并对日志中的来源主机/IP 脱敏；全局日志开启时命令历史仍会记录，
+                  从而兼顾隐私保护与安全审计。
+                </div>
+                <div>
+                  <button
+                    onClick={() => void api.openLogDir().catch((e) => onToast("error", String(e)))}
+                    className="flex h-8 items-center gap-1.5 rounded-lg border border-line/80 bg-raised/60 px-3 text-xs font-semibold hover:border-accent"
+                  >
+                    <ScrollText className="size-3.5 text-accent" />
+                    打开日志目录
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {shown.has("cleanup") && (
+              <SubHeading
+                id="cleanup"
+                title="会话结束清理"
+                icon={Trash2}
+                register={registerSub}
+              />
+            )}
+            {shown.has("cleanup") && (
+              <div className="flex flex-col gap-3">
+                <div className="rounded-lg border border-line bg-input p-3 text-2xs leading-relaxed text-txt2">
+                  <div className="mb-1.5 flex items-center gap-2 font-semibold text-txt1">
+                    <Trash2 className="size-4 text-accent" />
+                    会话结束清理
+                  </div>
+                  会话断开时，只清理这一个会话在本机产生的痕迹，不影响其他会话，也不整目录清空。
+                  开启「服务端自动清理」后，SSH 登录成功会立即向目标发送自动清理命令，
+                  擦除认证瞬间写入的登录记录（登录 → 清理 → 进入控制台），关闭时再补一次。
+                  单个连接也可在新建/编辑的「高级」区勾选「登录即清」单独开启（优先于这里的全局开关）。
+                </div>
+                <label className="flex cursor-pointer items-center gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    className="accent-accent"
+                    checked={cleanup.enabled}
+                    onChange={(e) => setCleanup({ ...cleanup, enabled: e.target.checked })}
+                  />
+                  启用会话结束清理（总开关，默认关闭）
+                </label>
+                <label className="flex cursor-pointer items-start gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 accent-accent"
+                    checked={cleanup.purgeAudit}
+                    onChange={(e) =>
+                      setCleanup({ ...cleanup, purgeAudit: e.target.checked })
+                    }
+                  />
+                  <span>
+                    清理该会话的审计日志行
+                    <span className="block text-2xs text-txt3">
+                      commands.log / transfers.log 中仅含该会话 sid 的行；其他会话的行保留
+                    </span>
+                  </span>
+                </label>
+                <label className="flex cursor-pointer items-start gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 accent-accent"
+                    disabled={!cleanup.enabled}
+                    checked={cleanup.enabled && cleanup.server}
+                    onChange={(e) => setCleanup({ ...cleanup, server: e.target.checked })}
+                  />
+                  <span>
+                    服务端自动清理（SSH 登录记录；需先开启上方总开关，开启后默认生效）
+                    <span className="block text-2xs text-txt3">
+                      登录成功后立即擦除目标侧本次登录写入的 utmp/wtmp/btmp/lastlog/auth
+                      条目（登录 → 清理 → 进入控制台，记录只存活秒级，异常断开也干净）；
+                      正常关闭会话时再做一次幂等清理（覆盖期间 sudo 等新产生的行）。
+                      经 exec 通道，需目标 root 或 sudo NOPASSWD，否则自动跳过；每次执行
+                      记入本机 commands.log（SERVER-CHANGE）。断开瞬间仍可能残留一条匿名
+                      dead 行（不含用户名）；journald 持久日志与日志轮转副本不在覆盖内。
+                    </span>
+                  </span>
+                </label>
+                <div className="text-2xs text-txt3">
+                  自动清理由会话关闭触发；MCP 客户端在 dangerous 授权下也可用
+                  ssh_server_modify 直接调整目标审计面。
+                </div>
               </div>
             )}
 

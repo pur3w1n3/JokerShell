@@ -1670,6 +1670,12 @@ function TerminalView({
   // 等待输入：仅由 OSC 133;B（prompt 结束、可以输入）点亮，133;C/D 熄灭。
   const [waitingInput, setWaitingInput] = useState(false);
   const waitingInputRef = useRef(false);
+  // 终端选区状态：用于底部轻量浮动操作条（显示选中统计 + 一键复制/清除）。
+  const [selectionInfo, setSelectionInfo] = useState<{
+    text: string;
+    lines: number;
+    chars: number;
+  } | null>(null);
   const onPromptStateRef = useRef(onPromptState);
   onPromptStateRef.current = onPromptState;
   const fontSizeRef = useRef(fontSize);
@@ -1793,6 +1799,7 @@ function TerminalView({
     let disposed = false;
     let unlistenOut: (() => void) | undefined;
     let oscPrompt: { dispose(): void } | undefined;
+    let selDisp: { dispose(): void } | undefined;
     let unbindNativePaste: (() => void) | undefined;
     let snapshotFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -1840,6 +1847,22 @@ function TerminalView({
       termRef.current = term;
       fitRef.current = fit;
       searchRef.current = search;
+      selDisp = term.onSelectionChange(() => {
+        const raw = term.getSelection();
+        if (!raw || !raw.trim()) {
+          setSelectionInfo(null);
+          return;
+        }
+        const nonEmptyLines = raw
+          .replace(/\r\n/g, "\n")
+          .split("\n")
+          .filter((l) => l.length > 0).length;
+        setSelectionInfo({
+          text: raw,
+          lines: Math.max(1, nonEmptyLines),
+          chars: raw.length,
+        });
+      });
       // shell 集成（OSC 133）提示符标记：只有明确收到 133;B 才显示「等待输入」，
       // 133;C（命令开始执行）/ 133;D（命令结束）熄灭；没有标记的 shell 不显示。
       oscPrompt = term.parser.registerOscHandler(133, (data: string) => {
@@ -2012,6 +2035,8 @@ function TerminalView({
       unlistenOut?.();
       unbindNativePaste?.();
       oscPrompt?.dispose();
+      selDisp?.dispose();
+      setSelectionInfo(null);
       // 终端销毁后没有 prompt 信号来源：清掉「等待输入」，不保留过期状态。
       if (waitingInputRef.current) {
         waitingInputRef.current = false;
@@ -2118,19 +2143,23 @@ function TerminalView({
     return () => el.removeEventListener("wheel", onWheelNative);
   }, []);
 
+  const currentTheme = getTermTheme(themeId);
+
   return (
     <div
-      className="relative min-h-0 flex-1"
-      style={{ background: getTermTheme(themeId).colors.bg }}
+      className="jsh-term-host relative min-h-0 flex-1 overflow-hidden"
+      data-term-dark={currentTheme.dark ? "true" : "false"}
+      data-term-active={active ? "true" : "false"}
+      style={{ background: currentTheme.colors.bg }}
     >
       {showSearch && (
-        <div className="absolute right-3 top-1 z-10 flex items-center gap-1 rounded-md border border-line bg-panel px-2 py-1 shadow-lg">
-          <BrandIcon name="search" className="size-3 text-txt3" />
+        <div className="animate-jsh-pop jsh-glass-card absolute right-3 top-2 z-20 flex items-center gap-1 rounded-xl border border-linehi/80 bg-panel/95 px-2.5 py-1.5 backdrop-blur-md">
+          <BrandIcon name="search" className="size-3.5 text-accent" />
           <input
             autoFocus
-            className="w-40 bg-transparent text-xs outline-none"
+            className="w-44 bg-transparent text-xs text-txt1 placeholder:text-txt3 outline-none"
             value={searchText}
-            placeholder="搜索终端内容"
+            placeholder="搜索终端内容…"
             onChange={(e) => setSearchText(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && searchText) {
@@ -2142,30 +2171,37 @@ function TerminalView({
             }}
           />
           <button
-            className="px-1 text-2xs text-txt3 hover:text-txt1"
-            onClick={() => searchText && searchRef.current?.findNext(searchText)}
-          >
-            下一个
-          </button>
-          <button
-            className="px-1 text-2xs text-txt3 hover:text-txt1"
+            type="button"
+            title="上一个 (Shift+Enter)"
+            className="grid size-6 place-items-center rounded-md text-txt2 hover:bg-raised hover:text-txt1"
             onClick={() =>
               searchText && searchRef.current?.findPrevious(searchText)
             }
           >
-            上一个
+            <ArrowUp className="size-3.5" />
           </button>
           <button
-            className="text-txt3 hover:text-txt1"
+            type="button"
+            title="下一个 (Enter)"
+            className="grid size-6 place-items-center rounded-md text-txt2 hover:bg-raised hover:text-txt1"
+            onClick={() => searchText && searchRef.current?.findNext(searchText)}
+          >
+            <ArrowDown className="size-3.5" />
+          </button>
+          <span className="mx-0.5 h-3.5 w-px bg-line" />
+          <button
+            type="button"
+            title="关闭搜索 (Esc)"
+            className="grid size-6 place-items-center rounded-md text-txt3 hover:bg-raised hover:text-txt1"
             onClick={closeSearch}
           >
-            <X className="size-3" />
+            <X className="size-3.5" />
           </button>
         </div>
       )}
       <div
         ref={containerRef}
-        className="h-full w-full p-2.5"
+        className="h-full w-full px-3 py-2.5"
         style={{ display: visible ? "block" : "none" }}
         onMouseDown={() => termRef.current?.focus()}
         onContextMenuCapture={(e) => {
@@ -2174,14 +2210,53 @@ function TerminalView({
           setTermCtx({ x: e.clientX, y: e.clientY });
         }}
       />
-      {waitingInput && (
-        <span
-          className="pointer-events-none absolute bottom-2 right-3 z-10 flex items-center gap-1 rounded-full border border-warn/40 bg-panel/90 px-2 py-0.5 text-2xs text-warn shadow-md"
-          title="shell 通过 OSC 133 提示符标记报告正在等待输入"
-        >
-          <span className="size-1.5 rounded-full bg-warn" />
-          等待输入
-        </span>
+      {(selectionInfo || waitingInput) && (
+        <div className="pointer-events-none absolute bottom-2.5 right-3 z-10 flex items-center gap-2">
+          {selectionInfo && (
+            <div className="animate-jsh-pop jsh-glass-card pointer-events-auto flex items-center gap-1.5 rounded-full border border-linehi/80 bg-panel/92 py-1 pl-2.5 pr-1.5 text-2xs backdrop-blur-md">
+              <span className="size-1.5 rounded-full bg-accent" />
+              <span className="tabular-nums text-txt2">
+                已选{" "}
+                {selectionInfo.lines > 1 ? `${selectionInfo.lines} 行 · ` : ""}
+                {selectionInfo.chars} 字符
+              </span>
+              <button
+                type="button"
+                title="复制选中文本 (Ctrl+Shift+C)"
+                className="ml-0.5 flex h-5 items-center gap-1 rounded-full bg-accent/18 px-2 font-medium text-accent transition-colors hover:bg-accent hover:text-onaccent"
+                onClick={() => {
+                  copyTerminalText(selectionInfo.text);
+                  onToast("info", "已复制选中内容");
+                  termRef.current?.clearSelection();
+                  termRef.current?.focus();
+                }}
+              >
+                <Copy className="size-3" />
+                复制
+              </button>
+              <button
+                type="button"
+                title="取消选中"
+                className="grid size-5 place-items-center rounded-full text-txt3 transition-colors hover:bg-raised hover:text-txt1"
+                onClick={() => {
+                  termRef.current?.clearSelection();
+                  termRef.current?.focus();
+                }}
+              >
+                <X className="size-3" />
+              </button>
+            </div>
+          )}
+          {waitingInput && (
+            <span
+              className="flex items-center gap-1 rounded-full border border-warn/40 bg-panel/90 px-2.5 py-1 text-2xs text-warn shadow-md backdrop-blur-md"
+              title="shell 通过 OSC 133 提示符标记报告正在等待输入"
+            >
+              <span className="size-1.5 rounded-full bg-warn" />
+              等待输入
+            </span>
+          )}
+        </div>
       )}
       {termCtx && (
         <ContextMenu
@@ -2191,28 +2266,43 @@ function TerminalView({
           items={[
             {
               label: "复制选中",
+              icon: <Copy className="size-3.5" />,
+              hint: "Ctrl+Shift+C",
               disabled: !termRef.current?.hasSelection(),
               onClick: () => {
                 copyTerminalText(termRef.current?.getSelection() || "");
+                onToast("info", "已复制选中内容");
               },
             },
             {
               label: "粘贴",
+              icon: <ClipboardPaste className="size-3.5" />,
+              hint: "Ctrl+V",
               onClick: () => {
                 void pasteFromClipboard();
               },
             },
+            "separator",
             { label: "全选", onClick: () => termRef.current?.selectAll() },
-            { label: "清屏", onClick: () => termRef.current?.clear() },
-            { label: "搜索 (Ctrl+F)", onClick: () => setShowSearch(true) },
+            { label: "清屏", icon: <Trash2 className="size-3.5" />, onClick: () => termRef.current?.clear() },
+            "separator",
+            {
+              label: "搜索终端内容",
+              icon: <Search className="size-3.5" />,
+              hint: "Ctrl+F",
+              onClick: () => setShowSearch(true),
+            },
             {
               label: "重置字号",
+              hint: "Ctrl+0",
               onClick: () => setFont(fontSize),
             },
             ...(proto === "SSH"
               ? [
+                  "separator" as const,
                   {
                     label: "服务端修改（登录审计面）…",
+                    icon: <ShieldCheck className="size-3.5" />,
                     onClick: () => setServerModOpen(true),
                   },
                 ]
