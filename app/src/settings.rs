@@ -383,6 +383,9 @@ pub struct AppSettings {
     /// MCP 服务端授权的连接标签/分组范围（用于生成 `--mcp-allow tag:<名称>`，空 = 不限）。
     #[serde(default)]
     pub mcp_allowed_tags: Vec<String>,
+    /// MCP 服务端授权的 IP / 主机 / 连接别名范围（用于生成 `--mcp-allow host:<值>`，与标签取并集）。
+    #[serde(default)]
+    pub mcp_allowed_hosts: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -400,6 +403,7 @@ impl Default for AppSettings {
             ui_density: default_ui_density(),
             graphics: GraphicsSettings::default(),
             mcp_allowed_tags: Vec::new(),
+            mcp_allowed_hosts: Vec::new(),
         }
     }
 }

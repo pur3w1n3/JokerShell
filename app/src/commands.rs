@@ -2489,6 +2489,8 @@ pub fn hide_to_tray(app: tauri::AppHandle) -> Result<(), String> {
 pub struct TestConnectionInput {
     pub kind: u8,
     #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
     pub host: String,
     #[serde(default)]
     pub port: u16,
@@ -2496,6 +2498,25 @@ pub struct TestConnectionInput {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    /// 认证方式：password / key / agent / ntHash / none（缺省按协议自动推断）。
+    #[serde(default)]
+    pub auth_method: Option<String>,
+    #[serde(default)]
+    pub key_path: Option<String>,
+    #[serde(default)]
+    pub key_content: Option<String>,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub smb_share: Option<String>,
+    #[serde(default)]
+    pub vnc_username_auth: bool,
+    #[serde(default)]
+    pub vnc_tls_policy: Option<String>,
+    #[serde(default)]
+    pub legacy_algorithms: bool,
     #[serde(default)]
     pub ftps: bool,
     #[serde(default)]
@@ -2510,21 +2531,46 @@ pub struct TestConnectionResult {
     pub ok: bool,
     pub latency_ms: u64,
     pub message: String,
+    /// 按步骤记录的握手与凭据认证日志，供 UI 直接展示排障细节。
+    pub logs: Vec<String>,
 }
 
-/// 测试连接可达性与协议握手（不写入配置、不打开工作区标签）。
+/// 真实测试连接可达性、协议握手与凭据认证（不写入配置、不打开工作区标签），返回逐步诊断日志。
 #[tauri::command]
-pub async fn test_connection(input: TestConnectionInput) -> Result<TestConnectionResult, String> {
-    use tokio::io::AsyncReadExt;
+pub async fn test_connection(
+    state: State<'_, AppState>,
+    input: TestConnectionInput,
+) -> Result<TestConnectionResult, String> {
     let started = std::time::Instant::now();
-    let timeout = std::time::Duration::from_secs(6);
+    let mut logs: Vec<String> = Vec::new();
+    macro_rules! push_log {
+        ($logs:expr, $msg:expr $(,)?) => {{
+            let ms = started.elapsed().as_millis();
+            $logs.push(format!("[+{ms:>4}ms] {}", $msg));
+        }};
+    }
+
+    // 编辑已有连接且未重新输入密码时，自动回落读取保险库中已保存的凭证。
+    let saved_cred: Option<jsh_core::Credential> = input
+        .profile_id
+        .as_deref()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(jsh_core::ProfileId)
+        .and_then(|pid| {
+            let store = state.store.as_ref()?;
+            let prof = store.profile(pid)?;
+            store.credential(&prof.credential_ref).ok()
+        });
 
     // 7 = 本地终端
     if input.kind == 7 {
+        push_log!(&mut logs, "检查本机 Shell 运行环境…");
+        push_log!(&mut logs, "本地终端环境就绪");
         return Ok(TestConnectionResult {
             ok: true,
             latency_ms: started.elapsed().as_millis() as u64,
             message: "本地终端可用".to_string(),
+            logs,
         });
     }
 
@@ -2532,14 +2578,25 @@ pub async fn test_connection(input: TestConnectionInput) -> Result<TestConnectio
     if input.kind == 6 {
         let target = input.serial_port.trim();
         if target.is_empty() {
+            push_log!(&mut logs, "未指定串口设备");
             return Ok(TestConnectionResult {
                 ok: false,
                 latency_ms: 0,
                 message: "请先选择串口设备".to_string(),
+                logs,
             });
         }
+        push_log!(&mut logs, format!("枚举系统串口并查找 {target}…"));
         let ports = jsh_serial::list_ports().unwrap_or_default();
         let found = ports.iter().any(|p| p.eq_ignore_ascii_case(target));
+        push_log!(
+            &mut logs,
+            if found {
+                format!("检测到串口设备 {target}（共发现 {} 个串口）", ports.len())
+            } else {
+                format!("未找到串口 {target}（当前可用：{}）", ports.join(", "))
+            },
+        );
         return Ok(TestConnectionResult {
             ok: found,
             latency_ms: started.elapsed().as_millis() as u64,
@@ -2548,15 +2605,18 @@ pub async fn test_connection(input: TestConnectionInput) -> Result<TestConnectio
             } else {
                 format!("未检测到串口 {target}")
             },
+            logs,
         });
     }
 
     let host = input.host.trim();
     if host.is_empty() {
+        push_log!(&mut logs, "主机地址为空，终止测试");
         return Ok(TestConnectionResult {
             ok: false,
             latency_ms: 0,
             message: "主机地址不能为空".to_string(),
+            logs,
         });
     }
     let default_port = match input.kind {
@@ -2573,167 +2633,691 @@ pub async fn test_connection(input: TestConnectionInput) -> Result<TestConnectio
     } else {
         input.port
     };
-
-    // 4 = FTP/FTPS：若填了用户名，直接做真实登录探测并优雅关闭；否则探测 TCP + 220 欢迎行。
-    if input.kind == 4 && !input.username.trim().is_empty() {
-        let mut cfg = jsh_ftp::FtpConfig::new(
-            host,
-            port,
-            input.username.trim().to_string(),
-            input.password.clone(),
-        );
-        cfg.ftps = input.ftps;
-        cfg.tls_accept_invalid_certs = input.ftps && input.ftps_accept_invalid_certs;
-        cfg.timeout_secs = 6;
-        return match tokio::time::timeout(timeout, jsh_ftp::FtpSession::open(cfg)).await {
-            Ok(Ok(mut session)) => {
-                let _ = session.close().await;
-                let ms = started.elapsed().as_millis() as u64;
-                Ok(TestConnectionResult {
-                    ok: true,
-                    latency_ms: ms,
-                    message: format!(
-                        "{} 登录验证成功（{ms} ms）",
-                        if input.ftps { "FTPS" } else { "FTP" }
-                    ),
-                })
+    let proto_label = match input.kind {
+        0 => "SSH",
+        1 => "RDP",
+        2 => "VNC",
+        3 => "Telnet",
+        4 => {
+            if input.ftps {
+                "FTPS"
+            } else {
+                "FTP"
             }
-            Ok(Err(e)) => Ok(TestConnectionResult {
+        }
+        5 => "SMB",
+        _ => "TCP",
+    };
+
+    // 第 1 步：TCP 连通性探测（快速区分网络不通 vs 凭据认证失败）。
+    push_log!(&mut logs, format!("开始测试 {proto_label} → {host}:{port}"));
+    let dial_timeout = std::time::Duration::from_secs(6);
+    match tokio::time::timeout(dial_timeout, tokio::net::TcpStream::connect((host, port))).await {
+        Ok(Ok(_stream)) => {
+            push_log!(
+                &mut logs,
+                format!(
+                    "TCP 端口 {host}:{port} 连通（{} ms）",
+                    started.elapsed().as_millis()
+                ),
+            );
+        }
+        Ok(Err(e)) => {
+            push_log!(&mut logs, format!("TCP 连接失败：{e}"));
+            return Ok(TestConnectionResult {
                 ok: false,
                 latency_ms: started.elapsed().as_millis() as u64,
-                message: e.to_string(),
-            }),
-            Err(_) => Ok(TestConnectionResult {
+                message: format!("无法连接到 {host}:{port}：{e}"),
+                logs,
+            });
+        }
+        Err(_) => {
+            push_log!(&mut logs, "TCP 连接超时（6 秒）");
+            return Ok(TestConnectionResult {
                 ok: false,
                 latency_ms: started.elapsed().as_millis() as u64,
                 message: format!("连接 {host}:{port} 超时（6 秒）"),
-            }),
-        };
+                logs,
+            });
+        }
     }
 
-    // 其余网络协议：先建立 TCP 连接，SSH/VNC/FTP 进一步校验协议横幅。
-    let stream =
-        match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port))).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                return Ok(TestConnectionResult {
-                    ok: false,
-                    latency_ms: started.elapsed().as_millis() as u64,
-                    message: format!("无法连接到 {host}:{port}：{e}"),
-                });
-            }
-            Err(_) => {
-                return Ok(TestConnectionResult {
-                    ok: false,
-                    latency_ms: started.elapsed().as_millis() as u64,
-                    message: format!("连接 {host}:{port} 超时（6 秒）"),
-                });
-            }
-        };
+    let auth_timeout = std::time::Duration::from_secs(12);
+    let effective_user = if !input.username.trim().is_empty() {
+        input.username.trim().to_string()
+    } else {
+        saved_cred
+            .as_ref()
+            .map(|c| c.username.clone())
+            .unwrap_or_default()
+    };
 
-    let ms = started.elapsed().as_millis() as u64;
-    let mut stream = stream;
     match input.kind {
+        // ── 0: SSH 真实握手 + 凭据认证 ──
         0 => {
-            let mut buf = [0u8; 128];
-            let banner = match tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                stream.read(&mut buf),
-            )
-            .await
-            {
-                Ok(Ok(n)) if n > 0 => String::from_utf8_lossy(&buf[..n])
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string(),
-                _ => String::new(),
-            };
-            if banner.starts_with("SSH-") {
-                Ok(TestConnectionResult {
-                    ok: true,
-                    latency_ms: ms,
-                    message: format!("SSH 服务可达：{banner}（{ms} ms）"),
-                })
-            } else {
-                Ok(TestConnectionResult {
-                    ok: true,
-                    latency_ms: ms,
-                    message: format!("端口 {host}:{port} 可达（{ms} ms）"),
-                })
-            }
-        }
-        2 => {
-            let mut buf = [0u8; 32];
-            let banner = match tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                stream.read(&mut buf),
-            )
-            .await
-            {
-                Ok(Ok(n)) if n > 0 => String::from_utf8_lossy(&buf[..n]).trim().to_string(),
-                _ => String::new(),
-            };
-            if banner.starts_with("RFB ") {
-                Ok(TestConnectionResult {
-                    ok: true,
-                    latency_ms: ms,
-                    message: format!("VNC 服务可达：{banner}（{ms} ms）"),
-                })
-            } else {
-                Ok(TestConnectionResult {
-                    ok: true,
-                    latency_ms: ms,
-                    message: format!("VNC 端口 {host}:{port} 可达（{ms} ms）"),
-                })
-            }
-        }
-        4 => {
-            let mut buf = [0u8; 128];
-            let banner = match tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                stream.read(&mut buf),
-            )
-            .await
-            {
-                Ok(Ok(n)) if n > 0 => String::from_utf8_lossy(&buf[..n])
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string(),
-                _ => String::new(),
-            };
-            Ok(TestConnectionResult {
-                ok: true,
-                latency_ms: ms,
-                message: if !banner.is_empty() {
-                    format!("FTP 服务可达：{banner}（{ms} ms）")
+            let method = input
+                .auth_method
+                .as_deref()
+                .unwrap_or("password")
+                .to_ascii_lowercase();
+            let secret = if method == "agent" {
+                push_log!(
+                    &mut logs,
+                    format!("认证方式：SSH Agent（用户：{effective_user}）"),
+                );
+                jsh_core::Secret::Agent
+            } else if method == "key" || method == "privatekey" {
+                let inline_key = input.key_content.as_deref().unwrap_or("").trim();
+                let kp = input.key_path.as_deref().unwrap_or("").trim();
+                if !inline_key.is_empty() {
+                    push_log!(
+                        &mut logs,
+                        format!("认证方式：私钥认证（用户：{effective_user}）"),
+                    );
+                    jsh_core::Secret::PrivateKey {
+                        key: inline_key.to_string(),
+                        passphrase: input
+                            .passphrase
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    }
+                } else if !kp.is_empty() {
+                    push_log!(
+                        &mut logs,
+                        format!("认证方式：私钥文件 {kp}（用户：{effective_user}）"),
+                    );
+                    let key_text = match std::fs::read_to_string(kp) {
+                        Ok(k) => k,
+                        Err(e) => {
+                            push_log!(&mut logs, format!("读取私钥文件失败：{e}"));
+                            return Ok(TestConnectionResult {
+                                ok: false,
+                                latency_ms: started.elapsed().as_millis() as u64,
+                                message: format!("读取私钥失败：{e}"),
+                                logs,
+                            });
+                        }
+                    };
+                    jsh_core::Secret::PrivateKey {
+                        key: key_text,
+                        passphrase: input
+                            .passphrase
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    }
+                } else if let Some(sc) = saved_cred.as_ref() {
+                    push_log!(
+                        &mut logs,
+                        format!("认证方式：复用已保存私钥凭证（用户：{effective_user}）"),
+                    );
+                    sc.secret.clone()
                 } else {
-                    format!("FTP 端口 {host}:{port} 可达（{ms} ms）")
-                },
-            })
+                    push_log!(&mut logs, "未提供私钥路径，无法完成 SSH 私钥认证");
+                    return Ok(TestConnectionResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: "请先选择私钥文件".to_string(),
+                        logs,
+                    });
+                }
+            } else if !input.password.is_empty() {
+                push_log!(
+                    &mut logs,
+                    format!("认证方式：密码认证（用户：{effective_user}）"),
+                );
+                jsh_core::Secret::Password(input.password.clone())
+            } else if let Some(sc) = saved_cred.as_ref() {
+                push_log!(
+                    &mut logs,
+                    format!("认证方式：复用已保存凭证（用户：{effective_user}）"),
+                );
+                sc.secret.clone()
+            } else {
+                push_log!(&mut logs, "未填写密码/凭证，无法验证 SSH 凭据");
+                return Ok(TestConnectionResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: "请填写认证密码或切换认证方式后再测试".to_string(),
+                    logs,
+                });
+            };
+
+            if effective_user.is_empty() {
+                push_log!(&mut logs, "用户名为空，终止 SSH 认证");
+                return Ok(TestConnectionResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: "SSH 用户名不能为空".to_string(),
+                    logs,
+                });
+            }
+
+            let mut profile =
+                jsh_core::ConnectionProfile::new("test-ssh", jsh_core::Protocol::Ssh, host, port);
+            profile.options.legacy_algorithms = input.legacy_algorithms;
+            let cred = jsh_core::Credential {
+                username: effective_user.clone(),
+                secret,
+            };
+            push_log!(&mut logs, "正在执行 SSH 协议握手、密钥交换与凭据认证…");
+            let verifier: std::sync::Arc<dyn jsh_core::traits::HostKeyVerifier> =
+                std::sync::Arc::new(jsh_core::traits::InMemoryHostKeyVerifier::default());
+            match tokio::time::timeout(
+                auth_timeout,
+                jsh_ssh::SshSession::connect_multi(
+                    &profile,
+                    std::slice::from_ref(&cred),
+                    80,
+                    24,
+                    verifier,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(session)) => {
+                    let report = format!(
+                        "{}{}",
+                        session.auth_report.method,
+                        if session.auth_report.detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", session.auth_report.detail)
+                        }
+                    );
+                    push_log!(&mut logs, format!("SSH 认证通过：{report}"));
+                    let _ = session.close().await;
+                    push_log!(&mut logs, "测试会话已优雅关闭");
+                    let ms = started.elapsed().as_millis() as u64;
+                    Ok(TestConnectionResult {
+                        ok: true,
+                        latency_ms: ms,
+                        message: format!("SSH 认证成功（{report}，{ms} ms）"),
+                        logs,
+                    })
+                }
+                Ok(Err(e)) => {
+                    push_log!(&mut logs, format!("SSH 握手/认证失败：{e}"));
+                    Ok(TestConnectionResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!("SSH 认证失败：{e}"),
+                        logs,
+                    })
+                }
+                Err(_) => {
+                    push_log!(&mut logs, "SSH 认证超时（12 秒）");
+                    Ok(TestConnectionResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: "SSH 认证超时（12 秒）".to_string(),
+                        logs,
+                    })
+                }
+            }
         }
-        1 => Ok(TestConnectionResult {
-            ok: true,
-            latency_ms: ms,
-            message: format!("RDP 端口 {host}:{port} 可达（{ms} ms）"),
-        }),
-        3 => Ok(TestConnectionResult {
-            ok: true,
-            latency_ms: ms,
-            message: format!("Telnet 端口 {host}:{port} 可达（{ms} ms）"),
-        }),
-        5 => Ok(TestConnectionResult {
-            ok: true,
-            latency_ms: ms,
-            message: format!("SMB 端口 {host}:{port} 可达（{ms} ms）"),
-        }),
+
+        // ── 1: RDP 真实 X.224 + TLS + CredSSP/NLA 认证 ──
+        1 => {
+            if effective_user.is_empty() {
+                push_log!(&mut logs, "RDP 用户名为空，终止认证");
+                return Ok(TestConnectionResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: "RDP 用户名不能为空".to_string(),
+                    logs,
+                });
+            }
+            let method = input
+                .auth_method
+                .as_deref()
+                .unwrap_or("password")
+                .to_ascii_lowercase();
+            let secret = if method == "nthash" && !input.password.is_empty() {
+                push_log!(
+                    &mut logs,
+                    format!("认证方式：NT Hash (Pass-the-Hash)，用户：{effective_user}"),
+                );
+                jsh_rdp::client::RdpSecret::NtHash(input.password.clone())
+            } else if !input.password.is_empty() {
+                push_log!(
+                    &mut logs,
+                    format!("认证方式：密码 (CredSSP/NLA)，用户：{effective_user}"),
+                );
+                jsh_rdp::client::RdpSecret::Password(input.password.clone())
+            } else if let Some(sc) = saved_cred.as_ref() {
+                push_log!(
+                    &mut logs,
+                    format!("认证方式：复用已保存 RDP 凭证（用户：{effective_user}）"),
+                );
+                match &sc.secret {
+                    jsh_core::Secret::NtHash(h) => jsh_rdp::client::RdpSecret::NtHash(h.clone()),
+                    jsh_core::Secret::Password(p) => {
+                        jsh_rdp::client::RdpSecret::Password(p.clone())
+                    }
+                    _ => {
+                        push_log!(&mut logs, "已保存凭证不是 RDP 支持的密码或 NT Hash");
+                        return Ok(TestConnectionResult {
+                            ok: false,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            message: "RDP 需要密码或 NT Hash 凭证".to_string(),
+                            logs,
+                        });
+                    }
+                }
+            } else {
+                push_log!(&mut logs, "未填写 RDP 密码或 NT Hash");
+                return Ok(TestConnectionResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: "请填写 RDP 密码或 NT Hash 后再测试".to_string(),
+                    logs,
+                });
+            };
+
+            push_log!(
+                &mut logs,
+                "正在执行 RDP X.224 协商、TLS 升级与 CredSSP/NLA 认证…",
+            );
+            let (in_tx, in_rx) = tokio::sync::mpsc::channel(8);
+            let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(16);
+            let params = jsh_rdp::client::RdpClientParams {
+                host: host.to_string(),
+                port,
+                username: effective_user.clone(),
+                secret,
+                domain: input
+                    .domain
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                width: 1024,
+                height: 768,
+                color_depth_bits: 32,
+                decode_policy: jsh_rdp::gfx::DecodePolicy::from_setting("software"),
+                share: None,
+                input_rx: in_rx,
+                event_tx: ev_tx,
+            };
+            let handle = tokio::spawn(async move { jsh_rdp::client::run_client(params).await });
+            let res = tokio::time::timeout(auth_timeout, async {
+                while let Some(ev) = ev_rx.recv().await {
+                    match ev {
+                        jsh_rdp::client::RdpEvent::Frame {
+                            fb_width,
+                            fb_height,
+                            ..
+                        } => {
+                            return Ok((fb_width, fb_height));
+                        }
+                        jsh_rdp::client::RdpEvent::Terminated(reason) => {
+                            return Err(format!("服务端终止会话：{reason}"));
+                        }
+                        _ => {}
+                    }
+                }
+                match handle.await {
+                    Ok(Ok(())) => Err("RDP 会话提前关闭".to_string()),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(e) => Err(format!("RDP 任务异常：{e}")),
+                }
+            })
+            .await;
+            drop(in_tx);
+
+            match res {
+                Ok(Ok((w, h))) => {
+                    push_log!(
+                        &mut logs,
+                        format!("RDP CredSSP/NLA 认证通过，桌面就绪 {w}×{h}"),
+                    );
+                    push_log!(&mut logs, "测试连接已关闭");
+                    let ms = started.elapsed().as_millis() as u64;
+                    Ok(TestConnectionResult {
+                        ok: true,
+                        latency_ms: ms,
+                        message: format!("RDP 认证成功（{w}×{h}，{ms} ms）"),
+                        logs,
+                    })
+                }
+                Ok(Err(e)) => {
+                    push_log!(&mut logs, format!("RDP 认证失败：{e}"));
+                    Ok(TestConnectionResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!("RDP 认证失败：{e}"),
+                        logs,
+                    })
+                }
+                Err(_) => {
+                    push_log!(&mut logs, "RDP 认证超时（12 秒）");
+                    Ok(TestConnectionResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: "RDP 认证超时（12 秒）".to_string(),
+                        logs,
+                    })
+                }
+            }
+        }
+
+        // ── 2: VNC 真实 RFB 握手 + 凭据认证 ──
+        2 => {
+            let password = if !input.password.is_empty() {
+                Some(input.password.clone())
+            } else if let Some(jsh_core::Credential {
+                secret: jsh_core::Secret::Password(p),
+                ..
+            }) = saved_cred.as_ref()
+            {
+                Some(p.clone())
+            } else {
+                None
+            };
+            let vnc_creds = jsh_vnc::VncCredentials {
+                username: if input.vnc_username_auth && !effective_user.is_empty() {
+                    Some(effective_user.clone())
+                } else {
+                    None
+                },
+                password,
+            };
+            let tls_policy = match input.vnc_tls_policy.as_deref().unwrap_or("") {
+                "systemRoots" | "system_roots" | "system" => jsh_vnc::VncTlsPolicy::SystemRoots,
+                _ => jsh_vnc::VncTlsPolicy::AcceptAny,
+            };
+            push_log!(&mut logs, "正在执行 VNC RFB 版本协商与安全认证…");
+            match tokio::time::timeout(
+                auth_timeout,
+                jsh_vnc::VncClient::connect_with_policy(host, port, &vnc_creds, tls_policy),
+            )
+            .await
+            {
+                Ok(Ok(client)) => {
+                    let (w, h) = client.size();
+                    push_log!(&mut logs, format!("VNC 认证通过，远端桌面尺寸 {w}×{h}"));
+                    drop(client);
+                    let ms = started.elapsed().as_millis() as u64;
+                    Ok(TestConnectionResult {
+                        ok: true,
+                        latency_ms: ms,
+                        message: format!("VNC 认证成功（{w}×{h}，{ms} ms）"),
+                        logs,
+                    })
+                }
+                Ok(Err(e)) => {
+                    push_log!(&mut logs, format!("VNC 认证失败：{e}"));
+                    Ok(TestConnectionResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!("VNC 认证失败：{e}"),
+                        logs,
+                    })
+                }
+                Err(_) => {
+                    push_log!(&mut logs, "VNC 认证超时（12 秒）");
+                    Ok(TestConnectionResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: "VNC 认证超时（12 秒）".to_string(),
+                        logs,
+                    })
+                }
+            }
+        }
+
+        // ── 3: Telnet 真实 NVT 协商与首屏响应检测 ──
+        3 => {
+            push_log!(&mut logs, "正在执行 Telnet NVT 选项协商…");
+            match tokio::time::timeout(
+                auth_timeout,
+                jsh_telnet::TelnetSession::connect(host, port, (80, 24)),
+            )
+            .await
+            {
+                Ok(Ok(session)) => {
+                    push_log!(&mut logs, "Telnet NVT 协商完成，读取首屏响应…");
+                    if let Ok(Ok(chunk)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        session.read_chunk(),
+                    )
+                    .await
+                    {
+                        let first = String::from_utf8_lossy(&chunk)
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("")
+                            .trim()
+                            .chars()
+                            .take(64)
+                            .collect::<String>();
+                        if !first.is_empty() {
+                            push_log!(&mut logs, format!("收到远端欢迎/提示符：{first}"));
+                        }
+                    }
+                    let ms = started.elapsed().as_millis() as u64;
+                    Ok(TestConnectionResult {
+                        ok: true,
+                        latency_ms: ms,
+                        message: format!("Telnet 握手成功（{ms} ms）"),
+                        logs,
+                    })
+                }
+                Ok(Err(e)) => {
+                    push_log!(&mut logs, format!("Telnet 握手失败：{e}"));
+                    Ok(TestConnectionResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!("Telnet 连接失败：{e}"),
+                        logs,
+                    })
+                }
+                Err(_) => {
+                    push_log!(&mut logs, "Telnet 协商超时（12 秒）");
+                    Ok(TestConnectionResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: "Telnet 连接超时（12 秒）".to_string(),
+                        logs,
+                    })
+                }
+            }
+        }
+
+        // ── 4: FTP / FTPS 真实登录验证 + PWD 检查 ──
+        4 => {
+            let ftp_user = if effective_user.is_empty() {
+                "anonymous".to_string()
+            } else {
+                effective_user.clone()
+            };
+            let ftp_pass = if !input.password.is_empty() {
+                input.password.clone()
+            } else if let Some(jsh_core::Credential {
+                secret: jsh_core::Secret::Password(p),
+                ..
+            }) = saved_cred.as_ref()
+            {
+                p.clone()
+            } else if ftp_user == "anonymous" {
+                "anonymous@jokershell".to_string()
+            } else {
+                String::new()
+            };
+            push_log!(
+                &mut logs,
+                format!(
+                    "正在执行 {} 登录验证（用户：{ftp_user}{}）…",
+                    proto_label,
+                    if input.ftps { "，AUTH TLS" } else { "" }
+                ),
+            );
+            let mut cfg = jsh_ftp::FtpConfig::new(host, port, ftp_user, ftp_pass);
+            cfg.ftps = input.ftps;
+            cfg.tls_accept_invalid_certs = input.ftps && input.ftps_accept_invalid_certs;
+            cfg.timeout_secs = 8;
+            match tokio::time::timeout(auth_timeout, jsh_ftp::FtpSession::open(cfg)).await {
+                Ok(Ok(session)) => {
+                    let cwd = session.pwd().await.unwrap_or_else(|_| "/".to_string());
+                    push_log!(
+                        &mut logs,
+                        format!("{proto_label} 登录认证通过，当前目录：{cwd}"),
+                    );
+                    let _ = session.close().await;
+                    push_log!(&mut logs, "已发送 QUIT 关闭测试连接");
+                    let ms = started.elapsed().as_millis() as u64;
+                    Ok(TestConnectionResult {
+                        ok: true,
+                        latency_ms: ms,
+                        message: format!("{proto_label} 认证成功（目录 {cwd}，{ms} ms）"),
+                        logs,
+                    })
+                }
+                Ok(Err(e)) => {
+                    push_log!(&mut logs, format!("{proto_label} 登录认证失败：{e}"));
+                    Ok(TestConnectionResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!("{proto_label} 认证失败：{e}"),
+                        logs,
+                    })
+                }
+                Err(_) => {
+                    push_log!(&mut logs, format!("{proto_label} 登录认证超时（12 秒）"));
+                    Ok(TestConnectionResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!("{proto_label} 认证超时（12 秒）"),
+                        logs,
+                    })
+                }
+            }
+        }
+
+        // ── 5: SMB2/3 真实 NTLM / Pass-the-Hash 认证 + 共享挂载校验 ──
+        5 => {
+            if effective_user.is_empty() {
+                push_log!(&mut logs, "SMB 用户名为空，终止认证");
+                return Ok(TestConnectionResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: "SMB 用户名不能为空".to_string(),
+                    logs,
+                });
+            }
+            let method = input
+                .auth_method
+                .as_deref()
+                .unwrap_or("password")
+                .to_ascii_lowercase();
+            let secret = if method == "nthash" && !input.password.is_empty() {
+                push_log!(
+                    &mut logs,
+                    format!("认证方式：NT Hash (Pass-the-Hash)，用户：{effective_user}"),
+                );
+                jsh_smb::SmbSecret::NtHash(input.password.clone())
+            } else if !input.password.is_empty() {
+                push_log!(
+                    &mut logs,
+                    format!("认证方式：NTLM 密码，用户：{effective_user}"),
+                );
+                jsh_smb::SmbSecret::Password(input.password.clone())
+            } else if let Some(sc) = saved_cred.as_ref() {
+                push_log!(
+                    &mut logs,
+                    format!("认证方式：复用已保存 SMB 凭证（用户：{effective_user}）"),
+                );
+                match &sc.secret {
+                    jsh_core::Secret::NtHash(h) => jsh_smb::SmbSecret::NtHash(h.clone()),
+                    jsh_core::Secret::Password(p) => jsh_smb::SmbSecret::Password(p.clone()),
+                    _ => {
+                        push_log!(&mut logs, "已保存凭证不是 SMB 支持的密码或 NT Hash");
+                        return Ok(TestConnectionResult {
+                            ok: false,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            message: "SMB 需要密码或 NT Hash 凭证".to_string(),
+                            logs,
+                        });
+                    }
+                }
+            } else {
+                push_log!(&mut logs, "未填写 SMB 密码或 NT Hash");
+                return Ok(TestConnectionResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: "请填写 SMB 密码或 NT Hash 后再测试".to_string(),
+                    logs,
+                });
+            };
+
+            let share = input
+                .smb_share
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("C$")
+                .to_string();
+            let target = jsh_smb::SmbTarget {
+                host: host.to_string(),
+                port,
+                domain: input
+                    .domain
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string(),
+                username: effective_user.clone(),
+                secret,
+            };
+            push_log!(
+                &mut logs,
+                format!("正在执行 SMB2/3 协商与认证，测试共享 \\\\{host}\\{share}…"),
+            );
+            match tokio::time::timeout(auth_timeout, async {
+                let mut sess = jsh_smb::SmbSession::connect(&target).await?;
+                sess.connect_share(&share).await?;
+                Ok::<(), jsh_smb::SmbError>(())
+            })
+            .await
+            {
+                Ok(Ok(())) => {
+                    push_log!(&mut logs, format!("SMB 认证通过，共享 {share} 可正常访问"));
+                    let ms = started.elapsed().as_millis() as u64;
+                    Ok(TestConnectionResult {
+                        ok: true,
+                        latency_ms: ms,
+                        message: format!("SMB 认证成功（共享 {share}，{ms} ms）"),
+                        logs,
+                    })
+                }
+                Ok(Err(e)) => {
+                    push_log!(&mut logs, format!("SMB 认证或共享访问失败：{e}"));
+                    Ok(TestConnectionResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!("SMB 认证失败：{e}"),
+                        logs,
+                    })
+                }
+                Err(_) => {
+                    push_log!(&mut logs, "SMB 认证超时（12 秒）");
+                    Ok(TestConnectionResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: "SMB 认证超时（12 秒）".to_string(),
+                        logs,
+                    })
+                }
+            }
+        }
+
         _ => Ok(TestConnectionResult {
             ok: true,
-            latency_ms: ms,
-            message: format!("端口 {host}:{port} 可达（{ms} ms）"),
+            latency_ms: started.elapsed().as_millis() as u64,
+            message: format!("端口 {host}:{port} 可达"),
+            logs,
         }),
     }
 }

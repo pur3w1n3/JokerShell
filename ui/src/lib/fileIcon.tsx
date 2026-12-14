@@ -40,6 +40,7 @@ import {
   Folder,
   FolderCode,
   FolderGit2,
+  FolderOpen,
   Github,
   GitBranch,
   ListMusic,
@@ -144,14 +145,17 @@ const KINDS = {
 export function FileTypeIcon({
   name,
   isDir,
+  open = false,
   className = "size-3.5 shrink-0",
 }: {
   name: string;
   isDir: boolean;
+  open?: boolean;
   className?: string;
 }) {
-  const kind = KINDS[classifyFile(name, isDir) as KindKey] ?? KINDS.file;
-  const Icon = kind.icon;
+  const kindKey = classifyFile(name, isDir) as KindKey;
+  const kind = KINDS[kindKey] ?? KINDS.file;
+  const Icon = isDir && open && kindKey === "dir" ? FolderOpen : kind.icon;
   return <Icon className={className} style={{ color: kind.color }} />;
 }
 

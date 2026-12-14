@@ -271,6 +271,26 @@ fn effective_client_id(profile: &ConnectionProfile) -> String {
     })
 }
 
+/// SSH 底层 TCP 建连超时（秒）：弱网或目标离线时快速失败，便于上层触发退避重连。
+const SSH_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// SSH 传输层握手超时（秒）。
+const SSH_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// SSH 应用层保活间隔：15s 主动发送探测，防止防火墙/NAT 超时回收空闲映射。
+const SSH_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+/// 连续 4 次保活无响应（约 60s）才判定断线，兼顾快速检测与弱网短时抖动容忍。
+const SSH_KEEPALIVE_MAX: usize = 4;
+
+/// 为 SSH 底层 TCP 流开启 `TCP_NODELAY` 与 OS 级 `SO_KEEPALIVE`（15s 空闲后每 5s 探测一次），
+/// 防止 NAT/防火墙静默回收连接，并加速弱网半开连接检测。
+fn configure_ssh_tcp(stream: &tokio::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock = socket2::SockRef::from(stream);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(15))
+        .with_interval(std::time::Duration::from_secs(5));
+    let _ = sock.set_tcp_keepalive(&ka);
+}
+
 /// 按 host/port/代理建立到目标的底层 TCP 流（直连 / SOCKS5 / HTTP CONNECT）。
 /// 抽成通用函数供「目标直连」与「第一跳」共用。
 async fn dial_underlying(
@@ -279,47 +299,83 @@ async fn dial_underlying(
     proxy: Option<&ProxyConfig>,
 ) -> std::result::Result<tokio::net::TcpStream, DomainError> {
     let Some(proxy) = proxy else {
-        return tokio::net::TcpStream::connect((host, port))
-            .await
-            .map_err(|e| DomainError::network("ssh", format!("连接失败: {e}"), true));
+        let stream = tokio::time::timeout(
+            SSH_DIAL_TIMEOUT,
+            tokio::net::TcpStream::connect((host, port)),
+        )
+        .await
+        .map_err(|_| {
+            DomainError::network(
+                "ssh",
+                format!(
+                    "连接 {host}:{port} 超时（{} 秒）",
+                    SSH_DIAL_TIMEOUT.as_secs()
+                ),
+                true,
+            )
+        })?
+        .map_err(|e| DomainError::network("ssh", format!("连接失败: {e}"), true))?;
+        configure_ssh_tcp(&stream);
+        return Ok(stream);
     };
     let target = (host, port);
     match proxy.kind {
         jsh_core::ProxyKind::Socks5 => {
             // 无认证与用户名/密码认证是两种不同的 SOCKS5 协商；传空用户名会被
             // tokio-socks 直接判为非法（Invalid auth values），因此按配置分流。
-            let socks = match proxy
-                .username
-                .as_deref()
-                .filter(|u| !u.is_empty())
-                .zip(proxy.password.as_deref())
-            {
-                Some((user, pass)) => {
-                    tokio_socks::tcp::Socks5Stream::connect_with_password(
-                        (proxy.host.as_str(), proxy.port),
-                        target,
-                        user,
-                        pass,
-                    )
-                    .await
+            let socks = tokio::time::timeout(SSH_DIAL_TIMEOUT, async {
+                match proxy
+                    .username
+                    .as_deref()
+                    .filter(|u| !u.is_empty())
+                    .zip(proxy.password.as_deref())
+                {
+                    Some((user, pass)) => {
+                        tokio_socks::tcp::Socks5Stream::connect_with_password(
+                            (proxy.host.as_str(), proxy.port),
+                            target,
+                            user,
+                            pass,
+                        )
+                        .await
+                    }
+                    None => {
+                        tokio_socks::tcp::Socks5Stream::connect(
+                            (proxy.host.as_str(), proxy.port),
+                            target,
+                        )
+                        .await
+                    }
                 }
-                None => {
-                    tokio_socks::tcp::Socks5Stream::connect(
-                        (proxy.host.as_str(), proxy.port),
-                        target,
-                    )
-                    .await
-                }
-            }
+            })
+            .await
+            .map_err(|_| {
+                DomainError::network(
+                    "ssh",
+                    format!("SOCKS5 代理连接超时（{} 秒）", SSH_DIAL_TIMEOUT.as_secs()),
+                    true,
+                )
+            })?
             .map_err(|e| DomainError::network("ssh", format!("SOCKS5 代理连接失败: {e}"), true))?;
-            Ok(socks.into_inner())
+            let stream = socks.into_inner();
+            configure_ssh_tcp(&stream);
+            Ok(stream)
         }
         jsh_core::ProxyKind::Http => {
-            let mut stream = tokio::net::TcpStream::connect((proxy.host.as_str(), proxy.port))
-                .await
-                .map_err(|e| {
-                    DomainError::network("ssh", format!("连接 HTTP 代理失败: {e}"), true)
-                })?;
+            let mut stream = tokio::time::timeout(
+                SSH_DIAL_TIMEOUT,
+                tokio::net::TcpStream::connect((proxy.host.as_str(), proxy.port)),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::network(
+                    "ssh",
+                    format!("HTTP 代理连接超时（{} 秒）", SSH_DIAL_TIMEOUT.as_secs()),
+                    true,
+                )
+            })?
+            .map_err(|e| DomainError::network("ssh", format!("连接 HTTP 代理失败: {e}"), true))?;
+            configure_ssh_tcp(&stream);
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut req = format!(
                 "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n",
@@ -461,8 +517,8 @@ async fn connect_jump(
     let jp = jump_profile(target, jump);
     let config = Arc::new(Config {
         inactivity_timeout: None,
-        keepalive_interval: Some(std::time::Duration::from_secs(30)),
-        keepalive_max: 3,
+        keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
+        keepalive_max: SSH_KEEPALIVE_MAX,
         nodelay: true,
         preferred: build_preferred(target.options.legacy_algorithms),
         // 隐私模式沿用目标的随机 banner 策略；否则沿用目标自定义 banner。
@@ -471,9 +527,19 @@ async fn connect_jump(
     });
     // 每一跳复用同一个 verifier，但以该跳的 host/port 作为校验上下文。
     let handler = SshClient::new(jump.host.clone(), jump.port, verifier);
-    let mut session = client::connect_stream(config, transport, handler)
-        .await
-        .map_err(|e| jump_error(index, jump, format!("SSH 握手失败: {e}")))?;
+    let mut session = tokio::time::timeout(
+        SSH_HANDSHAKE_TIMEOUT,
+        client::connect_stream(config, transport, handler),
+    )
+    .await
+    .map_err(|_| {
+        jump_error(
+            index,
+            jump,
+            format!("SSH 握手超时（{} 秒）", SSH_HANDSHAKE_TIMEOUT.as_secs()),
+        )
+    })?
+    .map_err(|e| jump_error(index, jump, format!("SSH 握手失败: {e}")))?;
     let cred = jump_credential(jump, index, resolver)?;
     let _auth_report = authenticate(&mut session, &jp, std::slice::from_ref(&cred))
         .await
@@ -886,9 +952,9 @@ impl SshSession {
         let config = Arc::new(Config {
             // 禁用不活动超时：SSH 长连接（终端/转发）不应因空闲被断开。
             inactivity_timeout: None,
-            // 保活：30s 无流量发探测，连续 3 次无响应判定断线。
-            keepalive_interval: Some(std::time::Duration::from_secs(30)),
-            keepalive_max: 3,
+            // 后台保活：15s 无流量发探测，连续 4 次无响应（约 60s）判定断线并交由自动重连接管。
+            keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
+            keepalive_max: SSH_KEEPALIVE_MAX,
             nodelay: true,
             preferred: build_preferred(profile.options.legacy_algorithms),
             client_id,
@@ -899,9 +965,19 @@ impl SshSession {
         let remote_forwards = handler.remote_forwards.clone();
         // 经跳板链 / 代理（SOCKS5 / HTTP CONNECT）或直连建立底层流，再交给 russh 握手。
         let (stream, jump_handles) = dial_transport(profile, verifier, resolver).await?;
-        let mut session = client::connect_stream(config, stream, handler)
-            .await
-            .map_err(|e| DomainError::network("ssh", format!("连接失败: {e}"), true))?;
+        let mut session = tokio::time::timeout(
+            SSH_HANDSHAKE_TIMEOUT,
+            client::connect_stream(config, stream, handler),
+        )
+        .await
+        .map_err(|_| {
+            DomainError::network(
+                "ssh",
+                format!("SSH 握手超时（{} 秒）", SSH_HANDSHAKE_TIMEOUT.as_secs()),
+                true,
+            )
+        })?
+        .map_err(|e| DomainError::network("ssh", format!("连接失败: {e}"), true))?;
 
         let auth_report = authenticate(&mut session, profile, creds).await?;
 

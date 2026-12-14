@@ -501,6 +501,18 @@ fn run_attempt(
     stream
         .set_nodelay(true)
         .map_err(|e| DomainError::network("rdp", format!("设置 NODELAY 失败: {e}"), true))?;
+    // 后台 TCP 保活（15s 空闲后每 5s 探测一次）与写超时（15s）：
+    // 防止桌面空闲时防火墙/NAT 回收映射，并在弱网黑洞时及时感知断线，不永久卡死线程。
+    {
+        let sock = socket2::SockRef::from(&stream);
+        let ka = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(15))
+            .with_interval(Duration::from_secs(5));
+        if let Err(e) = sock.set_tcp_keepalive(&ka) {
+            warn!("设置 RDP TCP Keepalive 失败（不影响继续连接）: {e}");
+        }
+    }
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let client_addr: SocketAddr = stream
         .local_addr()
         .map_err(|e| DomainError::network("rdp", format!("获取本地地址失败: {e}"), true))?;
@@ -1166,7 +1178,9 @@ fn run_attempt(
             Err(e)
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
                 ) =>
             {
                 read_timeouts = read_timeouts.saturating_add(1);

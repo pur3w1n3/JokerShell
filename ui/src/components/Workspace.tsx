@@ -15,37 +15,62 @@ import { SearchAddon } from "@xterm/addon-search";
 import "@xterm/xterm/css/xterm.css";
 import {
   AlertCircle,
-  Copy,
-  Archive,
   ArrowDown,
+  ArrowDownAZ,
+  ArrowUp,
+  ArrowUpDown,
+  Archive,
   Brain,
   Cable,
   ChevronDown,
+  ChevronsDownUp,
   ClipboardPaste,
+  Copy,
   Cpu,
+  Download,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FileEdit,
+  FilePlus,
+  FileText,
+  FolderDown,
+  FolderOpen,
+  FolderPlus,
+  FolderUp,
   HardDrive,
   Home,
   ImagePlus,
+  Info,
+  LayoutList,
   ListTree,
-  MemoryStick,
-  ArrowUp,
-  FolderPlus,
-  FolderUp,
   Loader2,
   Maximize2,
+  MemoryStick,
   MonitorDot,
-  Plus,
-  Send,
-  Square,
-  Wrench,
-  ShieldCheck,
+  MoreHorizontal,
   Network,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Send,
+  ShieldCheck,
+  Square,
+  TerminalSquare,
+  Trash2,
   Unplug,
+  Upload,
+  Wrench,
   X,
 } from "lucide-react";
 import SettingsButton from "./SettingsButton";
 import TopBar from "./TopBar";
-import { ContextMenu } from "./ContextMenu";
+import {
+  ContextMenu,
+  type ContextMenuEntry,
+  type ContextMenuHeader,
+} from "./ContextMenu";
 import FileEditor, { type EditorTarget } from "./FileEditor";
 import FileTree from "./FileTree";
 import PromptDialog from "./PromptDialog";
@@ -3428,14 +3453,103 @@ function FilePanel({
   const [dropActive, setDropActive] = useState(false);
   const [dragName, setDragName] = useState<string | null>(null);
   const [treeRefreshToken, setTreeRefreshToken] = useState(0);
+  const [treeCollapseToken, setTreeCollapseToken] = useState(0);
   const [treeNodeCount, setTreeNodeCount] = useState(0);
-  const displayed = isLocal
+  const [filterQuery, setFilterQuery] = useState("");
+  const [showHidden, setShowHidden] = useState(true);
+  const [sortKey, setSortKey] = useState<"name" | "size">("name");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
+  const [selectedFlatName, setSelectedFlatName] = useState<string | null>(null);
+  const [selectedTreeItem, setSelectedTreeItem] = useState<{
+    name: string;
+    path: string;
+    isDir: boolean;
+    size: number;
+    isRoot: boolean;
+  } | null>(null);
+  const [pathEditing, setPathEditing] = useState(false);
+  const [pathDraft, setPathDraft] = useState("");
+  const [propsTarget, setPropsTarget] = useState<{
+    name: string;
+    path: string;
+    isDir: boolean;
+    size: number;
+  } | null>(null);
+
+  const rawDisplayed = isLocal
     ? localEntries
     : isFtp
       ? ftpEntries
       : isSmb
         ? smbEntries
         : entries;
+
+  const displayed = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    const filtered = rawDisplayed.filter((e) => {
+      if (!showHidden && e.name.startsWith(".")) return false;
+      if (q && !e.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    const factor = sortDir === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+      if (sortKey === "size" && !a.isDir && !b.isDir && a.size !== b.size) {
+        return (a.size - b.size) * factor;
+      }
+      return (
+        a.name.localeCompare(b.name, undefined, {
+          numeric: true,
+          sensitivity: "base",
+        }) * factor
+      );
+    });
+  }, [rawDisplayed, filterQuery, showHidden, sortKey, sortDir]);
+
+  const copyText = useCallback(
+    async (text: string, label: string) => {
+      if (!text) return;
+      try {
+        if (isTauri) {
+          await api.clipboardWriteText(text);
+        } else {
+          await navigator.clipboard.writeText(text);
+        }
+        onToast("info", `已复制${label}：${text}`);
+      } catch (e) {
+        try {
+          await navigator.clipboard.writeText(text);
+          onToast("info", `已复制${label}：${text}`);
+        } catch {
+          onToast("error", `复制失败：${String(e)}`);
+        }
+      }
+    },
+    [onToast],
+  );
+
+  const quoteShellPath = (p: string) =>
+    isLocal
+      ? `"${p.replace(/"/g, '""')}"`
+      : `'${p.replace(/'/g, "'\\''")}'`;
+
+  const fmtFileSize = (size: number) => {
+    if (size >= 1073741824) return `${(size / 1073741824).toFixed(1)}G`;
+    if (size >= 1048576) return `${(size / 1048576).toFixed(1)}M`;
+    if (size >= 1024) return `${(size / 1024).toFixed(0)}K`;
+    return `${size}B`;
+  };
+
+  const displayPath = (p: string) => {
+    if (isLocal) {
+      if (!p) return "主目录";
+      if (p === DRIVES_PATH) return "此电脑";
+      return p;
+    }
+    return p || "/";
+  };
+
+  const isWindowsDriveRoot = (p: string) => isLocal && /^[A-Za-z]:\\?$/.test(p.trim());
 
   const refresh = () => {
     // 目录树模式：树组件收到 token 后自行重载已展开节点。
@@ -3677,6 +3791,10 @@ function FilePanel({
     setLocalEntries([]);
     setFtpEntries([]);
     setSmbEntries([]);
+    setFilterQuery("");
+    setSelectedFlatName(null);
+    setSelectedTreeItem(null);
+    setPathEditing(false);
     // 会话 / 模式 / 视图切换时先以面板路径兜底；目录树加载根节点后会立即上报真实 cwd。
     setTreeTargetDir(path);
     // path 有意不作为依赖：只在切换上下文时同步，避免平铺导航覆盖树的选中目标。
@@ -4061,53 +4179,132 @@ function FilePanel({
           ? { text: "SUDO …", cls: "text-warn", title: "正在探测 SUDO 状态…" }
           : { text: "SUDO", cls: "text-txt2", title: "点击探测 SUDO 状态" };
 
-  // 右键菜单按目标（空白 / 文件 / 目录）和协议能力生成；不支持的项保留并写明原因。
-  const menuItems = (() => {
-    const items: {
-      label: string;
-      onClick: () => void;
-      danger?: boolean;
-      disabled?: boolean;
-    }[] = [];
+  // 右键菜单头部与分组项：按目标（空白 / 文件 / 目录）和协议能力生成，图标 + 分组线更易扫视。
+  const menuHeader: ContextMenuHeader | undefined = ctx
+    ? ctx.entry
+      ? {
+          title: ctx.entry.name,
+          subtitle: ctx.entry.isDir
+            ? "文件夹"
+            : `${fileTypeLabel(ctx.entry.name, false)}${ctx.entry.size > 0 ? ` · ${fmtFileSize(ctx.entry.size)}` : ""}`,
+          icon: (
+            <FileTypeIcon
+              name={ctx.entry.name}
+              isDir={ctx.entry.isDir}
+              className="size-3.5"
+            />
+          ),
+        }
+      : {
+          title: displayPath(ctx.targetIsDir ? ctx.targetPath : ctx.parentDir),
+          subtitle: "目标目录",
+          icon: <FolderOpen className="size-3.5 text-warn" />,
+        }
+    : undefined;
+
+  const menuItems: ContextMenuEntry[] = (() => {
+    const items: ContextMenuEntry[] = [];
     if (!ctx) return items;
     const targetPath = ctx.targetPath;
     const targetDir = ctx.targetIsDir ? ctx.targetPath : ctx.parentDir;
     const entry = ctx.entry;
-    const noop = () => {};
+    const isDrive = Boolean(entry && isWindowsDriveRoot(targetPath));
+    const hasTerminal = isSftp || isLocal;
+    const localAtDrives = isLocal && targetDir === DRIVES_PATH;
+    const effectiveCopyPath =
+      targetPath === DRIVES_PATH ? "" : targetPath || displayPath(targetDir);
 
+    // 1) 主操作：打开 / 进入 / 系统文件管理器
     if (entry) {
-      if (entry.isDir) {
-        items.push({ label: "进入目录", onClick: () => enterDir(targetPath) });
-      } else {
+      if (entry.isDir && fileView === "flat") {
+        items.push({
+          label: "进入目录",
+          icon: <FolderOpen className="size-3.5" />,
+          onClick: () => enterDir(targetPath),
+        });
+      } else if (!entry.isDir) {
         items.push({
           label: "在内置编辑器打开",
+          icon: <FileEdit className="size-3.5" />,
           onClick: () => openEntry(entry, targetPath),
         });
       }
+      if (isLocal && targetPath && targetPath !== DRIVES_PATH) {
+        if (!entry.isDir) {
+          items.push({
+            label: "用系统程序打开",
+            icon: <ExternalLink className="size-3.5" />,
+            onClick: () => {
+              void api
+                .openLocalPath(targetPath)
+                .catch((err) => showNotice(`打开失败：${String(err)}`));
+            },
+          });
+        }
+        items.push({
+          label: entry.isDir ? "在文件管理器中打开" : "打开所在目录",
+          icon: <FolderOpen className="size-3.5" />,
+          onClick: () => {
+            const dirToOpen = entry.isDir ? targetPath : ctx.parentDir;
+            if (!dirToOpen || dirToOpen === DRIVES_PATH) return;
+            void api
+              .openLocalPath(dirToOpen)
+              .catch((err) => showNotice(`打开目录失败：${String(err)}`));
+          },
+        });
+      }
+      if (items.length > 0) items.push("separator");
     }
 
-    const localAtDrives = isLocal && targetDir === DRIVES_PATH;
-    if (isSftp || isFtp || isSmb || isLocal) {
-      items.push({
-        label: localAtDrives ? "新建目录（请先进入某个磁盘）" : "新建目录",
-        disabled: busy || localAtDrives,
-        onClick: () => {
-          setMkdirName("");
-          setMkdirDir(targetDir);
-          setMkdirOpen(true);
-        },
-      });
-    } else {
-      items.push({
-        label: "新建目录（该会话不支持）",
-        disabled: true,
-        onClick: noop,
-      });
+    // 2) 终端联动（SSH/SFTP 与 Local Shell）
+    if (hasTerminal && !localAtDrives) {
+      const cdDir = targetDir || (isLocal ? "" : "/");
+      if (cdDir) {
+        items.push({
+          label: "在终端进入此目录",
+          icon: <TerminalSquare className="size-3.5" />,
+          onClick: () => {
+            const cmd = isLocal
+              ? `cd /d ${quoteShellPath(cdDir)}\r`
+              : `cd ${quoteShellPath(cdDir)}\n`;
+            void api
+              .terminalInput(sid, cmd)
+              .then(() => onToast("info", `已在终端切换至：${cdDir}`))
+              .catch((err) => showNotice(`发送终端命令失败：${String(err)}`));
+          },
+        });
+      }
+      if (effectiveCopyPath) {
+        items.push({
+          label: "发送路径到终端",
+          icon: <Send className="size-3.5" />,
+          onClick: () => {
+            void api
+              .terminalInput(sid, `${quoteShellPath(effectiveCopyPath)} `)
+              .catch((err) => showNotice(`发送路径失败：${String(err)}`));
+          },
+        });
+      }
+      items.push("separator");
     }
 
+    // 3) 新建与上传
     items.push({
-      label: localAtDrives ? "新建文件（请先进入某个磁盘）" : "新建文件",
+      label: "新建目录",
+      icon: <FolderPlus className="size-3.5" />,
       disabled: busy || localAtDrives,
+      reason: localAtDrives ? "请先进入磁盘" : undefined,
+      onClick: () => {
+        setMkdirName("");
+        setMkdirDir(targetDir);
+        setMkdirOpen(true);
+      },
+    });
+    items.push({
+      label: "新建文件",
+      icon: <FilePlus className="size-3.5" />,
+      disabled: busy || localAtDrives,
+      reason: localAtDrives ? "请先进入磁盘" : undefined,
       onClick: () => {
         setNewFileName("");
         setNewFileDir(targetDir);
@@ -4119,128 +4316,130 @@ function FilePanel({
     if (isSftp || isFtp || isSmb) {
       items.push({
         label: "上传文件到此处",
+        icon: <Upload className="size-3.5" />,
         disabled: busy,
         onClick: () => void upload(undefined, targetDir),
-      });
-    } else {
-      items.push({
-        label: "上传文件到此处（本地会话暂不支持）",
-        disabled: true,
-        onClick: noop,
       });
     }
     if (isFtp || isSmb) {
       items.push({
-        label: "上传目录到此处（递归）",
+        label: "上传目录到此处",
+        icon: <FolderUp className="size-3.5" />,
+        hint: "递归",
         disabled: busy || !isTauri,
         onClick: () => void uploadDir(targetDir),
       });
     }
-
     if (isSftp) {
       items.push({
         label: "压缩上传到此处",
+        icon: <Archive className="size-3.5" />,
+        hint: "tar.gz",
         disabled: busy || !isTauri,
         onClick: () => void compressUpload(targetDir),
       });
-    } else {
-      items.push({
-        label: `压缩上传到此处（${
-          isFtp ? "FTP 不支持压缩上传（远端无法解压）" : "仅 SFTP 支持"
-        }）`,
-        disabled: true,
-        onClick: noop,
-      });
     }
 
-    if (entry) {
-      if (isSftp || isFtp || isSmb || isLocal) {
-        items.push({
-          label: "重命名",
-          disabled: busy,
-          onClick: () => setRenameEntry({ from: targetPath, oldName: entry.name }),
-        });
-        const ftpDir = isFtp && entry.isDir;
-        items.push({
-          label: ftpDir ? "删除目录（递归，不可恢复）" : "删除",
-          danger: true,
-          disabled: busy,
-          onClick: () => {
-            setDeleteError("");
-            setDeleteTarget({
-              path: targetPath,
-              name: entry.name,
-              isDir: entry.isDir,
-            });
-          },
-        });
-      } else {
-        items.push({
-          label: "重命名（该会话不支持）",
-          disabled: true,
-          onClick: noop,
-        });
-        items.push({
-          label: "删除（该会话不支持）",
-          disabled: true,
-          onClick: noop,
-        });
-      }
-
+    // 4) 下载（仅远端条目）
+    if (entry && (isSftp || isFtp || isSmb)) {
+      const downloadItems: ContextMenuEntry[] = [];
       if (!entry.isDir) {
-        if (isSftp || isFtp || isSmb) {
-          items.push({
-            label: "下载到本地",
-            disabled: busy,
-            onClick: () => void download(entry.name, targetPath),
-          });
-        } else if (isLocal) {
-          items.push({
-            label: "用系统程序打开",
-            onClick: () => {
-              void api
-                .openLocalPath(targetPath)
-                .catch((err) => showNotice(`打开失败：${String(err)}`));
-            },
-          });
-        }
+        downloadItems.push({
+          label: "下载到本地",
+          icon: <Download className="size-3.5" />,
+          disabled: busy,
+          onClick: () => void download(entry.name, targetPath),
+        });
       }
-      // FTP/SMB 目录：递归下载（列目录 + 逐文件流式写盘；FTP 同名文件自动续传）。
       if ((isFtp || isSmb) && entry.isDir) {
-        items.push({
+        downloadItems.push({
           label: "下载目录到本地…",
+          icon: <FolderDown className="size-3.5" />,
+          hint: "递归",
           disabled: busy || !isTauri,
           onClick: () => void downloadDir(targetPath, entry.name),
         });
       }
-
       if (isSftp) {
-        items.push({
-          label: "压缩下载 (tar.gz)",
+        downloadItems.push({
+          label: "压缩下载",
+          icon: <Archive className="size-3.5" />,
+          hint: "tar.gz",
           disabled: busy,
           onClick: () => void compressDownload(targetPath),
         });
-      } else {
-        items.push({
-          label: `压缩下载 (tar.gz)（${
-            isFtp ? "FTP 不支持压缩下载（远端无法解压）" : "仅 SFTP 支持"
-          }）`,
-          disabled: true,
-          onClick: noop,
-        });
+      }
+      if (downloadItems.length > 0) {
+        items.push("separator", ...downloadItems);
       }
     }
 
+    // 5) 复制名称 / 复制路径 / 查看属性
+    items.push("separator");
+    if (entry) {
+      items.push({
+        label: "复制文件名",
+        icon: <FileText className="size-3.5" />,
+        onClick: () => void copyText(entry.name, "文件名"),
+      });
+    }
     items.push({
       label: "复制路径",
-      onClick: () => {
-        void navigator.clipboard
-          .writeText(targetPath)
-          .then(() => showNotice(`已复制：${targetPath}`))
-          .catch((e) => showNotice(`复制失败：${String(e)}`));
-      },
+      icon: <Copy className="size-3.5" />,
+      disabled: !effectiveCopyPath,
+      reason: !effectiveCopyPath ? "无可用路径" : undefined,
+      onClick: () => void copyText(effectiveCopyPath, "路径"),
     });
-    items.push({ label: "刷新", onClick: refresh });
+    if (entry) {
+      items.push({
+        label: "查看属性",
+        icon: <Info className="size-3.5" />,
+        onClick: () =>
+          setPropsTarget({
+            name: entry.name,
+            path: targetPath,
+            isDir: entry.isDir,
+            size: entry.size,
+          }),
+      });
+    }
+
+    // 6) 重命名与删除（保护虚拟根与 Windows 磁盘根）
+    if (entry && !isDrive) {
+      items.push("separator");
+      items.push({
+        label: "重命名",
+        icon: <Pencil className="size-3.5" />,
+        hint: "F2",
+        disabled: busy,
+        onClick: () => setRenameEntry({ from: targetPath, oldName: entry.name }),
+      });
+      const ftpDir = isFtp && entry.isDir;
+      items.push({
+        label: ftpDir ? "删除目录（递归）" : "删除",
+        icon: <Trash2 className="size-3.5" />,
+        hint: "Del",
+        danger: true,
+        disabled: busy,
+        onClick: () => {
+          setDeleteError("");
+          setDeleteTarget({
+            path: targetPath,
+            name: entry.name,
+            isDir: entry.isDir,
+          });
+        },
+      });
+    }
+
+    // 7) 刷新
+    items.push("separator");
+    items.push({
+      label: "刷新",
+      icon: <RefreshCw className="size-3.5" />,
+      hint: "F5",
+      onClick: refresh,
+    });
     return items;
   })();
 
@@ -4315,17 +4514,62 @@ function FilePanel({
     };
   }, []);
 
+  const handlePanelKeyDown = (ev: React.KeyboardEvent<HTMLDivElement>) => {
+    const tag = (ev.target as HTMLElement | null)?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    if (ev.key === "F5") {
+      ev.preventDefault();
+      refresh();
+      return;
+    }
+    const activeItem =
+      fileView === "flat"
+        ? (() => {
+            if (!selectedFlatName) return null;
+            const found = displayed.find((e) => e.name === selectedFlatName);
+            if (!found) return null;
+            const p =
+              (found as FileItem & { path?: string }).path ||
+              currentPath(found.name);
+            return {
+              name: found.name,
+              path: p,
+              isDir: found.isDir,
+              size: found.size,
+              isRoot: false,
+            };
+          })()
+        : selectedTreeItem;
+    if (!activeItem || activeItem.isRoot || isWindowsDriveRoot(activeItem.path)) {
+      return;
+    }
+    if (ev.key === "F2" && !busy) {
+      ev.preventDefault();
+      setRenameEntry({ from: activeItem.path, oldName: activeItem.name });
+    } else if (ev.key === "Delete" && !busy) {
+      ev.preventDefault();
+      setDeleteError("");
+      setDeleteTarget({
+        path: activeItem.path,
+        name: activeItem.name,
+        isDir: activeItem.isDir,
+      });
+    }
+  };
+
   return (
     <div
       ref={panelRef}
+      tabIndex={-1}
       title="拖出下载 · 拖入上传"
       className={`${
         centered
-          ? "flex min-h-0 flex-1 flex-col bg-panel/20"
-          : "flex w-[272px] shrink-0 flex-col border-r border-line/70 bg-panel/20"
-      } transition-shadow ${
+          ? "flex min-h-0 flex-1 flex-col overflow-hidden bg-panel/20"
+          : "flex w-[272px] shrink-0 flex-col overflow-hidden border-r border-line/70 bg-panel/20"
+      } outline-none transition-shadow ${
         dropActive ? "ring-2 ring-inset ring-accent bg-accent/5" : ""
       }`}
+      onKeyDown={handlePanelKeyDown}
       onDragOver={onPanelDragOver}
       onDragLeave={onPanelDragLeave}
       onDrop={onPanelDrop}
@@ -4341,29 +4585,155 @@ function FilePanel({
         });
       }}
     >
-      <div className="flex h-[var(--dens-toolbar-h)] shrink-0 items-center gap-1.5 border-b border-line/70 bg-panel/40 px-[var(--dens-pad-x)]">
-        <span className="grid size-6 place-items-center rounded-md bg-accentdim text-accent">
+      <div className="flex h-[var(--dens-toolbar-h)] shrink-0 items-center gap-1.5 border-b border-line/70 bg-panel/45 px-2.5">
+        <span className="grid size-6 shrink-0 place-items-center rounded-md bg-accentdim text-accent">
           <BrandIcon name="folder" className="size-3.5" />
         </span>
-        <span className="text-xs font-semibold">文件</span>
-        <span className="rounded-md bg-raised px-1.5 py-0.5 font-mono text-2xs text-txt3">
-          {isLocal ? "本地" : isFtp ? "FTP" : isSmb ? "SMB" : "远程"}
-        </span>
-        <button
-          className={`grid size-7 place-items-center rounded-lg transition ${
-            fileView === "tree"
-              ? "bg-accentdim text-accent"
-              : "text-txt2 hover:bg-raised hover:text-txt1"
+        <span className="shrink-0 text-xs font-semibold text-txt1">文件</span>
+        <span
+          className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono text-2xs font-medium ${
+            isFtp
+              ? "bg-ok/12 text-ok"
+              : isSmb
+                ? "bg-warn/12 text-warn"
+                : isSftp
+                  ? "bg-accentdim text-accent"
+                  : "bg-raised text-txt3"
           }`}
-          title={fileView === "tree" ? "切换为平铺视图" : "切换为目录树视图"}
-          onClick={() => onFileViewChange(fileView === "flat" ? "tree" : "flat")}
         >
-          <ListTree className="size-3.5" />
+          {isLocal ? "本地" : isFtp ? "FTP" : isSmb ? "SMB" : "SFTP"}
+        </span>
+        <div className="flex-1" />
+        {/* SFTP：SUDO 状态胶囊 */}
+        {isSftp && (
+          <button
+            type="button"
+            className={`shrink-0 rounded-md bg-raised px-1.5 py-0.5 font-mono text-2xs font-semibold transition hover:bg-line/70 ${pill.cls}`}
+            title={pill.title}
+            onClick={() => void api.probeSudo(sid).catch(() => undefined)}
+          >
+            {pill.text}
+          </button>
+        )}
+        {/* 平铺 / 目录树分段切换 */}
+        <div
+          className="inline-flex shrink-0 items-center rounded-lg border border-line/60 bg-input/70 p-0.5"
+          role="group"
+          aria-label="文件视图切换"
+        >
+          <button
+            type="button"
+            className={`grid size-5.5 place-items-center rounded-md transition ${
+              fileView === "flat"
+                ? "bg-accentdim text-accent shadow-xs"
+                : "text-txt3 hover:text-txt1"
+            }`}
+            title="平铺列表视图"
+            onClick={() => onFileViewChange("flat")}
+          >
+            <LayoutList className="size-3" />
+          </button>
+          <button
+            type="button"
+            className={`grid size-5.5 place-items-center rounded-md transition ${
+              fileView === "tree"
+                ? "bg-accentdim text-accent shadow-xs"
+                : "text-txt3 hover:text-txt1"
+            }`}
+            title="目录树视图"
+            onClick={() => onFileViewChange("tree")}
+          >
+            <ListTree className="size-3" />
+          </button>
+        </div>
+      </div>
+      {/* 快捷操作条（独立一行，确保窄侧栏 272px 下绝不溢出） */}
+      <div className="flex h-7 shrink-0 items-center gap-0.5 border-b border-line/40 bg-panel/30 px-2">
+        <button
+          type="button"
+          className="grid size-6 shrink-0 place-items-center rounded-md text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
+          title={`新建目录（目标：${displayPath(toolbarDir())}）`}
+          disabled={busy || (isLocal && toolbarDir() === DRIVES_PATH)}
+          onClick={() => {
+            setMkdirName("");
+            setMkdirDir(toolbarDir());
+            setMkdirOpen(true);
+          }}
+        >
+          <FolderPlus className="size-3.5" />
         </button>
-        {/* SMB：RDP 受限管理员开关（工具内置的直接服务端修改：先查询，未启用弹框确认写入）。 */}
+        <button
+          type="button"
+          className="grid size-6 shrink-0 place-items-center rounded-md text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
+          title={`新建文件（目标：${displayPath(toolbarDir())}）`}
+          disabled={busy || (isLocal && toolbarDir() === DRIVES_PATH)}
+          onClick={() => {
+            setNewFileName("");
+            setNewFileDir(toolbarDir());
+            setNewFileError("");
+            setNewFileOpen(true);
+          }}
+        >
+          <FilePlus className="size-3.5" />
+        </button>
+        <button
+          type="button"
+          className="grid size-6 shrink-0 place-items-center rounded-md text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
+          title={
+            isLocal
+              ? `复制文件到此处（目标：${displayPath(toolbarDir())}）`
+              : isFtp
+                ? `上传文件到此处（目标：${displayPath(toolbarDir())}；同名自动续传）`
+                : `上传文件到此处（目标：${displayPath(toolbarDir())}）`
+          }
+          disabled={busy || (isLocal && toolbarDir() === DRIVES_PATH)}
+          onClick={() => void upload(undefined, toolbarDir())}
+        >
+          {busy ? (
+            <Loader2 className="size-3.5 animate-spin text-accent" />
+          ) : (
+            <Upload className="size-3.5" />
+          )}
+        </button>
+        {(isFtp || isSmb) && (
+          <button
+            type="button"
+            className="grid size-6 shrink-0 place-items-center rounded-md text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
+            title={`上传目录到此处（递归，目标：${displayPath(toolbarDir())}）`}
+            disabled={busy || !isTauri}
+            onClick={() => void uploadDir(toolbarDir())}
+          >
+            <FolderUp className="size-3.5" />
+          </button>
+        )}
+        {isSftp && (
+          <button
+            type="button"
+            className="grid size-6 shrink-0 place-items-center rounded-md text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
+            title={`压缩上传：选本地目录 → tar.gz 打包上传 → 解压到 ${displayPath(toolbarDir())}`}
+            disabled={busy || !isTauri}
+            onClick={() => void compressUpload(toolbarDir())}
+          >
+            <Archive className="size-3.5" />
+          </button>
+        )}
+        {isSftp && (
+          <button
+            type="button"
+            className="grid size-6 shrink-0 place-items-center rounded-md text-txt2 transition hover:bg-raised hover:text-accent"
+            title="启用 sudo（文件操作以 root 权限执行）"
+            onClick={() => {
+              void api.probeSudo(sid).catch(() => undefined);
+              setSudoOpen(true);
+            }}
+          >
+            <ShieldCheck className="size-3.5" />
+          </button>
+        )}
         {isSmb && (
           <button
-            className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
+            type="button"
+            className="grid size-6 shrink-0 place-items-center rounded-md text-txt2 transition hover:bg-raised hover:text-accent disabled:opacity-40"
             title="RDP 受限管理员开关：查询目标注册表状态；未启用时可一键写入启用（直接修改服务端）"
             disabled={busy}
             onClick={() =>
@@ -4377,7 +4747,6 @@ function FilePanel({
                     setRamConfirm(true);
                   }
                 } catch (e) {
-                  // runBusy 已统一 toast（label 失败），这里只 rethrow，避免双重提示。
                   throw e;
                 }
               })
@@ -4386,207 +4755,33 @@ function FilePanel({
             <ShieldCheck className="size-3.5" />
           </button>
         )}
-        {isSmb && (
-          <>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
-              title={`上传文件到此处（目标：${toolbarDir() || "/"}）`}
-              disabled={busy}
-              onClick={() => void upload(undefined, toolbarDir())}
-            >
-              {busy ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <BrandIcon name="upload" className="size-3.5" />
-              )}
-            </button>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
-              title={`上传目录到此处（递归，目标：${toolbarDir() || "/"}）`}
-              disabled={busy || !isTauri}
-              onClick={() => void uploadDir(toolbarDir())}
-            >
-              <FolderUp className="size-3.5" />
-            </button>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
-              title={`新建目录（目标：${toolbarDir() || "/"}）`}
-              disabled={busy}
-              onClick={() => {
-                setMkdirName("");
-                setMkdirDir(toolbarDir());
-                setMkdirOpen(true);
-              }}
-            >
-              <FolderPlus className="size-3.5" />
-            </button>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1"
-              title="刷新目录"
-              onClick={refresh}
-            >
-              <BrandIcon name="refresh" className="size-3.5" />
-            </button>
-          </>
-        )}
-        {/* FTP：单文件上传（自动续传）与目录递归上传。 */}
-        {isFtp && (
-          <>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
-              title={`上传文件到此处（目标：${toolbarDir() || "/"}；同名文件自动续传）`}
-              disabled={busy}
-              onClick={() => void upload(undefined, toolbarDir())}
-            >
-              {busy ? <Loader2 className="size-3.5 animate-spin" /> : <BrandIcon name="upload" className="size-3.5" />}
-            </button>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
-              title={`上传目录到此处（递归，目标：${toolbarDir() || "/"}）`}
-              disabled={busy || !isTauri}
-              onClick={() => void uploadDir(toolbarDir())}
-            >
-              <FolderUp className="size-3.5" />
-            </button>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1"
-              title="刷新"
-              onClick={refresh}
-            >
-              <BrandIcon name="refresh" className="size-3.5" />
-            </button>
-          </>
-        )}
         <div className="flex-1" />
-        {/* 上传/压缩上传/刷新只对 SFTP 有效；SMB 仅支持浏览与编辑器读写。 */}
-        {isSftp && (
-          <>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
-              title={`新建目录（目标：${toolbarDir() || "/"}）`}
-              disabled={busy}
-              onClick={() => {
-                setMkdirName("");
-                setMkdirDir(toolbarDir());
-                setMkdirOpen(true);
-              }}
-            >
-              <FolderPlus className="size-3.5" />
-            </button>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
-              title={`上传文件到此处（目标：${toolbarDir() || "/"}）`}
-              disabled={busy}
-              onClick={() => void upload(undefined, toolbarDir())}
-            >
-              {busy ? <Loader2 className="size-3.5 animate-spin" /> : <BrandIcon name="upload" className="size-3.5" />}
-            </button>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
-              title={`压缩上传：选本地目录 → tar.gz 打包上传 → 解压到 ${toolbarDir() || "/"}`}
-              disabled={busy || !isTauri}
-              onClick={() => void compressUpload(toolbarDir())}
-            >
-              <Archive className="size-3.5" />
-            </button>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1"
-              title="刷新"
-              onClick={refresh}
-            >
-              <BrandIcon name="refresh" className="size-3.5" />
-            </button>
-          </>
-        )}
-        {/* SUDO 状态胶囊（点击探测）+ 启用 sudo 按钮：仅 SSH+SFTP 会话可见 */}
-        {isSftp && (
-          <>
-            <button
-              className={`rounded bg-raised px-1.5 py-0.5 font-mono text-2xs font-semibold ${pill.cls}`}
-              title={pill.title}
-              onClick={() => void api.probeSudo(sid).catch(() => undefined)}
-            >
-              {pill.text}
-            </button>
-            <button
-              className="grid size-6 place-items-center rounded-md text-txt2 hover:bg-raised hover:text-accent"
-              title="启用 sudo（文件操作以 root 权限执行）"
-              onClick={() => {
-                // 可选：先探测当前 SFTP 后端，结果同样经 sftp:state 事件推送。
-                void api.probeSudo(sid).catch(() => undefined);
-                setSudoOpen(true);
-              }}
-            >
-              <ShieldCheck className="size-3.5" />
-            </button>
-          </>
-        )}
-        {isFtp && (
-          <>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
-              title={`新建目录（目标：${toolbarDir() || "/"}）`}
-              disabled={busy}
-              onClick={() => {
-                setMkdirName("");
-                setMkdirDir(toolbarDir());
-                setMkdirOpen(true);
-              }}
-            >
-              <FolderPlus className="size-3.5" />
-            </button>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
-              title={`上传文件到此处（单文件 ≤64MB；目标：${toolbarDir() || "/"}）`}
-              disabled={busy}
-              onClick={() => void upload(undefined, toolbarDir())}
-            >
-              {busy ? <Loader2 className="size-3.5 animate-spin" /> : <BrandIcon name="upload" className="size-3.5" />}
-            </button>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1"
-              title="刷新目录"
-              onClick={refresh}
-            >
-              <BrandIcon name="refresh" className="size-3.5" />
-            </button>
-            <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-2xs font-semibold text-ok">
-              FTP
-            </span>
-          </>
-        )}
-        {isLocal && (
-          <>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1"
-              title="刷新"
-              onClick={refresh}
-            >
-              <BrandIcon name="refresh" className="size-3.5" />
-            </button>
-            <button
-              className="grid size-7 place-items-center rounded-lg text-txt2 transition hover:bg-raised hover:text-txt1"
-              title={`复制文件到此处（本地复制，目标：${toolbarDir()}）`}
-              onClick={() => void upload(undefined, toolbarDir())}
-            >
-              <BrandIcon name="upload" className="size-3.5" />
-            </button>
-          </>
-        )}
+        <button
+          type="button"
+          className="grid size-6 shrink-0 place-items-center rounded-md text-txt2 transition hover:bg-raised hover:text-txt1"
+          title="刷新目录 (F5)"
+          onClick={refresh}
+        >
+          <RefreshCw className="size-3.5" />
+        </button>
       </div>
       {/* 路径面包屑 + 导航按钮 */}
-      <div className="flex items-center gap-1 border-b border-line/40 px-2.5 py-1.5">
+      <div className="flex items-center gap-1 border-b border-line/40 bg-panel/25 px-2.5 py-1.5">
         {isLocal && (
           <>
             <button
-              className={`grid size-7 shrink-0 place-items-center rounded-lg bg-input/70 transition hover:bg-raised hover:text-txt1 ${path === DRIVES_PATH ? "text-accent" : "text-txt2"}`}
+              type="button"
+              className={`grid size-7 shrink-0 place-items-center rounded-lg border border-line/50 bg-input/70 transition hover:bg-raised hover:text-txt1 ${
+                path === DRIVES_PATH ? "border-accent/40 text-accent" : "text-txt2"
+              }`}
               title="此电脑（列出所有磁盘）"
               onClick={() => onPathChange(DRIVES_PATH)}
             >
               <HardDrive className="size-3.5" />
             </button>
             <button
-              className="grid size-7 shrink-0 place-items-center rounded-lg bg-input/70 text-txt2 transition hover:bg-raised hover:text-txt1"
+              type="button"
+              className="grid size-7 shrink-0 place-items-center rounded-lg border border-line/50 bg-input/70 text-txt2 transition hover:bg-raised hover:text-txt1"
               title="主目录"
               onClick={() => onPathChange("")}
             >
@@ -4594,9 +4789,9 @@ function FilePanel({
             </button>
           </>
         )}
-        {/* 上级目录：local / SFTP / FTP 共用；local 在“此电脑”、SFTP 在根目录 `/` 时禁用 */}
         <button
-          className="grid size-7 shrink-0 place-items-center rounded-lg bg-input/70 text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
+          type="button"
+          className="grid size-7 shrink-0 place-items-center rounded-lg border border-line/50 bg-input/70 text-txt2 transition hover:bg-raised hover:text-txt1 disabled:opacity-40"
           title={fileView === "tree" ? "目录树模式下请点击节点展开/折叠" : "上级目录"}
           disabled={
             fileView === "tree" ||
@@ -4610,82 +4805,255 @@ function FilePanel({
         >
           <ArrowUp className="size-3.5" />
         </button>
-        <div className="flex h-7 min-w-0 flex-1 items-center overflow-hidden rounded-lg border border-line/60 bg-input/70 px-2 font-mono text-2xs text-txt2">
-          {fileView === "tree"
-            ? treeTargetDir || (isLocal ? DRIVES_PATH : "/")
-            : isLocal
-              ? path === DRIVES_PATH
-                ? "此电脑"
-                : path || "主目录"
-              : isFtp
-                ? path || "/"
-                : isSmb
+        {(() => {
+          const rawShown =
+            fileView === "tree"
+              ? treeTargetDir || (isLocal ? DRIVES_PATH : "/")
+              : isLocal
+                ? path
+                : isFtp || isSmb
                   ? path || "/"
                   : cwd !== "~"
                     ? cwd
-                    : path}
+                    : path;
+          const shownLabel = displayPath(rawShown);
+          // 平铺视图下提供可点击路径面包屑，点击任意祖先目录直接跳转。
+          const crumbs: { label: string; target: string }[] = [];
+          if (fileView === "flat" && rawShown && rawShown !== DRIVES_PATH) {
+            if (isLocal) {
+              const norm = rawShown.replace(/\//g, "\\").replace(/\\+$/, "");
+              const parts = norm.split("\\").filter(Boolean);
+              parts.forEach((seg, idx) => {
+                const target =
+                  idx === 0 && /^[A-Za-z]:$/.test(seg)
+                    ? `${seg}\\`
+                    : parts.slice(0, idx + 1).join("\\");
+                crumbs.push({ label: seg, target });
+              });
+            } else {
+              crumbs.push({ label: "/", target: isSmb ? "" : "/" });
+              const parts = rawShown.split("/").filter(Boolean);
+              parts.forEach((seg, idx) => {
+                const target = isSmb
+                  ? parts.slice(0, idx + 1).join("/")
+                  : `/${parts.slice(0, idx + 1).join("/")}`;
+                crumbs.push({ label: seg, target });
+              });
+            }
+          }
+          const startEditPath = () => {
+            if (fileView !== "flat") return;
+            setPathDraft(rawShown === DRIVES_PATH ? "" : rawShown || (isSmb ? "" : "/"));
+            setPathEditing(true);
+          };
+          const commitEditPath = () => {
+            setPathEditing(false);
+            const next = pathDraft.trim();
+            if (!next && isLocal) {
+              onPathChange("");
+              return;
+            }
+            if (!next && isSmb) {
+              enterDir("");
+              return;
+            }
+            if (next) enterDir(next);
+          };
+          return pathEditing && fileView === "flat" ? (
+            <div className="flex h-7 min-w-0 flex-1 items-center gap-1 rounded-lg border border-accent/60 bg-input px-2 font-mono text-2xs">
+              <input
+                autoFocus
+                type="text"
+                value={pathDraft}
+                placeholder={isLocal ? "输入本地路径后回车…" : "输入远端路径后回车…"}
+                onChange={(ev) => setPathDraft(ev.target.value)}
+                onBlur={() => setPathEditing(false)}
+                onKeyDown={(ev) => {
+                  if (ev.key === "Enter") {
+                    ev.preventDefault();
+                    commitEditPath();
+                  } else if (ev.key === "Escape") {
+                    ev.preventDefault();
+                    setPathEditing(false);
+                  }
+                }}
+                className="min-w-0 flex-1 bg-transparent text-txt1 placeholder:text-txt3/70 focus:outline-none"
+              />
+            </div>
+          ) : (
+            <div
+              className="group/path flex h-7 min-w-0 flex-1 items-center gap-0.5 overflow-hidden rounded-lg border border-line/60 bg-input/75 px-2 font-mono text-2xs text-txt2"
+              title={
+                fileView === "flat"
+                  ? `${shownLabel}（双击可手动输入路径跳转）`
+                  : shownLabel
+              }
+              onDoubleClick={startEditPath}
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {crumbs.length > 0 ? (
+                  crumbs.map((c, idx) => (
+                    <span key={`${c.target}-${idx}`} className="inline-flex shrink-0 items-center">
+                      {idx > 0 && c.label !== "/" && (
+                        <span className="px-0.5 text-txt3/60">
+                          {isLocal ? "\\" : "/"}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className={`rounded px-1 py-0.5 transition hover:bg-raised hover:text-accent ${
+                          idx === crumbs.length - 1 ? "font-medium text-txt1" : "text-txt2"
+                        }`}
+                        onClick={() => enterDir(c.target)}
+                      >
+                        {c.label}
+                      </button>
+                    </span>
+                  ))
+                ) : (
+                  <span className="truncate">{shownLabel}</span>
+                )}
+              </div>
+              {fileView === "flat" && (
+                <button
+                  type="button"
+                  className="grid size-5 shrink-0 place-items-center rounded text-txt3 opacity-0 transition hover:bg-raised hover:text-accent group-hover/path:opacity-100"
+                  title="手动输入路径跳转"
+                  onClick={startEditPath}
+                >
+                  <Pencil className="size-3" />
+                </button>
+              )}
+              <button
+                type="button"
+                className="grid size-5 shrink-0 place-items-center rounded text-txt3 opacity-0 transition hover:bg-raised hover:text-accent group-hover/path:opacity-100"
+                title="复制当前路径"
+                onClick={() => {
+                  const text = rawShown === DRIVES_PATH ? "" : rawShown || "/";
+                  if (!text) return;
+                  void copyText(text, "路径");
+                }}
+              >
+                <Copy className="size-3" />
+              </button>
+            </div>
+          );
+        })()}
+      </div>
+      {/* 过滤搜索 + 排序 + 目录树全部折叠 */}
+      <div className="flex items-center gap-1 border-b border-line/35 px-2.5 py-1">
+        <div className="flex h-6.5 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-line/50 bg-input/60 px-2 transition focus-within:border-accent/50 focus-within:bg-input">
+          <Search className="size-3 shrink-0 text-txt3" />
+          <input
+            type="text"
+            value={filterQuery}
+            onChange={(ev) => setFilterQuery(ev.target.value)}
+            placeholder={fileView === "tree" ? "过滤已加载节点…" : "过滤当前目录…"}
+            className="min-w-0 flex-1 bg-transparent text-2xs text-txt1 placeholder:text-txt3/75 focus:outline-none"
+          />
+          {filterQuery && (
+            <button
+              type="button"
+              className="grid size-4 shrink-0 place-items-center rounded text-txt3 hover:text-txt1"
+              title="清除过滤"
+              onClick={() => setFilterQuery("")}
+            >
+              <X className="size-3" />
+            </button>
+          )}
         </div>
+        <button
+          type="button"
+          className="inline-flex h-6.5 shrink-0 items-center gap-1 rounded-lg border border-line/50 bg-input/60 px-1.5 text-2xs text-txt2 transition hover:bg-raised hover:text-txt1"
+          title={`当前排序：${sortKey === "name" ? "按名称" : "按大小"}（${sortDir === "asc" ? "升序" : "降序"}），点击切换`}
+          onClick={() => {
+            if (sortKey === "name" && sortDir === "asc") {
+              setSortDir("desc");
+            } else if (sortKey === "name" && sortDir === "desc") {
+              setSortKey("size");
+              setSortDir("desc");
+            } else if (sortKey === "size" && sortDir === "desc") {
+              setSortDir("asc");
+            } else {
+              setSortKey("name");
+              setSortDir("asc");
+            }
+          }}
+        >
+          {sortKey === "name" ? (
+            <ArrowDownAZ className="size-3 text-accent" />
+          ) : (
+            <ArrowUpDown className="size-3 text-accent" />
+          )}
+          <span>{sortKey === "name" ? "名" : "大"}</span>
+        </button>
+        <button
+          type="button"
+          className={`grid size-6.5 shrink-0 place-items-center rounded-lg border border-line/50 bg-input/60 transition hover:bg-raised hover:text-txt1 ${
+            showHidden ? "text-txt2" : "border-accent/40 text-accent"
+          }`}
+          title={showHidden ? "当前显示隐藏文件（.开头），点击隐藏" : "已隐藏 . 开头文件，点击显示"}
+          onClick={() => setShowHidden((v) => !v)}
+        >
+          {showHidden ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
+        </button>
+        {fileView === "tree" && (
+          <button
+            type="button"
+            className="grid size-6.5 shrink-0 place-items-center rounded-lg border border-line/50 bg-input/60 text-txt2 transition hover:bg-raised hover:text-txt1"
+            title="折叠全部子目录"
+            onClick={() => setTreeCollapseToken((n) => n + 1)}
+          >
+            <ChevronsDownUp className="size-3.5" />
+          </button>
+        )}
       </div>
       {fileView === "flat" ? (
       <div className="min-h-0 flex-1 overflow-y-auto py-1">
         {displayed.length === 0 ? (
-          <div className="grid h-32 place-items-center px-4 text-center text-2xs text-txt3">
-            {isLocal ? "目录为空或不可读" : isSmb ? "目录为空" : status || "目录为空"}
+          <div className="flex h-36 flex-col items-center justify-center gap-1.5 px-4 text-center text-2xs text-txt3">
+            <FolderOpen className="size-6 text-txt3/40" />
+            <span>
+              {filterQuery.trim()
+                ? `未找到包含 “${filterQuery.trim()}” 的文件`
+                : isLocal
+                  ? "目录为空或不可读"
+                  : isSmb
+                    ? "目录为空"
+                    : status || "目录为空"}
+            </span>
           </div>
         ) : (
-          displayed.map((e) => (
-            <div
-              key={e.name}
-              data-file-row="1"
-              draggable
-              className={`group flex h-[var(--dens-file-row)] items-center gap-2 px-3 transition-colors hover:bg-raised/60 ${
-                dragName === e.name ? "opacity-40" : ""
-              }`}
-              title={`${fileTypeLabel(e.name, e.isDir)} · ${e.isDir ? "双击进入目录" : "双击在内置编辑器打开"}${isLocal ? "" : " · 拖出下载"}`}
-              onDragStart={(ev) => {
-                setDragName(e.name);
-                ev.dataTransfer.effectAllowed = "copy";
-                if (isLocal) {
-                  // 本地面板行：携带真实本地路径，拖入远端面板可免弹框直接上传。
-                  const localPath =
-                    (e as FileItem & { path?: string }).path || currentPath(e.name);
-                  const payload: LocalDragPayload = {
-                    sid,
-                    name: e.name,
-                    path: localPath,
-                    isDir: e.isDir,
-                  };
-                  ev.dataTransfer.setData(LOCAL_DRAG_MIME, JSON.stringify(payload));
-                } else {
-                  // 远端 / FTP / SMB 面板行：拖出到终端/本地面板触发下载。
-                  const payload: RemoteDragPayload = {
-                    sid,
-                    name: e.name,
-                    path: currentPath(e.name),
-                    mode: isSmb ? "smb" : isFtp ? "ftp" : "sftp",
-                    isDir: e.isDir,
-                  };
-                  ev.dataTransfer.setData(REMOTE_DRAG_MIME, JSON.stringify(payload));
-                }
-              }}
-              onDragEnd={() => setDragName(null)}
-              onDoubleClick={() => openEntry(e)}
-              onContextMenu={(ev) => {
-                ev.preventDefault();
-                setCtx({
-                  x: ev.clientX,
-                  y: ev.clientY,
-                  entry: e,
-                  targetPath:
-                    (e as FileItem & { path?: string }).path || currentPath(e.name),
-                  targetIsDir: e.isDir,
-                  parentDir: path,
-                });
-              }}
-            >
-              <button
-                className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          displayed.map((e) => {
+            const isSelected = selectedFlatName === e.name;
+            const entryTargetPath =
+              (e as FileItem & { path?: string }).path || currentPath(e.name);
+            const openRowMenu = (ev: React.MouseEvent) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setSelectedFlatName(e.name);
+              setCtx({
+                x: ev.clientX,
+                y: ev.clientY,
+                entry: e,
+                targetPath: entryTargetPath,
+                targetIsDir: e.isDir,
+                parentDir: path,
+              });
+            };
+            return (
+              <div
+                key={e.name}
+                data-file-row="1"
+                draggable
+                className={`group mx-1 flex h-[var(--dens-file-row)] items-center gap-2 rounded-md px-2 transition-colors select-none ${
+                  isSelected
+                    ? "bg-accentdim/75 text-accent ring-1 ring-inset ring-accent/25"
+                    : "hover:bg-raised/65"
+                } ${dragName === e.name ? "opacity-40" : ""}`}
+                title={`${fileTypeLabel(e.name, e.isDir)} · ${e.isDir ? "单击进入目录" : "双击在内置编辑器打开"}${isLocal ? "" : " · 拖出下载"}`}
                 onClick={() => {
+                  setSelectedFlatName(e.name);
                   if (!e.isDir) return;
                   if (isLocal) {
                     const child = (e as FileItem & { path?: string }).path || e.name;
@@ -4705,60 +5073,108 @@ function FilePanel({
                     void api.listDir(sid, next);
                   }
                 }}
-              >
-                <FileTypeIcon name={e.name} isDir={e.isDir} />
-                <span
-                  className={`truncate text-xs ${e.isDir ? "text-txt1" : "text-txt2"}`}
-                >
-                  {e.name}
-                </span>
-              </button>
-              {!e.isDir && e.size > 0 && (
-                <span className="font-mono text-2xs text-txt3">
-                  {e.size > 1048576
-                    ? `${(e.size / 1048576).toFixed(1)}M`
-                    : e.size > 1024
-                      ? `${(e.size / 1024).toFixed(0)}K`
-                      : `${e.size}B`}
-                </span>
-              )}
-              {(() => {
-                const t = activeTaskFor(e.name);
-                if (!t) return null;
-                const pct = transferPercent(t.done, t.total);
-                return (
-                  <span
-                    className="flex shrink-0 items-center gap-1 font-mono text-2xs text-accent"
-                    title={summarizeTransfer(t)}
-                  >
-                    <span className="h-1 w-10 overflow-hidden rounded-full bg-line/60">
-                      <span
-                        className="block h-full rounded-full bg-accent"
-                        style={{ width: `${pct}%` }}
-                      />
-                    </span>
-                    {pct}%
-                  </span>
-                );
-              })()}
-              {!isLocal && !e.isDir && (
-                <button
-                  className="hidden text-txt3 hover:text-accent group-hover:block disabled:opacity-40"
-                  title={
-                    isFtp
-                      ? "下载到本地（流式写入；同名文件可断点续传）"
-                      : isSmb
-                        ? "下载到本地（分块流式写入，无大小上限）"
-                        : "下载到…"
+                onDragStart={(ev) => {
+                  setDragName(e.name);
+                  ev.dataTransfer.effectAllowed = "copy";
+                  if (isLocal) {
+                    const localPath = entryTargetPath;
+                    const payload: LocalDragPayload = {
+                      sid,
+                      name: e.name,
+                      path: localPath,
+                      isDir: e.isDir,
+                    };
+                    ev.dataTransfer.setData(LOCAL_DRAG_MIME, JSON.stringify(payload));
+                  } else {
+                    const payload: RemoteDragPayload = {
+                      sid,
+                      name: e.name,
+                      path: currentPath(e.name),
+                      mode: isSmb ? "smb" : isFtp ? "ftp" : "sftp",
+                      isDir: e.isDir,
+                    };
+                    ev.dataTransfer.setData(REMOTE_DRAG_MIME, JSON.stringify(payload));
                   }
-                  disabled={busy}
-                  onClick={() => void download(e.name)}
-                >
-                  {busy ? <Loader2 className="size-3.5 animate-spin" /> : <BrandIcon name="download" className="size-3.5" />}
-                </button>
-              )}
-            </div>
-          ))
+                }}
+                onDragEnd={() => setDragName(null)}
+                onDoubleClick={() => openEntry(e)}
+                onContextMenu={openRowMenu}
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-2 text-left">
+                  <FileTypeIcon name={e.name} isDir={e.isDir} />
+                  <span
+                    className={`truncate text-xs ${
+                      isSelected
+                        ? "font-medium text-accent"
+                        : e.isDir
+                          ? "font-medium text-txt1"
+                          : "text-txt2"
+                    }`}
+                  >
+                    {e.name}
+                  </span>
+                </div>
+                {!e.isDir && e.size > 0 && (
+                  <span className="shrink-0 font-mono text-2xs tabular-nums text-txt3 group-hover:hidden">
+                    {fmtFileSize(e.size)}
+                  </span>
+                )}
+                {(() => {
+                  const t = activeTaskFor(e.name);
+                  if (!t) return null;
+                  const pct = transferPercent(t.done, t.total);
+                  return (
+                    <span
+                      className="flex shrink-0 items-center gap-1 font-mono text-2xs text-accent"
+                      title={summarizeTransfer(t)}
+                    >
+                      <span className="h-1 w-10 overflow-hidden rounded-full bg-line/60">
+                        <span
+                          className="block h-full rounded-full bg-accent"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </span>
+                      {pct}%
+                    </span>
+                  );
+                })()}
+                <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+                  {!isLocal && !e.isDir && (
+                    <button
+                      type="button"
+                      className="grid size-5 place-items-center rounded text-txt3 transition-colors hover:bg-panel/80 hover:text-accent disabled:opacity-40"
+                      title={
+                        isFtp
+                          ? "下载到本地（流式写入；同名文件可断点续传）"
+                          : isSmb
+                            ? "下载到本地（分块流式写入，无大小上限）"
+                            : "下载到本地"
+                      }
+                      disabled={busy}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        void download(e.name);
+                      }}
+                    >
+                      {busy ? (
+                        <Loader2 className="size-3 animate-spin" />
+                      ) : (
+                        <Download className="size-3" />
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="grid size-5 place-items-center rounded text-txt3 transition-colors hover:bg-panel/80 hover:text-txt1"
+                    title="更多操作（右键菜单）"
+                    onClick={openRowMenu}
+                  >
+                    <MoreHorizontal className="size-3" />
+                  </button>
+                </div>
+              </div>
+            );
+          })
         )}
       </div>
       ) : (
@@ -4767,7 +5183,13 @@ function FilePanel({
           mode={mode}
           rootPath={isLocal ? DRIVES_PATH : isFtp ? "" : "/"}
           refreshToken={treeRefreshToken}
+          collapseToken={treeCollapseToken}
+          filterQuery={filterQuery}
+          showHidden={showHidden}
+          sortKey={sortKey}
+          sortDir={sortDir}
           onOpen={(node) => openEntry(node, node.fullPath)}
+          onDownload={(node) => void download(node.name, node.fullPath)}
           onContextMenu={(ev, node, parentPath) => {
             ev.preventDefault();
             const targetPath = node ? node.fullPath || parentPath : parentPath;
@@ -4785,7 +5207,16 @@ function FilePanel({
               parentDir,
             });
           }}
-          onSelectionChange={(node, targetDir) => setTreeTargetDir(targetDir)}
+          onSelectionChange={(node, targetDir) => {
+            setTreeTargetDir(targetDir);
+            setSelectedTreeItem({
+              name: node.name,
+              path: node.fullPath,
+              isDir: node.isDir,
+              size: node.size,
+              isRoot: node.depth === 0,
+            });
+          }}
           onDragPayload={(node) => {
             if (isLocal) {
               const payload: LocalDragPayload = {
@@ -4810,24 +5241,123 @@ function FilePanel({
         />
       )}
       <div
-        className={`h-7 shrink-0 truncate border-t border-line/60 px-3 font-mono text-2xs leading-7 ${notice ? "text-danger" : isSftp && sftpKind === 1 ? "text-ok" : "text-txt3"}`}
+        className={`flex h-7 shrink-0 items-center justify-between gap-2 border-t border-line/60 bg-panel/30 px-3 font-mono text-2xs ${notice ? "text-danger" : isSftp && sftpKind === 1 ? "text-ok" : "text-txt3"}`}
         title={isSftp && status ? status : undefined}
       >
-        {notice || (isSftp && sftpKind === 1
-          ? "SUDO ✓ · 文件操作以 root 权限执行"
-          : fileView === "tree"
-            ? `目录树 · ${treeNodeCount} 项`
-            : displayed.length > 0
-              ? `${displayed.length} 项`
-              : "")}
+        <span className="min-w-0 flex-1 truncate">
+          {notice || (isSftp && sftpKind === 1
+            ? "SUDO ✓ · 文件操作以 root 权限执行"
+            : fileView === "tree"
+              ? `目录树 · ${treeNodeCount} 项`
+              : filterQuery.trim()
+                ? `匹配 ${displayed.length} / ${rawDisplayed.length} 项`
+                : rawDisplayed.length > 0
+                  ? `${rawDisplayed.length} 项`
+                  : "")}
+        </span>
+        {!notice && (
+          <span className="shrink-0 text-txt3/70">
+            {isLocal ? "拖入复制" : "拖入上传 · 拖出下载"}
+          </span>
+        )}
       </div>
       {ctx && (
         <ContextMenu
           x={ctx.x}
           y={ctx.y}
+          header={menuHeader}
           onClose={() => setCtx(null)}
           items={menuItems}
         />
+      )}
+      {propsTarget && (
+        <div
+          className="fixed inset-0 z-[70] grid place-items-center jsh-overlay"
+          onMouseDown={() => setPropsTarget(null)}
+        >
+          <div
+            className="animate-jsh-pop w-96 max-w-[92vw] rounded-2xl border border-linehi/70 bg-panel/95 p-4 shadow-2xl backdrop-blur"
+            onMouseDown={(ev) => ev.stopPropagation()}
+          >
+            <div className="flex items-center gap-2.5 pb-3 border-b border-line/60">
+              <span className="grid size-8 shrink-0 place-items-center rounded-xl bg-raised">
+                <FileTypeIcon
+                  name={propsTarget.name}
+                  isDir={propsTarget.isDir}
+                  className="size-4"
+                />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-semibold text-txt1" title={propsTarget.name}>
+                  {propsTarget.name}
+                </div>
+                <div className="text-2xs text-txt3">
+                  {propsTarget.isDir ? "文件夹" : fileTypeLabel(propsTarget.name, false)}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="grid size-7 place-items-center rounded-lg text-txt3 transition hover:bg-raised hover:text-txt1"
+                onClick={() => setPropsTarget(null)}
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
+            <div className="space-y-2.5 py-3 text-xs">
+              <div className="flex items-start justify-between gap-3">
+                <span className="shrink-0 text-txt3">文件名</span>
+                <span className="min-w-0 break-all text-right font-mono text-txt1">
+                  {propsTarget.name}
+                </span>
+              </div>
+              <div className="flex items-start justify-between gap-3">
+                <span className="shrink-0 text-txt3">完整路径</span>
+                <span className="min-w-0 break-all text-right font-mono text-txt2">
+                  {displayPath(propsTarget.path)}
+                </span>
+              </div>
+              {!propsTarget.isDir && (
+                <div className="flex items-center justify-between gap-3">
+                  <span className="shrink-0 text-txt3">大小</span>
+                  <span className="font-mono tabular-nums text-txt1">
+                    {fmtFileSize(propsTarget.size)} ({propsTarget.size.toLocaleString()} 字节)
+                  </span>
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-3">
+                <span className="shrink-0 text-txt3">协议</span>
+                <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-2xs text-txt2">
+                  {isLocal ? "本地文件系统" : isFtp ? "FTP" : isSmb ? "SMB" : "SFTP"}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-line/60">
+              <button
+                type="button"
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-line bg-raised px-2.5 text-xs text-txt1 transition hover:border-linehi"
+                onClick={() => void copyText(propsTarget.name, "文件名")}
+              >
+                <FileText className="size-3" />
+                复制文件名
+              </button>
+              <button
+                type="button"
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-line bg-raised px-2.5 text-xs text-txt1 transition hover:border-linehi"
+                onClick={() => void copyText(propsTarget.path, "路径")}
+              >
+                <Copy className="size-3" />
+                复制路径
+              </button>
+              <button
+                type="button"
+                className="h-7 rounded-md bg-accent px-3 text-xs font-semibold text-onaccent"
+                onClick={() => setPropsTarget(null)}
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {ramConfirm && (
         <div className="fixed inset-0 z-[70] grid place-items-center jsh-overlay">
@@ -4881,8 +5411,8 @@ function FilePanel({
         <div className="fixed inset-0 z-[70] grid place-items-center jsh-overlay">
           <div className="animate-jsh-pop w-80 rounded-2xl border border-linehi/60 bg-panel/95 p-4 shadow-2xl backdrop-blur">
             <div className="pb-1 text-sm font-semibold">新建目录</div>
-            <div className="truncate pb-2 font-mono text-2xs text-txt3" title={mkdirDir}>
-              目标：{mkdirDir || "/"}
+            <div className="truncate pb-2 font-mono text-2xs text-txt3" title={displayPath(mkdirDir)}>
+              目标：{displayPath(mkdirDir)}
             </div>
             <input
               autoFocus
@@ -4910,8 +5440,8 @@ function FilePanel({
         <div className="fixed inset-0 z-[70] grid place-items-center jsh-overlay">
           <div className="animate-jsh-pop w-80 rounded-2xl border border-linehi/60 bg-panel/95 p-4 shadow-2xl backdrop-blur">
             <div className="pb-1 text-sm font-semibold">新建文件</div>
-            <div className="truncate pb-2 font-mono text-2xs text-txt3" title={newFileDir}>
-              目标：{newFileDir || "/"}
+            <div className="truncate pb-2 font-mono text-2xs text-txt3" title={displayPath(newFileDir)}>
+              目标：{displayPath(newFileDir)}
             </div>
             <input
               autoFocus

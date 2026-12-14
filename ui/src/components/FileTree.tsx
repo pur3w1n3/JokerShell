@@ -6,7 +6,15 @@ import {
   type DragEvent,
   type MouseEvent,
 } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Loader2 } from "lucide-react";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  Loader2,
+  MoreHorizontal,
+  RotateCw,
+} from "lucide-react";
 import { FileTypeIcon } from "../lib/fileIcon";
 import { resolveTreeTarget } from "../lib/filePath";
 import { api, onEvent } from "../lib/bridge";
@@ -51,7 +59,17 @@ type FileTreeProps = {
   rootPath: string;
   /** 变更后强制重新加载所有已展开节点（文件操作刷新用）。 */
   refreshToken: number;
+  /** 递增时折叠所有已展开子目录（仅保留根节点展开）。 */
+  collapseToken?: number;
+  /** 搜索过滤关键词（不区分大小写，匹配已加载节点并保留祖先路径）。 */
+  filterQuery?: string;
+  /** 是否显示以 `.` 开头的隐藏文件/目录（默认 true）。 */
+  showHidden?: boolean;
+  /** 排序维度：目录始终置顶。 */
+  sortKey?: "name" | "size";
+  sortDir?: "asc" | "desc";
   onOpen: (node: FileNode) => void;
+  onDownload?: (node: FileNode) => void;
   onContextMenu: (
     ev: MouseEvent,
     node: FileNode | null,
@@ -80,9 +98,30 @@ function joinPosix(parent: string, name: string) {
 }
 
 function fmtSize(size: number) {
-  if (size > 1048576) return `${(size / 1048576).toFixed(1)}M`;
-  if (size > 1024) return `${(size / 1024).toFixed(0)}K`;
+  if (size >= 1073741824) return `${(size / 1073741824).toFixed(1)}G`;
+  if (size >= 1048576) return `${(size / 1048576).toFixed(1)}M`;
+  if (size >= 1024) return `${(size / 1024).toFixed(0)}K`;
   return `${size}B`;
+}
+
+function sortNodes(
+  nodes: FileNode[],
+  sortKey: "name" | "size",
+  sortDir: "asc" | "desc",
+): FileNode[] {
+  const factor = sortDir === "asc" ? 1 : -1;
+  return [...nodes].sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+    if (sortKey === "size" && !a.isDir && !b.isDir && a.size !== b.size) {
+      return (a.size - b.size) * factor;
+    }
+    return (
+      a.name.localeCompare(b.name, undefined, {
+        numeric: true,
+        sensitivity: "base",
+      }) * factor
+    );
+  });
 }
 
 type SftpJob = {
@@ -99,7 +138,13 @@ export default function FileTree({
   mode,
   rootPath,
   refreshToken,
+  collapseToken = 0,
+  filterQuery = "",
+  showHidden = true,
+  sortKey = "name",
+  sortDir = "asc",
   onOpen,
+  onDownload,
   onContextMenu,
   onDragPayload,
   onNodeCount,
@@ -461,6 +506,17 @@ export default function FileTree({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshToken]);
 
+  // 全部折叠：仅保留根节点展开。
+  const firstCollapseRef = useRef(true);
+  useEffect(() => {
+    if (firstCollapseRef.current) {
+      firstCollapseRef.current = false;
+      return;
+    }
+    setExpandedBoth(new Set([rootPath]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collapseToken]);
+
   /** 节点操作目标：根节点用真实 cwd（FTP），其余目录用自身、文件用父目录。 */
   const targetForNode = (node: FileNode) => {
     if (node.key !== rootPath) return resolveTreeTarget(node);
@@ -481,54 +537,101 @@ export default function FileTree({
     }
   };
 
+  const normalizedQuery = filterQuery.trim().toLowerCase();
+  const nodeMatchesTree = (node: FileNode): boolean => {
+    if (node.key === rootPath) return true;
+    if (!showHidden && node.name.startsWith(".")) return false;
+    if (!normalizedQuery) return true;
+    if (node.name.toLowerCase().includes(normalizedQuery)) return true;
+    const kids = childrenRef.current.get(node.key);
+    if (!kids) return false;
+    return kids.some(nodeMatchesTree);
+  };
+
+  const openMenuForNode = (ev: MouseEvent, node: FileNode) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const isRoot = node.key === rootPath;
+    // 根节点（尤其 FTP）用真实 cwd 作为父路径，且传 null 避免对虚拟根提供重命名/删除。
+    const p = isRoot
+      ? mode === "ftp"
+        ? rootCwdRef.current || ""
+        : mode === "smb"
+          ? ""
+          : rootPath
+      : node.parentPath;
+    selectNode(node, targetForNode(node));
+    onContextMenu(ev, isRoot ? null : node, p);
+  };
+
   const renderNode = (node: FileNode) => {
+    if (!nodeMatchesTree(node)) return null;
+    const isRoot = node.key === rootPath;
     const isExpanded = expanded.has(node.key);
     const isLoading = loadingRef.current.has(node.key);
     const err = errorsRef.current.get(node.key);
-    const kids = childrenRef.current.get(node.key);
+    const rawKids = childrenRef.current.get(node.key);
+    const kids = rawKids ? sortNodes(rawKids, sortKey, sortDir) : undefined;
+    const visibleKids = kids ? kids.filter(nodeMatchesTree) : undefined;
     const canExpand = node.isDir && node.depth < MAX_DEPTH;
+    const isSelected = selectedKey === node.key;
+    const indentPx = 8 + node.depth * 14;
+
     return (
       <div key={node.key}>
         <div
           data-file-row="1"
-          draggable
-          className={`group flex h-[var(--dens-file-row)] items-center gap-1 pr-2 transition-colors ${
-            selectedKey === node.key
-              ? "bg-accentdim/60 text-accent"
-              : "hover:bg-raised/60"
+          draggable={!isRoot}
+          className={`group relative mx-1 flex h-[var(--dens-file-row)] items-center gap-1 rounded-md pr-1.5 transition-colors select-none ${
+            isSelected
+              ? "bg-accentdim/75 text-accent ring-1 ring-inset ring-accent/25"
+              : "hover:bg-raised/65"
           } ${dragKey === node.key ? "opacity-40" : ""}`}
-          style={{ paddingLeft: 10 + node.depth * 14 }}
+          style={{ paddingLeft: indentPx }}
           title={`${node.name}${node.isDir ? " · 点击展开/折叠" : " · 双击在内置编辑器打开"}`}
-          onClick={() => selectNode(node, targetForNode(node))}
+          onClick={() => {
+            selectNode(node, targetForNode(node));
+            if (node.isDir) toggle(node);
+          }}
           onDragStart={(ev: DragEvent<HTMLDivElement>) => {
+            if (isRoot) {
+              ev.preventDefault();
+              return;
+            }
             setDragKey(node.key);
             ev.dataTransfer.effectAllowed = "copy";
             const d = onDragPayload(node);
             if (d) ev.dataTransfer.setData(d.mime, d.data);
           }}
           onDragEnd={() => setDragKey(null)}
-          onDoubleClick={() => onOpen(node)}
-          onContextMenu={(ev: MouseEvent) => {
-            ev.preventDefault();
-            // 根节点（尤其 FTP）用真实 cwd 作为父路径，保证"新建目录"落在正确位置。
-            const p =
-              node.key === rootPath
-                ? mode === "ftp"
-                  ? rootCwdRef.current || ""
-                  : mode === "smb"
-                    ? ""
-                    : rootPath
-                : node.parentPath;
-            selectNode(node, targetForNode(node));
-            onContextMenu(ev, node, p);
+          onDoubleClick={(ev) => {
+            ev.stopPropagation();
+            if (!node.isDir) onOpen(node);
           }}
+          onContextMenu={(ev: MouseEvent) => openMenuForNode(ev, node)}
         >
+          {/* 垂直层级缩进引导线 */}
+          {node.depth > 0 &&
+            Array.from({ length: node.depth }, (_, level) => (
+              <span
+                key={level}
+                aria-hidden="true"
+                className="pointer-events-none absolute top-0 bottom-0 w-px bg-line/45"
+                style={{ left: 15 + level * 14 }}
+              />
+            ))}
           <button
-            className="grid size-4 shrink-0 place-items-center text-txt3"
-            onClick={() => toggle(node)}
+            type="button"
+            tabIndex={-1}
+            className="grid size-4 shrink-0 place-items-center rounded text-txt3 transition-colors hover:text-txt1"
+            onClick={(ev) => {
+              ev.stopPropagation();
+              selectNode(node, targetForNode(node));
+              toggle(node);
+            }}
           >
             {isLoading ? (
-              <Loader2 className="size-3 animate-spin" />
+              <Loader2 className="size-3 animate-spin text-accent" />
             ) : err ? (
               <AlertTriangle className="size-3 text-danger" />
             ) : canExpand ? (
@@ -539,31 +642,94 @@ export default function FileTree({
               )
             ) : null}
           </button>
-          <button
-            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-            onClick={() => toggle(node)}
-          >
-            <FileTypeIcon name={node.name} isDir={node.isDir} />
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
+            <FileTypeIcon
+              name={node.name}
+              isDir={node.isDir}
+              open={isExpanded}
+              className="size-3.5 shrink-0"
+            />
             <span
               className={`truncate text-xs ${
-                node.isDir ? "text-txt1" : "text-txt2"
+                isSelected
+                  ? "font-medium text-accent"
+                  : node.isDir
+                    ? "font-medium text-txt1"
+                    : "text-txt2"
               }`}
             >
               {node.name}
             </span>
-            {err && (
-              <span className="shrink-0 text-2xs text-danger" title={err}>
-                !
-              </span>
-            )}
-          </button>
+          </div>
           {!node.isDir && node.size > 0 && (
-            <span className="shrink-0 font-mono text-2xs text-txt3">
+            <span className="shrink-0 font-mono text-2xs tabular-nums text-txt3 group-hover:hidden">
               {fmtSize(node.size)}
             </span>
           )}
+          {/* 悬停快捷操作：下载 / 更多菜单 */}
+          <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+            {mode !== "local" && !node.isDir && onDownload && (
+              <button
+                type="button"
+                className="grid size-5 place-items-center rounded text-txt3 transition-colors hover:bg-panel/80 hover:text-accent"
+                title="下载到本地"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onDownload(node);
+                }}
+              >
+                <Download className="size-3" />
+              </button>
+            )}
+            <button
+              type="button"
+              className="grid size-5 place-items-center rounded text-txt3 transition-colors hover:bg-panel/80 hover:text-txt1"
+              title="更多操作（右键菜单）"
+              onClick={(ev) => openMenuForNode(ev, node)}
+            >
+              <MoreHorizontal className="size-3" />
+            </button>
+          </div>
         </div>
-        {isExpanded && kids && kids.map(renderNode)}
+        {isExpanded && err && !isLoading && (
+          <div
+            className="mx-1 flex items-center gap-1.5 py-1 pr-2 text-2xs text-danger/90"
+            style={{ paddingLeft: 26 + (node.depth + 1) * 14 }}
+          >
+            <span className="min-w-0 flex-1 truncate" title={err}>
+              加载失败：{err}
+            </span>
+            <button
+              type="button"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded bg-danger/12 px-1.5 py-0.5 text-2xs font-medium text-danger transition hover:bg-danger/20"
+              onClick={() => {
+                const effectivePath =
+                  isRoot && mode === "ftp" && rootCwdRef.current
+                    ? rootCwdRef.current
+                    : node.fullPath;
+                void loadChildren(
+                  node.key,
+                  effectivePath,
+                  node.depth,
+                  node.parentPath,
+                  true,
+                );
+              }}
+            >
+              <RotateCw className="size-2.5" />
+              重试
+            </button>
+          </div>
+        )}
+        {isExpanded && !err && !isLoading && visibleKids && visibleKids.length === 0 && (
+          <div
+            className="py-1 pr-2 text-2xs italic text-txt3/75 select-none"
+            style={{ paddingLeft: 26 + (node.depth + 1) * 14 }}
+          >
+            {normalizedQuery ? "无匹配项" : "空目录"}
+          </div>
+        )}
+        {isExpanded && visibleKids && visibleKids.map(renderNode)}
       </div>
     );
   };

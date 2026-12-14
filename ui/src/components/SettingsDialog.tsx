@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   Cog,
+  Copy,
   HardDrive,
   Keyboard,
   Loader2,
@@ -15,7 +16,9 @@ import {
   PlugZap,
   Plus,
   ScrollText,
+  Search,
   Send,
+  Server,
   ShieldCheck,
   Sparkles,
   Sun,
@@ -23,6 +26,7 @@ import {
   Trash2,
   Unplug,
   Wrench,
+  X,
 } from "lucide-react";
 import {
   api,
@@ -33,6 +37,7 @@ import {
   type McpServerInfo,
   type McpToolInfo,
   type KnownHostsImportResult,
+  type Profile,
   type VaultStatus,
 } from "../lib/bridge";
 import { DEFAULT_TERM_FONT, TERM_THEMES, getTermTheme } from "../lib/termThemes";
@@ -74,7 +79,7 @@ type Toast = (kind: "error" | "info", text: string) => void;
  * - `Tab` 仍接受旧 id（ai/mcp/terminal/appearance/logging/vault），
  *   App.tsx 与命令面板无需同步改动。
  */
-type Section = "interface" | "intelligence" | "security" | "about";
+type Section = "interface" | "session" | "intelligence" | "security" | "about";
 type SubId =
   | "appearance"
   | "terminal"
@@ -98,6 +103,7 @@ interface NavSub {
 interface NavSection {
   id: Section;
   name: string;
+  desc: string;
   icon: React.ComponentType<{ className?: string }>;
   children: NavSub[];
 }
@@ -105,22 +111,36 @@ interface NavSection {
 const NAV: NavSection[] = [
   {
     id: "interface",
-    name: "界面",
+    name: "外观与交互",
+    desc: "主题配色、界面缩放与全局快捷键",
     icon: Palette,
     children: [
       {
         id: "appearance",
-        name: "外观",
+        name: "外观与主题",
         keywords: ["主题", "强调色", "背景", "界面缩放", "界面字号", "密度", "配色"],
       },
       {
+        id: "shortcuts",
+        name: "快捷键",
+        keywords: ["键盘", "组合键", "hotkey", "快捷方式", "关闭", "托盘"],
+      },
+    ],
+  },
+  {
+    id: "session",
+    name: "终端与图形",
+    desc: "终端字体光标、剪贴板与 RDP/VNC 画面",
+    icon: TerminalIcon,
+    children: [
+      {
         id: "terminal",
-        name: "终端",
-        keywords: ["字体", "字号", "行高", "光标", "回滚", "配色", "xterm", "主题"],
+        name: "终端设置",
+        keywords: ["字体", "字号", "行高", "光标", "回滚", "配色", "xterm", "粘贴"],
       },
       {
         id: "graphics",
-        name: "图形",
+        name: "图形远程",
         keywords: [
           "分辨率",
           "帧率",
@@ -133,21 +153,17 @@ const NAV: NavSection[] = [
           "fps",
         ],
       },
-      {
-        id: "shortcuts",
-        name: "快捷键总览",
-        keywords: ["键盘", "组合键", "hotkey", "快捷方式"],
-      },
     ],
   },
   {
     id: "intelligence",
-    name: "智能",
+    name: "AI 与 MCP",
+    desc: "内置 AI 助手模型与外部 MCP 工具授权",
     icon: Sparkles,
     children: [
       {
         id: "ai",
-        name: "AI 配置",
+        name: "AI 助手",
         keywords: ["供应商", "模型", "端点", "key", "提示词", "访问控制"],
       },
       {
@@ -159,6 +175,9 @@ const NAV: NavSection[] = [
           "客户端",
           "服务端",
           "授权",
+          "ip",
+          "别名",
+          "连接",
           "claude",
           "cursor",
           "cline",
@@ -171,17 +190,13 @@ const NAV: NavSection[] = [
   {
     id: "security",
     name: "安全与数据",
+    desc: "凭证加密、主机指纹、操作审计与会话清理",
     icon: ShieldCheck,
     children: [
       {
         id: "vault",
         name: "凭证保险库",
         keywords: ["主口令", "密码", "加密", "keyring", "凭证"],
-      },
-      {
-        id: "audit",
-        name: "审计日志",
-        keywords: ["日志", "commands.log", "transfers.log", "记录", "留档"],
       },
       {
         id: "hostkeys",
@@ -197,25 +212,36 @@ const NAV: NavSection[] = [
         ],
       },
       {
+        id: "audit",
+        name: "审计日志",
+        keywords: ["日志", "commands.log", "transfers.log", "记录", "留档"],
+      },
+      {
         id: "cleanup",
-        name: "会话结束清理",
+        name: "会话清理",
         keywords: ["清理", "痕迹", "wtmp", "lastlog", "登录记录", "服务端"],
       },
     ],
   },
-  { id: "about", name: "关于", icon: Cog, children: [] },
+  {
+    id: "about",
+    name: "关于与更新",
+    desc: "版本信息、在线更新与组件说明",
+    icon: Cog,
+    children: [],
+  },
 ];
 
 const SECTION_OF: Record<SubId, Section> = {
   appearance: "interface",
-  terminal: "interface",
-  graphics: "interface",
   shortcuts: "interface",
+  terminal: "session",
+  graphics: "session",
   ai: "intelligence",
   mcp: "intelligence",
   vault: "security",
-  audit: "security",
   hostkeys: "security",
+  audit: "security",
   cleanup: "security",
 };
 
@@ -227,19 +253,18 @@ function resolveTab(t: Tab | undefined): { section: Section; sub: SubId | null }
     case "mcp":
       return { section: "intelligence", sub: "mcp" };
     case "terminal":
-      return { section: "interface", sub: "terminal" };
+    case "session":
+      return { section: "session", sub: "terminal" };
     case "appearance":
+    case "interface":
       return { section: "interface", sub: "appearance" };
     case "logging":
       return { section: "security", sub: "audit" };
     case "vault":
+    case "security":
       return { section: "security", sub: "vault" };
     case "about":
       return { section: "about", sub: null };
-    case "interface":
-      return { section: "interface", sub: "appearance" };
-    case "security":
-      return { section: "security", sub: "vault" };
     case "intelligence":
     default:
       return { section: "intelligence", sub: "ai" };
@@ -541,6 +566,7 @@ function normalizeSettings(s: AppSettings): AppSettings {
     // 与 currentSettings() 的字段集一致：缺了它基线永远不相等，
     // 弹框会一直把外部更新当成“有未保存编辑”。
     mcpAllowedTags: [...(s.mcpAllowedTags ?? [])],
+    mcpAllowedHosts: [...(s.mcpAllowedHosts ?? [])],
     graphics: {
       resolution: s.graphics?.resolution ?? "1600x900",
       fps: s.graphics?.fps ?? 30,
@@ -663,6 +689,13 @@ export default function SettingsDialog({
   const [mcpAllowedTags, setMcpAllowedTags] = useState<string[]>(
     () => initial.mcpAllowedTags ?? [],
   );
+  const [mcpAllowedHosts, setMcpAllowedHosts] = useState<string[]>(
+    () => initial.mcpAllowedHosts ?? [],
+  );
+  const [mcpHostInput, setMcpHostInput] = useState("");
+  const [mcpProfileQuery, setMcpProfileQuery] = useState("");
+  const [bgFilter, setBgFilter] = useState<"all" | "dark" | "light">("all");
+  const [savedProfiles, setSavedProfiles] = useState<Profile[]>([]);
   const [availableTags, setAvailableTags] = useState<string[]>([]);
   const [auditLines, setAuditLines] = useState<string[]>([]);
   // ── 主机密钥（known_hosts）导入 ──
@@ -698,6 +731,7 @@ export default function SettingsDialog({
     uiFontSize,
     uiDensity,
     mcpAllowedTags,
+    mcpAllowedHosts,
   });
 
   const providerType: AiProviderType =
@@ -965,6 +999,7 @@ export default function SettingsDialog({
     setUiFontSize(clampUiFontSize(next.uiFontSize));
     setUiDensity(normalizeUiDensity(next.uiDensity));
     setMcpAllowedTags(next.mcpAllowedTags ?? []);
+    setMcpAllowedHosts(next.mcpAllowedHosts ?? []);
     if (next.graphics) {
       const g = next.graphics;
       setGraphics((cur) => ({
@@ -1325,13 +1360,14 @@ export default function SettingsDialog({
   const registerSub = (id: SubId, el: HTMLElement | null) => {
     subRefs.current[id] = el;
   };
-  // 加载已保存连接的分组/标签列表，供 MCP 服务端按标签选择授权范围。
+  // 加载已保存连接与分组标签，供 MCP 服务端按 IP/别名、已有连接或分组标签授权。
   useEffect(() => {
     let alive = true;
     void api
       .listProfiles()
       .then((list) => {
         if (!alive) return;
+        setSavedProfiles(list);
         const set = new Set<string>();
         for (const p of list) {
           const g = (p.group ?? "").trim();
@@ -1345,10 +1381,66 @@ export default function SettingsDialog({
     };
   }, []);
 
-  // MCP 客户端配置模板：command 用后端返回的真实 exe 路径，args 随授权级别与连接标签范围变化。
+  const addMcpHostsFromInput = () => {
+    const tokens = mcpHostInput
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (tokens.length === 0) return;
+    setMcpAllowedHosts((cur) => {
+      const next = [...cur];
+      for (const tok of tokens) {
+        if (!next.some((x) => x.toLowerCase() === tok.toLowerCase())) {
+          next.push(tok);
+        }
+      }
+      return next;
+    });
+    setMcpHostInput("");
+  };
+
+  const toggleMcpHostValue = (val: string) => {
+    const trimmed = val.trim();
+    if (!trimmed) return;
+    setMcpAllowedHosts((cur) =>
+      cur.some((x) => x.toLowerCase() === trimmed.toLowerCase())
+        ? cur.filter((x) => x.toLowerCase() !== trimmed.toLowerCase())
+        : [...cur, trimmed],
+    );
+  };
+
+  const isProfileSelectedForMcp = (p: Profile) => {
+    const name = p.name.trim();
+    const addr = p.address.trim();
+    const bareHost = addr.includes(":") && !addr.startsWith("[") ? addr.split(":")[0] : addr;
+    return mcpAllowedHosts.some(
+      (h) =>
+        (name && h.toLowerCase() === name.toLowerCase()) ||
+        (addr && h.toLowerCase() === addr.toLowerCase()) ||
+        (bareHost && h.toLowerCase() === bareHost.toLowerCase()),
+    );
+  };
+
+  const filteredMcpProfiles = useMemo(() => {
+    const q = mcpProfileQuery.trim().toLowerCase();
+    if (!q) return savedProfiles;
+    return savedProfiles.filter((p) =>
+      `${p.name} ${p.address} ${p.protocol} ${p.group ?? ""}`
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [savedProfiles, mcpProfileQuery]);
+
+  const hasUnsavedChanges = !settingsEqual(
+    normalizeSettings(currentSettings()),
+    baselineRef.current,
+  );
+
+  // MCP 客户端配置模板：command 用后端返回的真实 exe 路径，args 随授权级别与连接授权范围变化。
   const allowTokens = [
     ...(allowLevel === "read" ? [] : [allowLevel]),
     ...mcpAllowedTags.map((t) => `tag:${t}`),
+    ...mcpAllowedHosts.map((h) => `host:${h}`),
   ];
   const mcpArgs = [
     "--mcp-server",
@@ -1385,38 +1477,53 @@ export default function SettingsDialog({
           ))}
 
         {/* 左侧导航：大区分组 + 小节 */}
-        <div className="flex w-52 shrink-0 flex-col border-r border-line/60 bg-bg/60 p-2.5">
-          <div className="flex items-center gap-2 px-2 py-3 text-sm font-bold">
-            <span className="grid size-7 place-items-center rounded-lg bg-accentdim text-accent">
+        <div className="flex w-56 shrink-0 flex-col border-r border-line/60 bg-bg/70 p-3">
+          <div className="flex items-center gap-2.5 px-1.5 pb-3 pt-1">
+            <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-accentdim text-accent">
               <BrandIcon name="settings" className="size-4" />
             </span>
-            设置
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-bold leading-tight text-txt1">系统设置</div>
+              <div className="text-2xs text-txt3">v{serverInfo?.version ?? "0.1.0"}</div>
+            </div>
           </div>
-          <div className="relative px-1 pb-2">
-            <BrandIcon name="search" className="pointer-events-none absolute left-3.5 top-1/2 size-3.5 -translate-y-1/2 text-txt3" />
+          <div className="relative pb-2.5">
+            <Search className="pointer-events-none absolute left-2.5 top-[13px] size-3.5 -translate-y-1/2 text-txt3" />
             <input
-              className="h-7 w-full rounded-lg border border-line/80 bg-input py-1 pl-7 pr-2 text-2xs outline-none placeholder:text-txt3 focus:border-accent"
+              className="h-7 w-full rounded-lg border border-line/80 bg-input py-1 pl-8 pr-7 text-2xs outline-none placeholder:text-txt3 focus:border-accent"
               placeholder="搜索设置项…"
               value={navQuery}
               onChange={(e) => setNavQuery(e.target.value)}
             />
+            {navQuery && (
+              <button
+                type="button"
+                aria-label="清除搜索"
+                onClick={() => setNavQuery("")}
+                className="absolute right-2 top-[13px] grid size-4 -translate-y-1/2 place-items-center rounded text-txt3 hover:text-txt1"
+              >
+                <X className="size-3" />
+              </button>
+            )}
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto">
+          <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
             {filteredNav.length === 0 && (
-              <div className="px-2 py-3 text-2xs text-txt3">没有匹配的设置项</div>
+              <div className="px-2 py-4 text-center text-2xs text-txt3">没有匹配的设置项</div>
             )}
             {filteredNav.map((group) => (
-              <div key={group.id} className="pb-1">
+              <div key={group.id} className="space-y-0.5">
                 <button
                   onClick={() => goSection(group)}
-                  className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-2xs font-semibold uppercase tracking-wider transition ${
+                  className={`flex h-7 w-full items-center gap-2 rounded-lg px-2 text-2xs font-semibold transition ${
                     section === group.id
-                      ? "text-accent"
+                      ? group.children.length === 0
+                        ? "bg-accentdim text-accent"
+                        : "text-accent"
                       : "text-txt3 hover:bg-raised/60 hover:text-txt1"
                   }`}
                 >
-                  <group.icon className="size-3.5" />
-                  {group.name}
+                  <group.icon className="size-3.5 shrink-0" />
+                  <span className="truncate">{group.name}</span>
                 </button>
                 {group.children.map((child) => (
                   <button
@@ -1429,31 +1536,46 @@ export default function SettingsDialog({
                     }`}
                   >
                     {activeSub === child.id && (
-                      <span className="absolute left-4 top-1/2 h-3 w-0.5 -translate-y-1/2 rounded-full bg-accent" />
+                      <span className="absolute left-3.5 top-1/2 h-3.5 w-0.5 -translate-y-1/2 rounded-full bg-accent" />
                     )}
-                    {child.name}
+                    <span className="truncate">{child.name}</span>
                   </button>
                 ))}
               </div>
             ))}
           </div>
-          <div className="px-2 pt-2 text-2xs leading-relaxed text-txt3">
-            设置保存在本地 SQLite（AI key 不落盘明文日志）
+          <div className="mt-2 border-t border-line/50 px-1.5 pt-2.5 text-2xs leading-relaxed text-txt3">
+            配置保存在本地加密数据库，密钥不会写入明文日志。
           </div>
         </div>
 
         {/* 右侧内容 */}
         <div className="flex min-w-0 flex-1 flex-col">
           <div
-            className="flex select-none items-center gap-2 border-b border-line/70 px-5 py-3"
+            className="flex select-none items-center gap-2.5 border-b border-line/70 bg-panel/60 px-5 py-3"
             onDoubleClick={toggleMaximize}
             title="双击最大化 / 还原"
           >
-            <span className="text-sm font-bold">{activeNav.name}</span>
-            {activeSubName && (
-              <span className="text-2xs text-txt3">· {activeSubName}</span>
-            )}
-            <div className="flex-1" />
+            <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-raised text-accent">
+              <activeNav.icon className="size-4" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-bold text-txt1">{activeNav.name}</span>
+                {activeSubName && (
+                  <span className="rounded-md bg-raised px-1.5 py-0.5 text-2xs font-medium text-txt2">
+                    {activeSubName}
+                  </span>
+                )}
+                {hasUnsavedChanges && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-warn/15 px-2 py-0.5 text-2xs font-medium text-warn">
+                    <span className="size-1.5 rounded-full bg-warn" />
+                    未保存
+                  </span>
+                )}
+              </div>
+              <div className="truncate text-2xs text-txt3">{activeNav.desc}</div>
+            </div>
             <button
               onClick={toggleMaximize}
               onDoubleClick={(e) => e.stopPropagation()}
@@ -1480,8 +1602,9 @@ export default function SettingsDialog({
             ref={contentScrollRef}
             onScroll={handleContentScroll}
             data-density-surface="settings"
-            className="min-h-0 flex-1 overflow-y-auto p-5"
+            className="min-h-0 flex-1 overflow-y-auto px-6 py-5"
           >
+            <div className="mx-auto max-w-3xl">
             {shown.has("ai") && (
               <SubHeading
                 id="ai"
@@ -1492,14 +1615,14 @@ export default function SettingsDialog({
             )}
             {shown.has("ai") && (
               <div className="flex flex-col gap-3">
-                <label className="flex cursor-pointer items-center gap-2 text-xs">
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-txt1">
                   <input
                     type="checkbox"
                     className="accent-accent"
                     checked={ai.enabled}
                     onChange={(e) => setAi({ ...ai, enabled: e.target.checked })}
                   />
-                  启用 AI 助手（供应商协议由下方选择；旧版 OpenAI 兼容端点字段保留兼容）
+                  启用内置 AI 助手
                 </label>
 
                 <Labeled label="供应商协议">
@@ -1529,7 +1652,7 @@ export default function SettingsDialog({
                   </Labeled>
                 )}
                 {providerDef.needKey && (
-                  <Labeled label="API Key（明文仅存本地 SQLite 配置表）">
+                  <Labeled label="API Key（仅保存在本机，不写入明文日志）">
                     <input
                       type="password"
                       className={inputCls}
@@ -2133,7 +2256,7 @@ export default function SettingsDialog({
                   {serverInfo?.authNote ??
                     "能启动本进程的本机用户已拥有进程权限；访问控制由启动参数授权与工具风险级别决定。"}
                   <div className="mt-1 text-txt3">
-                    HTTP 传输（127.0.0.1 + Bearer token）尚未实现；此处不再展示会被误认为鉴权的密钥。
+                    当前以本机 stdio 通道运行，由启动授权参数与工具风险级别控制权限。
                   </div>
                 </div>
 
@@ -2186,66 +2309,198 @@ export default function SettingsDialog({
                           : "额外放行危险操作：命令执行、删除连接/文件、服务端审计面修改；请只在受控环境使用。"}
                     </div>
 
-                    {/* 连接标签授权范围：勾选后只允许外部 MCP 访问对应分组的连接与会话 */}
-                    <div className="rounded-lg border border-line/70 bg-panel/70 p-2">
-                      <div className="mb-1.5 flex items-center justify-between">
-                        <span className="text-2xs font-semibold text-txt2">
-                          授权连接标签范围（分组过滤）
-                        </span>
-                        {mcpAllowedTags.length > 0 && (
+                    {/* 授权连接范围：支持手动输入 IP/别名、手工勾选已有连接、或按分组标签授权 */}
+                    <div className="space-y-2.5 rounded-lg border border-line/70 bg-panel/70 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-2xs font-semibold text-txt1">
+                            授权连接范围
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-2xs font-medium ${
+                              mcpAllowedTags.length === 0 && mcpAllowedHosts.length === 0
+                                ? "bg-raised text-txt3"
+                                : "bg-accentdim text-accent"
+                            }`}
+                          >
+                            {mcpAllowedTags.length === 0 && mcpAllowedHosts.length === 0
+                              ? "全部连接（不限）"
+                              : `已限定 ${mcpAllowedHosts.length + mcpAllowedTags.length} 条规则`}
+                          </span>
+                        </div>
+                        {(mcpAllowedTags.length > 0 || mcpAllowedHosts.length > 0) && (
                           <button
                             type="button"
-                            onClick={() => setMcpAllowedTags([])}
+                            onClick={() => {
+                              setMcpAllowedTags([]);
+                              setMcpAllowedHosts([]);
+                            }}
                             className="text-2xs text-accent hover:underline"
                           >
-                            清除限制（全部连接）
+                            清除限制（允许全部）
                           </button>
                         )}
                       </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setMcpAllowedTags([])}
-                          className={`h-6 rounded-md border px-2 text-2xs transition ${
-                            mcpAllowedTags.length === 0
-                              ? "border-accent bg-accentdim font-semibold text-accent"
-                              : "border-line/80 bg-raised/50 text-txt3 hover:border-accent"
-                          }`}
-                        >
-                          全部连接（不限）
-                        </button>
-                        {availableTags.map((tag) => {
-                          const selected = mcpAllowedTags.includes(tag);
-                          return (
-                            <button
-                              key={tag}
-                              type="button"
-                              onClick={() =>
-                                setMcpAllowedTags((cur) =>
-                                  cur.includes(tag)
-                                    ? cur.filter((t) => t !== tag)
-                                    : [...cur, tag],
-                                )
+
+                      {/* 1) 手动输入 IP / 主机 / 别名 */}
+                      <div className="space-y-1.5">
+                        <div className="text-2xs text-txt3">
+                          方式一：手动输入 IP、网段通配符或连接别名（如{" "}
+                          <code className="font-mono text-txt2">192.168.1.10</code>、
+                          <code className="font-mono text-txt2">10.0.0.*</code>、
+                          <code className="font-mono text-txt2">生产Web</code>）
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={mcpHostInput}
+                            onChange={(e) => setMcpHostInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                addMcpHostsFromInput();
                               }
-                              className={`h-6 rounded-md border px-2 text-2xs transition ${
-                                selected
-                                  ? "border-accent bg-accentdim font-semibold text-accent"
-                                  : "border-line/80 bg-raised/50 text-txt2 hover:border-accent"
-                              }`}
-                            >
-                              {selected ? "✓ " : ""}
-                              {tag}
-                            </button>
-                          );
-                        })}
+                            }}
+                            placeholder="输入 IP / host:port / 连接别名，回车或点击添加（支持逗号分隔）"
+                            className={`${inputCls} h-7 min-w-0 flex-1 font-mono text-2xs`}
+                          />
+                          <button
+                            type="button"
+                            onClick={addMcpHostsFromInput}
+                            disabled={!mcpHostInput.trim()}
+                            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-line/80 bg-raised px-2.5 text-2xs font-medium text-txt1 transition hover:border-accent hover:text-accent disabled:opacity-40"
+                          >
+                            <Plus className="size-3" />
+                            添加
+                          </button>
+                        </div>
+                        {mcpAllowedHosts.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {mcpAllowedHosts.map((h) => (
+                              <span
+                                key={h}
+                                className="inline-flex items-center gap-1 rounded-md border border-accent/40 bg-accentdim px-2 py-0.5 font-mono text-2xs font-medium text-accent"
+                              >
+                                {h}
+                                <button
+                                  type="button"
+                                  aria-label={`移除 ${h}`}
+                                  onClick={() => toggleMcpHostValue(h)}
+                                  className="rounded hover:bg-panel/60"
+                                >
+                                  <X className="size-3" />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                      <div className="mt-1.5 text-2xs text-txt3">
-                        {availableTags.length === 0
-                          ? "当前还没有带分组/标签的连接，给连接设置分组后即可在此按标签精确授权。"
-                          : mcpAllowedTags.length === 0
-                            ? "未选择标签时允许访问所有已保存连接；选中一个或多个标签后，MCP 服务端将自动生成 --mcp-allow tag:<名称> 并拦截其他连接。"
-                            : `仅授权以下标签的连接：${mcpAllowedTags.join("、")}`}
+
+                      {/* 2) 手工勾选已有连接 */}
+                      <div className="space-y-1.5 border-t border-line/50 pt-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-2xs text-txt3">
+                            方式二：从已有连接中手工勾选（共 {savedProfiles.length} 个）
+                          </span>
+                          {savedProfiles.length > 4 && (
+                            <div className="relative w-44">
+                              <Search className="pointer-events-none absolute left-2 top-1/2 size-3 -translate-y-1/2 text-txt3" />
+                              <input
+                                type="text"
+                                value={mcpProfileQuery}
+                                onChange={(e) => setMcpProfileQuery(e.target.value)}
+                                placeholder="筛选连接名或 IP…"
+                                className="h-6 w-full rounded-md border border-line/70 bg-input pl-6 pr-2 text-2xs outline-none placeholder:text-txt3 focus:border-accent"
+                              />
+                            </div>
+                          )}
+                        </div>
+                        {savedProfiles.length === 0 ? (
+                          <div className="rounded-md bg-input/60 px-2.5 py-2 text-2xs text-txt3">
+                            暂无已保存连接，创建连接后可在此直接勾选授权。
+                          </div>
+                        ) : (
+                          <div className="max-h-36 space-y-1 overflow-y-auto rounded-md border border-line/60 bg-input/60 p-1.5">
+                            {filteredMcpProfiles.length === 0 ? (
+                              <div className="py-2 text-center text-2xs text-txt3">
+                                没有匹配的连接
+                              </div>
+                            ) : (
+                              filteredMcpProfiles.map((p) => {
+                                const selected = isProfileSelectedForMcp(p);
+                                const token = p.name.trim() || p.address.trim();
+                                return (
+                                  <button
+                                    key={p.id}
+                                    type="button"
+                                    onClick={() => toggleMcpHostValue(token)}
+                                    className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-2xs transition ${
+                                      selected
+                                        ? "bg-accentdim text-accent ring-1 ring-inset ring-accent/30"
+                                        : "text-txt2 hover:bg-raised/70 hover:text-txt1"
+                                    }`}
+                                  >
+                                    <span
+                                      className={`grid size-3.5 shrink-0 place-items-center rounded border ${
+                                        selected
+                                          ? "border-accent bg-accent text-onaccent"
+                                          : "border-linehi bg-panel"
+                                      }`}
+                                    >
+                                      {selected && <Check className="size-2.5" />}
+                                    </span>
+                                    <Server className="size-3 shrink-0 opacity-70" />
+                                    <span className="min-w-0 flex-1 truncate font-medium">
+                                      {p.name || p.address}
+                                    </span>
+                                    <span className="shrink-0 font-mono text-txt3">
+                                      {p.address || p.protocol}
+                                    </span>
+                                    <span className="shrink-0 rounded bg-raised/90 px-1 py-0.5 font-mono text-[10px] uppercase text-txt3">
+                                      {p.protocol}
+                                    </span>
+                                  </button>
+                                );
+                              })
+                            )}
+                          </div>
+                        )}
                       </div>
+
+                      {/* 3) 按分组/标签批量授权 */}
+                      {availableTags.length > 0 && (
+                        <div className="space-y-1.5 border-t border-line/50 pt-2">
+                          <div className="text-2xs text-txt3">
+                            方式三：按连接分组批量授权（与上方 IP/别名取并集）
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {availableTags.map((tag) => {
+                              const selected = mcpAllowedTags.includes(tag);
+                              return (
+                                <button
+                                  key={tag}
+                                  type="button"
+                                  onClick={() =>
+                                    setMcpAllowedTags((cur) =>
+                                      cur.includes(tag)
+                                        ? cur.filter((t) => t !== tag)
+                                        : [...cur, tag],
+                                    )
+                                  }
+                                  className={`h-6 rounded-md border px-2 text-2xs transition ${
+                                    selected
+                                      ? "border-accent bg-accentdim font-semibold text-accent"
+                                      : "border-line/80 bg-raised/50 text-txt2 hover:border-accent"
+                                  }`}
+                                >
+                                  {selected ? "✓ " : ""}
+                                  {tag}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     <textarea
@@ -2258,48 +2513,56 @@ export default function SettingsDialog({
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <button
-                        className="h-7 rounded-lg border border-line/80 bg-raised/60 px-2.5 text-xs hover:border-accent"
+                        type="button"
+                        className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-line/80 bg-raised/60 px-2.5 text-xs hover:border-accent hover:text-accent"
                         onClick={() => {
-                          void navigator.clipboard.writeText(configText);
-                          onToast("info", "客户端配置已复制到剪贴板");
+                          void api
+                            .clipboardWriteText(configText)
+                            .catch(() => navigator.clipboard.writeText(configText))
+                            .finally(() => onToast("info", "客户端配置已复制到剪贴板"));
                         }}
                       >
+                        <Copy className="size-3.5" />
                         复制配置
                       </button>
                       <span className="text-2xs text-txt3">
-                        command 为真实 exe 绝对路径，args 含 --mcp-server 与授权参数
+                        command 为本机真实 exe 路径，args 已自动写入授权参数
                       </span>
                     </div>
                   </div>
                 </Labeled>
 
-                <Labeled label="授权参数（写入 args，或设环境变量 JSH_MCP_ALLOW）">
+                <Labeled label="授权参数速查（写入 args，或设环境变量 JSH_MCP_ALLOW）">
                   <div className="rounded-lg border border-line bg-input p-3 text-2xs leading-relaxed text-txt2">
                     <div className="pb-1">
                       <code className="text-accent">--mcp-allow read</code>{" "}
-                      默认：只读工具自动放行。
+                      默认：仅放行只读工具。
                     </div>
                     <div className="pb-1">
                       <code className="text-accent">--mcp-allow write</code>{" "}
-                      放行写工具（连接管理/关闭会话/文件写入/转发/设置更新）。
+                      放行写操作（连接管理 / 会话开关 / 文件写入 / 转发 / 设置更新）。
                     </div>
                     <div className="pb-1">
                       <code className="text-accent">--mcp-allow dangerous</code>{" "}
-                      放行危险工具（命令执行、删除、服务端修改），隐含 write。
+                      放行危险操作（命令执行 / 删除 / 服务端修改），隐含 write。
                     </div>
                     <div className="pb-1">
                       <code className="text-accent">--mcp-allow local-fs</code>{" "}
-                      允许本机文件工具访问工作根目录之外的路径（不放开写工具）。
+                      允许本机文件工具访问工作目录之外的路径（不放开写操作）。
+                    </div>
+                    <div className="pb-1">
+                      <code className="text-accent">--mcp-allow host:&lt;IP或别名&gt;</code>{" "}
+                      仅授权访问指定 IP、网段通配符（如 192.168.1.*）或连接别名，可逗号组合。
                     </div>
                     <div className="pb-1">
                       <code className="text-accent">--mcp-allow tag:&lt;分组名&gt;</code>{" "}
-                      仅授权访问指定连接分组/标签下的连接与会话，可逗号组合多个标签。
+                      仅授权访问指定连接分组，与 host 规则取并集。
                     </div>
                     <div>
                       <code className="text-accent">--mcp-allow tool:&lt;名称&gt;</code>{" "}
-                      精确放行单个工具，可与级别逗号组合。
+                      精确放行单个工具，可与上述级别逗号组合。
                     </div>
-                    <div className="mt-1 text-txt3">
+                    <div className="mt-1.5 border-t border-line/50 pt-1.5 text-txt3">
                       当前进程授权：
                       {serverInfo?.grants.grantedRisks.join(", ") || "只读（默认）"}
                       {serverInfo?.grants.grantedTools.length
@@ -2639,269 +2902,385 @@ export default function SettingsDialog({
             {shown.has("appearance") && (
               <SubHeading
                 id="appearance"
-                title="外观"
+                title="外观与主题"
                 icon={Palette}
                 register={registerSub}
               />
             )}
             {shown.has("appearance") && (
               <div className="flex flex-col gap-4">
-                <div className="rounded-lg border border-line bg-input p-3 text-2xs leading-relaxed text-txt2">
-                  <div className="mb-1.5 flex items-center gap-2 font-semibold text-txt1">
-                    <Palette className="size-4 text-accent" />
-                    界面缩放
+                {/* 1) 一键推荐主题套装 + 恢复默认 */}
+                <div className="rounded-xl border border-line/70 bg-input/60 p-3">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-txt1">快捷主题套装</div>
+                      <div className="text-2xs text-txt3">
+                        一键搭配背景与强调色，点击即刻预览，保存后同步全部窗口
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBackground("joker");
+                        applyBackground("joker");
+                        setAccent("joker");
+                        applyAccent("joker");
+                        setUiScale(100);
+                        void applyUiScale(100);
+                        setUiFontSize(13);
+                        applyUiFontSize(13);
+                        setUiDensity("comfortable");
+                        applyUiDensity("comfortable");
+                      }}
+                      className="h-6 shrink-0 rounded-md border border-line/80 bg-raised/70 px-2 text-2xs text-txt2 transition hover:border-accent hover:text-accent"
+                    >
+                      恢复默认
+                    </button>
                   </div>
-                  缩放整个界面（文字与控件一起），不影响终端字号与窗口大小。
-                  点击即时预览，保存后长期保留；高分屏或小屏可按需调小/调大。
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    {[90, 100, 110, 125].map((v) => (
-                      <button
-                        key={v}
-                        type="button"
-                        onClick={() => {
-                          setUiScale(v);
-                          void applyUiScale(v);
-                        }}
-                        className={`h-7 rounded-lg border px-2.5 text-2xs font-semibold transition ${
-                          uiScale === v
-                            ? "border-accent bg-accentdim text-accent"
-                            : "border-line/80 bg-raised/60 text-txt2 hover:border-accent hover:text-accent"
-                        }`}
-                      >
-                        {v}%
-                      </button>
-                    ))}
-                    <span className="ml-1 text-2xs text-txt3">
-                      当前 {clampUiScale(uiScale)}%
-                    </span>
-                  </div>
-                </div>
-                <div className="rounded-lg border border-line bg-input p-3 text-2xs leading-relaxed text-txt2">
-                  <div className="mb-1.5 flex items-center gap-2 font-semibold text-txt1">
-                    <Palette className="size-4 text-accent" />
-                    界面字号
-                  </div>
-                  只缩放文字（标签、表格、弹框等全部界面文字），不改变控件尺寸与间距；
-                  与「界面缩放」相互独立。点击即时预览，保存后长期保留。
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    {[12, 13, 14, 15].map((v) => (
-                      <button
-                        key={v}
-                        type="button"
-                        onClick={() => {
-                          setUiFontSize(v);
-                          applyUiFontSize(v);
-                        }}
-                        className={`h-7 rounded-lg border px-2.5 text-2xs font-semibold transition ${
-                          uiFontSize === v
-                            ? "border-accent bg-accentdim text-accent"
-                            : "border-line/80 bg-raised/60 text-txt2 hover:border-accent hover:text-accent"
-                        }`}
-                      >
-                        {v}px
-                      </button>
-                    ))}
-                    <span className="ml-1 text-2xs text-txt3">
-                      当前 {clampUiFontSize(uiFontSize)}px
-                    </span>
-                  </div>
-                </div>
-                <div className="rounded-lg border border-line bg-input p-3 text-2xs leading-relaxed text-txt2">
-                  <div className="mb-1.5 flex items-center gap-2 font-semibold text-txt1">
-                    <Palette className="size-4 text-accent" />
-                    界面密度
-                  </div>
-                  全局收紧标签栏/工具栏行高、面板内边距、文件行、设置行与连接卡片；
-                  只改间距不改字号，文字不会重叠。点击即时预览，保存后长期保留。
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    {(["comfortable", "compact"] as const).map((v) => (
-                      <button
-                        key={v}
-                        type="button"
-                        onClick={() => {
-                          setUiDensity(v);
-                          applyUiDensity(v);
-                        }}
-                        className={`h-7 rounded-lg border px-2.5 text-2xs font-semibold transition ${
-                          uiDensity === v
-                            ? "border-accent bg-accentdim text-accent"
-                            : "border-line/80 bg-raised/60 text-txt2 hover:border-accent hover:text-accent"
-                        }`}
-                      >
-                        {uiDensityLabel(v)}
-                      </button>
-                    ))}
-                    <span className="ml-1 text-2xs text-txt3">
-                      当前 {uiDensityLabel(uiDensity)}
-                    </span>
-                  </div>
-                </div>
-                <div className="rounded-lg border border-line bg-input p-3 text-2xs leading-relaxed text-txt2">
-                  <div className="mb-1.5 flex items-center gap-2 font-semibold text-txt1">
-                    <Palette className="size-4 text-accent" />
-                    界面强调色
-                  </div>
-                  强调色用于按钮、选中标签、图标与高亮边框；点击即刻生效，保存后长期保留。
-                  当前为{isLightBackground(background) ? "浅色" : "深色"}背景，仅显示适配的强调色（浅底用深色强调保证文字可读）。
-                </div>
-                <Labeled label={`预设配色（${ACCENT_PRESETS.filter((a) => (a.surface ?? "dark") === (isLightBackground(background) ? "light" : "dark")).length} 种）`}>
-                  <div className="grid grid-cols-2 gap-2">
-                    {ACCENT_PRESETS.filter((a) => (a.surface ?? "dark") === (isLightBackground(background) ? "light" : "dark")).map((p) => {
-                      const active = (accent || "joker") === p.id;
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    {[
+                      { name: "Joker 经典", bg: "joker", ac: "joker", tag: "深色" },
+                      { name: "东京夜幕", bg: "tokyo", ac: "indigo", tag: "深色" },
+                      { name: "北欧极光", bg: "nord", ac: "cyan", tag: "深色" },
+                      { name: "纯黑曜石", bg: "obsidian", ac: "emerald", tag: "OLED" },
+                      { name: "极简纸白", bg: "lightpaper", ac: "blue-light", tag: "浅色" },
+                      { name: "暖米日光", bg: "lightwarm", ac: "orange-light", tag: "浅色" },
+                    ].map((combo) => {
+                      const bgPreset = getBackground(combo.bg);
+                      const acPreset = getAccent(combo.ac);
+                      const active =
+                        (background || "joker") === combo.bg &&
+                        (accent || "joker") === combo.ac;
                       return (
                         <button
-                          key={p.id}
+                          key={combo.name}
+                          type="button"
                           onClick={() => {
-                            setAccent(p.id);
-                            applyAccent(p.id);
+                            setBackground(combo.bg);
+                            applyBackground(combo.bg);
+                            setAccent(combo.ac);
+                            applyAccent(combo.ac);
                           }}
-                          className={`flex items-center gap-2.5 rounded-lg border p-2 text-left transition ${
+                          className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition ${
                             active
-                              ? "border-accent bg-accentdim"
-                              : "border-line hover:border-linehi"
+                              ? "border-accent bg-accentdim shadow-xs"
+                              : "border-line/70 bg-panel/60 hover:border-linehi"
                           }`}
                         >
-                          <span className="flex shrink-0 items-center gap-1.5">
+                          <span
+                            className="relative grid size-7 shrink-0 place-items-center overflow-hidden rounded-md border"
+                            style={{
+                              background: bgPreset.bg,
+                              borderColor: bgPreset.linehi,
+                            }}
+                          >
                             <span
-                              className="grid size-8 place-items-center rounded-md text-sm font-bold"
-                              style={{ background: p.accent, color: p.onAccent }}
-                            >
-                              J
-                            </span>
-                            <span className="flex w-3 flex-col overflow-hidden rounded-md">
-                              <span className="h-4" style={{ background: p.accent }} />
-                              <span className="h-4" style={{ background: p.dim }} />
-                            </span>
+                              className="size-3 rounded-full"
+                              style={{ background: acPreset.accent }}
+                            />
                           </span>
-                          <span className="min-w-0 flex-1 truncate text-xs font-semibold">
-                            {p.name}
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-xs font-semibold text-txt1">
+                              {combo.name}
+                            </span>
+                            <span className="block text-2xs text-txt3">{combo.tag}</span>
                           </span>
-                          {active && (
-                            <Check className="size-4 shrink-0 text-accent" />
-                          )}
+                          {active && <Check className="size-3.5 shrink-0 text-accent" />}
                         </button>
                       );
                     })}
                   </div>
-                </Labeled>
-
-                <div className="rounded-lg border border-line bg-input p-3 text-2xs leading-relaxed text-txt2">
-                  <div className="mb-1.5 flex items-center gap-2 font-semibold text-txt1">
-                    <Moon className="size-4 text-accent" />
-                    背景配色
-                  </div>
-                  背景配色作用于主区域、面板、输入框、边框与文字；点击即刻生效，保存后长期保留。
                 </div>
-                <Labeled label={`背景预设（${BACKGROUND_PRESETS.length} 种）`}>
-                  <div className="grid grid-cols-2 gap-2">
-                    {BACKGROUND_PRESETS.map((p) => {
+
+                {/* 2) 背景配色（16 种，支持深/浅色筛选） */}
+                <div className="rounded-xl border border-line/70 bg-input/60 p-3">
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Moon className="size-3.5 text-accent" />
+                      <span className="text-xs font-semibold text-txt1">
+                        背景配色（{BACKGROUND_PRESETS.length} 种）
+                      </span>
+                    </div>
+                    <div className="inline-flex rounded-lg border border-line/70 bg-panel p-0.5 text-2xs">
+                      {(
+                        [
+                          ["all", "全部"],
+                          ["dark", "深色"],
+                          ["light", "浅色"],
+                        ] as const
+                      ).map(([k, label]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => setBgFilter(k)}
+                          className={`h-5.5 rounded-md px-2 transition ${
+                            bgFilter === k
+                              ? "bg-accentdim font-semibold text-accent"
+                              : "text-txt3 hover:text-txt1"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    {BACKGROUND_PRESETS.filter((p) =>
+                      bgFilter === "all"
+                        ? true
+                        : (p.surface ?? "dark") === bgFilter,
+                    ).map((p) => {
                       const active = (background || "joker") === p.id;
+                      const dotColor = getAccent(p.accent ?? "joker").accent;
                       return (
                         <button
                           key={p.id}
+                          type="button"
                           onClick={() => {
                             setBackground(p.id);
                             applyBackground(p.id);
-                            // 背景明暗系变化时联动到匹配对比度的强调色（浅底→深色强调，深底→亮色强调）。
                             if (isLightBackground(p.id) !== isLightBackground(background)) {
                               const nextAccent = accentForBackground(p.id);
                               setAccent(nextAccent);
                               applyAccent(nextAccent);
                             }
                           }}
-                          className={`flex flex-col gap-2 rounded-lg border p-2 text-left transition ${
+                          className={`flex flex-col gap-1.5 rounded-lg border p-2 text-left transition ${
                             active
-                              ? "border-accent bg-accentdim"
-                              : "border-line hover:border-linehi"
+                              ? "border-accent bg-accentdim ring-1 ring-inset ring-accent/30"
+                              : "border-line/70 bg-panel/50 hover:border-linehi"
                           }`}
                         >
+                          {/* 迷你窗口缩略预览 */}
                           <span
-                            className="flex h-8 w-full overflow-hidden rounded-md border"
+                            className="flex h-9 w-full flex-col overflow-hidden rounded-md border"
                             style={{ borderColor: p.line, background: p.bg }}
                           >
-                            <span className="flex-[3]" style={{ background: p.bg }} />
-                            <span className="flex-[2]" style={{ background: p.panel }} />
-                            <span className="flex-1" style={{ background: p.line }} />
                             <span
-                              className="grid flex-[2] place-items-center text-2xs font-bold"
-                              style={{ background: p.raised, color: p.txt1 }}
+                              className="flex h-3 items-center gap-1 border-b px-1.5"
+                              style={{ background: p.panel, borderColor: p.line }}
                             >
-                              Aa
+                              <span className="size-1 rounded-full" style={{ background: dotColor }} />
+                              <span className="size-1 rounded-full" style={{ background: p.linehi }} />
+                              <span className="size-1 rounded-full" style={{ background: p.linehi }} />
+                            </span>
+                            <span className="flex flex-1">
+                              <span
+                                className="w-1/4 border-r"
+                                style={{ background: p.panel, borderColor: p.line }}
+                              />
+                              <span className="flex flex-1 items-center justify-between px-1.5">
+                                <span
+                                  className="h-1.5 w-8 rounded-full"
+                                  style={{ background: p.raised }}
+                                />
+                                <span
+                                  className="text-[10px] font-bold leading-none"
+                                  style={{ color: p.txt1 }}
+                                >
+                                  Aa
+                                </span>
+                              </span>
                             </span>
                           </span>
-                          <span className="flex w-full items-center gap-1.5">
-                            <span className="min-w-0 flex-1 truncate text-xs font-semibold">
-                              {p.name}
+                          <span className="flex w-full items-center gap-1">
+                            <span className="min-w-0 flex-1 truncate text-xs font-medium text-txt1">
+                              {p.name.replace("（浅色）", "")}
                             </span>
-                            {active && (
-                              <Check className="size-4 shrink-0 text-accent" />
-                            )}
+                            <span className="shrink-0 text-[10px] text-txt3">
+                              {p.surface === "light" ? "浅" : "深"}
+                            </span>
+                            {active && <Check className="size-3.5 shrink-0 text-accent" />}
                           </span>
                         </button>
                       );
                     })}
                   </div>
-                </Labeled>
+                </div>
 
-                <div className="rounded-lg border border-line bg-panel p-3">
-                  <div className="pb-2 text-2xs text-txt2">实时预览</div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button className="flex h-7 items-center gap-1.5 rounded-lg bg-accent px-2.5 text-xs font-semibold text-onaccent">
-                      <Palette className="size-3.5" />
-                      主要按钮
-                    </button>
-                    <span className="rounded-lg bg-accentdim px-2 py-1 text-xs font-semibold text-accent">
-                      选中态
-                    </span>
-                    <span className="flex items-center gap-1.5 rounded-lg border border-line/80 bg-raised/60 px-2 py-1 text-xs text-txt1">
-                      <span className="size-2 rounded-full bg-accent" />
-                      连接中
-                    </span>
-                    <button className="h-7 rounded-lg border border-line/80 bg-raised/60 px-2.5 text-xs font-semibold hover:border-accent hover:text-accent">
-                      次要按钮
-                    </button>
-                  </div>
-                  {/* 背景预览：标题栏 + 一行文字 + 按钮，颜色取自当前所选背景预设 */}
-                  <div
-                    className="mt-3 overflow-hidden rounded-lg border"
-                    style={{ borderColor: previewBg.linehi, background: previewBg.bg }}
-                  >
-                    <div
-                      className="flex items-center gap-1.5 border-b px-2.5 py-1.5"
-                      style={{ background: previewBg.panel, borderColor: previewBg.line }}
-                    >
-                      <span className="flex gap-1">
-                        <span className="size-1.5 rounded-full" style={{ background: previewBg.linehi }} />
-                        <span className="size-1.5 rounded-full" style={{ background: previewBg.linehi }} />
-                        <span className="size-1.5 rounded-full" style={{ background: previewBg.linehi }} />
-                      </span>
-                      <span className="text-2xs font-semibold" style={{ color: previewBg.txt1 }}>
-                        面板标题
+                {/* 3) 界面强调色（每明暗系 10 种） */}
+                <div className="rounded-xl border border-line/70 bg-input/60 p-3">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="size-3.5 text-accent" />
+                      <span className="text-xs font-semibold text-txt1">
+                        界面强调色（{isLightBackground(background) ? "浅色系" : "深色系"} · 10 种）
                       </span>
                     </div>
-                    <div className="px-2.5 py-2">
-                      <div className="text-2xs" style={{ color: previewBg.txt2 }}>
-                        这是一行正文预览文本
-                      </div>
-                      <div className="mt-2 flex items-center gap-2">
-                        <span
-                          className="rounded px-2 py-1 text-2xs font-semibold"
-                          style={{
-                            background: "var(--color-accent)",
-                            color: "var(--color-onaccent)",
+                    <span className="font-mono text-2xs text-txt3">
+                      {getAccent(accent).accent}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                    {ACCENT_PRESETS.filter(
+                      (a) =>
+                        (a.surface ?? "dark") ===
+                        (isLightBackground(background) ? "light" : "dark"),
+                    ).map((p) => {
+                      const active = (accent || "joker") === p.id;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => {
+                            setAccent(p.id);
+                            applyAccent(p.id);
                           }}
+                          className={`flex items-center gap-2 rounded-lg border px-2 py-1.5 text-left transition ${
+                            active
+                              ? "border-accent bg-accentdim ring-1 ring-inset ring-accent/30"
+                              : "border-line/70 bg-panel/50 hover:border-linehi"
+                          }`}
                         >
-                          示例按钮
-                        </span>
-                        <span className="text-2xs" style={{ color: previewBg.txt3 }}>
-                          弱文字
-                        </span>
-                      </div>
+                          <span
+                            className="grid size-5 shrink-0 place-items-center rounded-md text-[10px] font-bold shadow-xs"
+                            style={{ background: p.accent, color: p.onAccent }}
+                          >
+                            {active ? <Check className="size-3" /> : "J"}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-2xs font-medium text-txt1">
+                            {p.name}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 4) 显示缩放、字号与密度（紧凑三项卡片） */}
+                <div className="rounded-xl border border-line/70 bg-input/60 p-3 space-y-3">
+                  <div className="text-xs font-semibold text-txt1">显示与排版</div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs text-txt1">界面缩放</div>
+                      <div className="text-2xs text-txt3">整体缩放控件与文字，不影响终端字号</div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {[85, 90, 100, 110, 125, 150].map((v) => (
+                        <button
+                          key={v}
+                          type="button"
+                          onClick={() => {
+                            setUiScale(v);
+                            void applyUiScale(v);
+                          }}
+                          className={`h-6.5 rounded-md border px-2 font-mono text-2xs font-medium transition ${
+                            clampUiScale(uiScale) === v
+                              ? "border-accent bg-accentdim text-accent"
+                              : "border-line/70 bg-panel/60 text-txt2 hover:border-accent hover:text-accent"
+                          }`}
+                        >
+                          {v}%
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/45 pt-2.5">
+                    <div>
+                      <div className="text-xs text-txt1">界面字号</div>
+                      <div className="text-2xs text-txt3">独立调节菜单、列表与弹框文字大小</div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {[11, 12, 13, 14, 15, 16].map((v) => (
+                        <button
+                          key={v}
+                          type="button"
+                          onClick={() => {
+                            setUiFontSize(v);
+                            applyUiFontSize(v);
+                          }}
+                          className={`h-6.5 rounded-md border px-2 font-mono text-2xs font-medium transition ${
+                            clampUiFontSize(uiFontSize) === v
+                              ? "border-accent bg-accentdim text-accent"
+                              : "border-line/70 bg-panel/60 text-txt2 hover:border-accent hover:text-accent"
+                          }`}
+                        >
+                          {v}px
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/45 pt-2.5">
+                    <div>
+                      <div className="text-xs text-txt1">界面密度</div>
+                      <div className="text-2xs text-txt3">调节标签栏、文件行与卡片的紧凑程度</div>
+                    </div>
+                    <div className="inline-flex rounded-lg border border-line/70 bg-panel p-0.5">
+                      {(["comfortable", "compact"] as const).map((v) => (
+                        <button
+                          key={v}
+                          type="button"
+                          onClick={() => {
+                            setUiDensity(v);
+                            applyUiDensity(v);
+                          }}
+                          className={`h-6 rounded-md px-3 text-2xs font-medium transition ${
+                            uiDensity === v
+                              ? "bg-accentdim text-accent"
+                              : "text-txt2 hover:text-txt1"
+                          }`}
+                        >
+                          {uiDensityLabel(v)}
+                        </button>
+                      ))}
                     </div>
                   </div>
                 </div>
-                <div className="text-2xs text-txt3">
-                  当前强调色：{getAccent(accent).id} · 背景：{getBackground(background).id} · 保存后对所有窗口生效。
+
+                {/* 5) 实时窗口预览 */}
+                <div className="rounded-xl border border-line/70 bg-panel/80 p-3">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-2xs font-semibold text-txt2">实时效果预览</span>
+                    <span className="font-mono text-2xs text-txt3">
+                      {getBackground(background).name} · {getAccent(accent).name}
+                    </span>
+                  </div>
+                  <div
+                    className="overflow-hidden rounded-lg border"
+                    style={{ borderColor: previewBg.linehi, background: previewBg.bg }}
+                  >
+                    <div
+                      className="flex items-center justify-between border-b px-3 py-1.5"
+                      style={{ background: previewBg.panel, borderColor: previewBg.line }}
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span className="size-2 rounded-full bg-danger/80" />
+                        <span className="size-2 rounded-full bg-warn/80" />
+                        <span className="size-2 rounded-full bg-ok/80" />
+                        <span
+                          className="ml-1.5 text-2xs font-semibold"
+                          style={{ color: previewBg.txt1 }}
+                        >
+                          JokerShell — 生产集群 SSH
+                        </span>
+                      </div>
+                      <span className="rounded-md bg-accentdim px-1.5 py-0.5 font-mono text-[10px] font-semibold text-accent">
+                        已连接
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
+                      <span className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-accent px-2.5 text-xs font-semibold text-onaccent">
+                        <Palette className="size-3.5" />
+                        主要操作
+                      </span>
+                      <span className="rounded-lg bg-accentdim px-2 py-1 text-xs font-semibold text-accent">
+                        选中标签
+                      </span>
+                      <span
+                        className="rounded-lg border px-2 py-1 text-xs"
+                        style={{
+                          background: previewBg.raised,
+                          borderColor: previewBg.line,
+                          color: previewBg.txt1,
+                        }}
+                      >
+                        次要按钮
+                      </span>
+                      <span className="ml-auto text-2xs" style={{ color: previewBg.txt3 }}>
+                        正文 / 弱提示文字
+                      </span>
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
@@ -3752,41 +4131,52 @@ export default function SettingsDialog({
                   </div>
                 </div>
                 <UpdatePanel autoCheck />
-                <div>
-                  架构：Rust 核心（tokio + EventBus）+ Tauri 2 桌面壳 +
-                  React/xterm.js 前端。
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  <div className="rounded-xl border border-line/70 bg-input/60 p-3">
+                    <div className="pb-1 text-xs font-semibold text-txt1">技术架构</div>
+                    <div className="text-2xs leading-relaxed text-txt2">
+                      Rust 异步核心（tokio + EventBus）+ Tauri 2 桌面运行时 + React / xterm.js 界面，本地优先、低占用启动。
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-line/70 bg-input/60 p-3">
+                    <div className="pb-1 text-xs font-semibold text-txt1">多协议支持</div>
+                    <div className="text-2xs leading-relaxed text-txt2">
+                      SSH / SFTP、RDP（TLS + CredSSP NLA）、VNC（RFB / VeNCrypt）、FTP / FTPS、SMB、Telnet、串口与本地终端。
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  协议：SSH（russh：多密钥/agent/keyboard-interactive/全算法协商）、
-                  RDP（IronRDP：TLS + CredSSP NLA，域/本地 + 密码/NT hash）、
-                  VNC（RFB：None/VNC-Auth/TLS/VeNCrypt）、
-                  Telnet（NVT 全协商）、本地 PTY。
+                <div className="rounded-xl border border-line/70 bg-input/60 p-3">
+                  <div className="pb-1 text-xs font-semibold text-txt1">凭证与数据安全</div>
+                  <div className="text-2xs leading-relaxed text-txt2">
+                    默认使用 Argon2id + AES-256-GCM 加密凭证保险库落盘，支持按需解锁与加密导出；亦可通过环境变量{" "}
+                    <code className="font-mono text-accent">JSH_CREDENTIAL_BACKEND=keyring</code>{" "}
+                    切换为系统密钥环存储。
+                  </div>
                 </div>
-                <div>
-                  凭证：默认使用主口令保险库（Argon2id + AES-256-GCM 加密落盘），
-                  本地 vault.key 保存数据密钥并自动按需解密；仅首次设置、改口令、
-                  主动锁定后恢复或导出凭证需要主口令。显式切换
-                  JSH_CREDENTIAL_BACKEND=keyring 时才使用系统密钥环
-                  （Windows Credential Manager / macOS Keychain / Secret Service）。
+                <div className="text-2xs text-txt3">
+                  开源组件：russh · IronRDP · rmcp · portable-pty · sysinfo · xterm.js · Tauri
                 </div>
-                <div>开源组件：russh · IronRDP · rmcp · portable-pty · sysinfo · xterm.js · Tauri</div>
               </div>
             )}
+            </div>
           </div>
 
-          <div className="flex items-center gap-2 border-t border-line px-4 py-3">
-            <button
-              disabled={saving}
-              onClick={closeDialog}
-              className="h-8 rounded-lg border border-line/80 bg-raised/60 px-3.5 text-xs font-semibold disabled:opacity-50"
-            >
-              取消
-            </button>
+          <div className="flex items-center gap-3 border-t border-line/70 bg-panel/60 px-5 py-3">
+            <span className="text-2xs text-txt3">
+              {hasUnsavedChanges ? "有未保存的更改，点击右侧保存生效" : "所有设置均已同步"}
+            </span>
             <div className="flex-1" />
             <button
               disabled={saving}
+              onClick={closeDialog}
+              className="h-8 rounded-lg border border-line/80 bg-raised/60 px-3.5 text-xs font-semibold text-txt1 transition hover:border-linehi disabled:opacity-50"
+            >
+              取消
+            </button>
+            <button
+              disabled={saving}
               onClick={() => void save()}
-              className="flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3.5 text-xs font-semibold text-onaccent hover:brightness-110 disabled:opacity-60"
+              className="flex h-8 items-center gap-1.5 rounded-lg bg-accent px-4 text-xs font-semibold text-onaccent transition hover:brightness-110 disabled:opacity-60"
             >
               {saving ? (
                 <>
@@ -3795,7 +4185,7 @@ export default function SettingsDialog({
                 </>
               ) : (
                 <>
-                  保存
+                  保存设置
                   <Check className="size-3.5" />
                 </>
               )}
@@ -3837,9 +4227,11 @@ function SubHeading({
   return (
     <div
       ref={(el) => register(id, el)}
-      className="mt-5 flex scroll-mt-4 items-center gap-2 border-b border-line/50 pb-1.5 text-2xs font-semibold uppercase tracking-wider text-txt3 first:mt-0"
+      className="mt-7 mb-3 flex scroll-mt-4 items-center gap-2 border-b border-line/60 pb-2 text-xs font-semibold text-txt1 first:mt-0"
     >
-      <Icon className="size-3.5 text-accent" />
+      <span className="grid size-5 place-items-center rounded-md bg-accentdim text-accent">
+        <Icon className="size-3.5" />
+      </span>
       {title}
     </div>
   );

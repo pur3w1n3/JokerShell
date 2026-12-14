@@ -245,65 +245,135 @@ fn session_name(state: &AppState, sid: SessionId) -> String {
         .unwrap_or_default()
 }
 
-/// 判断连接是否命中 MCP 授权的标签/分组范围；`allowed_tags` 为空时不限制。
-fn profile_matches_tags(profile: &jsh_core::ConnectionProfile, allowed_tags: &[String]) -> bool {
-    if allowed_tags.is_empty() {
+/// 简单通配符匹配（支持 `*` 匹配任意长度字符，不区分大小写）。
+fn wildcard_eq_ignore_case(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn has_scope_filter(ctx: &CallContext) -> bool {
+    !ctx.allowed_tags.is_empty() || !ctx.allowed_hosts.is_empty()
+}
+
+fn format_scope_desc(ctx: &CallContext) -> String {
+    let mut parts = Vec::new();
+    if !ctx.allowed_tags.is_empty() {
+        parts.push(format!("分组 {:?}", ctx.allowed_tags));
+    }
+    if !ctx.allowed_hosts.is_empty() {
+        parts.push(format!("主机/别名 {:?}", ctx.allowed_hosts));
+    }
+    parts.join(" 或 ")
+}
+
+/// 判断连接是否命中 MCP 授权范围（标签/分组 或 IP/主机/别名，取并集；均为空时不限制）。
+fn profile_matches_scope(
+    profile: &jsh_core::ConnectionProfile,
+    allowed_tags: &[String],
+    allowed_hosts: &[String],
+) -> bool {
+    if allowed_tags.is_empty() && allowed_hosts.is_empty() {
         return true;
     }
-    if let Some(grp) = jsh_core::group_of(profile) {
-        let g = grp.trim();
-        if !g.is_empty() && allowed_tags.iter().any(|t| t.eq_ignore_ascii_case(g)) {
+    if !allowed_tags.is_empty() {
+        if let Some(grp) = jsh_core::group_of(profile) {
+            let g = grp.trim();
+            if !g.is_empty() && allowed_tags.iter().any(|t| t.eq_ignore_ascii_case(g)) {
+                return true;
+            }
+        }
+        if profile.tags.iter().any(|tag| {
+            let bare = tag.strip_prefix("group:").unwrap_or(tag).trim();
+            !bare.is_empty() && allowed_tags.iter().any(|t| t.eq_ignore_ascii_case(bare))
+        }) {
             return true;
         }
     }
-    profile.tags.iter().any(|tag| {
-        let bare = tag.strip_prefix("group:").unwrap_or(tag).trim();
-        !bare.is_empty() && allowed_tags.iter().any(|t| t.eq_ignore_ascii_case(bare))
-    })
+    if !allowed_hosts.is_empty() {
+        let host = profile.host.trim();
+        let host_port = format!("{}:{}", host, profile.port);
+        let name = profile.name.trim();
+        if allowed_hosts.iter().any(|raw| {
+            let pat = raw.trim();
+            !pat.is_empty()
+                && (wildcard_eq_ignore_case(pat, host)
+                    || wildcard_eq_ignore_case(pat, &host_port)
+                    || wildcard_eq_ignore_case(pat, name))
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
-/// 校验连接 id 是否在允许的标签范围内。
+/// 校验连接 id 是否在允许的授权范围内。
 fn check_profile_scope(
     state: &AppState,
     pid: jsh_core::ProfileId,
     ctx: &CallContext,
 ) -> Result<(), String> {
-    if ctx.allowed_tags.is_empty() {
+    if !has_scope_filter(ctx) {
         return Ok(());
     }
     let Some(p) = state.store.as_ref().and_then(|s| s.profile(pid)) else {
         return Err(format!("连接不存在: {}", pid.get()));
     };
-    if !profile_matches_tags(&p, &ctx.allowed_tags) {
+    if !profile_matches_scope(&p, &ctx.allowed_tags, &ctx.allowed_hosts) {
         return Err(format!(
-            "连接 {}（分组 {:?}）不在当前 MCP 授权的连接标签范围 {:?} 内",
+            "连接 {}（{}:{}，分组 {:?}）不在当前 MCP 授权范围（{}）内",
             p.name,
+            p.host,
+            p.port,
             jsh_core::group_of(&p),
-            ctx.allowed_tags
+            format_scope_desc(ctx)
         ));
     }
     Ok(())
 }
 
-/// 校验会话是否属于允许的标签范围。
+/// 校验会话是否属于允许的授权范围。
 fn check_session_scope(state: &AppState, sid: SessionId, ctx: &CallContext) -> Result<(), String> {
-    if ctx.allowed_tags.is_empty() {
+    if !has_scope_filter(ctx) {
         return Ok(());
     }
     let Some(p) = profile_of(state, sid) else {
         return Err(format!(
-            "会话 {} 未绑定已授权标签范围 {:?} 内的连接",
+            "会话 {} 未绑定已授权范围（{}）内的连接",
             sid.get(),
-            ctx.allowed_tags
+            format_scope_desc(ctx)
         ));
     };
-    if !profile_matches_tags(&p, &ctx.allowed_tags) {
+    if !profile_matches_scope(&p, &ctx.allowed_tags, &ctx.allowed_hosts) {
         return Err(format!(
-            "会话 {}（连接 {}，分组 {:?}）不在当前 MCP 授权的连接标签范围 {:?} 内",
+            "会话 {}（连接 {}，{}:{}，分组 {:?}）不在当前 MCP 授权范围（{}）内",
             sid.get(),
             p.name,
+            p.host,
+            p.port,
             jsh_core::group_of(&p),
-            ctx.allowed_tags
+            format_scope_desc(ctx)
         ));
     }
     Ok(())
@@ -379,9 +449,9 @@ pub async fn call(
     args: &Value,
     ctx: &CallContext,
 ) -> Result<Value, String> {
-    // 统一标签授权闸门：任何带显式 sid 的工具都先校验连接标签范围，
+    // 统一授权范围闸门：任何带显式 sid 的工具都先校验连接授权范围，
     // 防止某个 handler 忘记调用 check_session_scope（文件/转发/传输/服务端修改等）。
-    if !ctx.allowed_tags.is_empty() {
+    if has_scope_filter(ctx) {
         if let Some(raw) = args.get("sid") {
             let raw = raw
                 .as_str()
@@ -463,7 +533,7 @@ fn list_profiles(state: &AppState, ctx: &CallContext) -> Result<Value, String> {
     let items: Vec<Value> = s
         .profiles()
         .iter()
-        .filter(|p| profile_matches_tags(p, &ctx.allowed_tags))
+        .filter(|p| profile_matches_scope(p, &ctx.allowed_tags, &ctx.allowed_hosts))
         .map(|p| serde_json::to_value(commands::profile_dto(s, p)).unwrap_or(Value::Null))
         .collect();
     Ok(json!(items))
@@ -621,7 +691,7 @@ fn list_sessions(state: &AppState, ctx: &CallContext) -> Result<Value, String> {
         })
         .collect();
     // FTP/SMB 是独立会话表，不在 SessionManager 快照里，但同样是可操作会话。
-    if ctx.allowed_tags.is_empty() {
+    if !has_scope_filter(ctx) {
         for sid in state.ftp_sessions.iter().map(|e| *e.key()) {
             items.push(json!({
                 "id": sid.get().to_string(), "name": "FTP 会话", "protocol": "FTP",

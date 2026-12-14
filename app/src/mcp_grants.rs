@@ -21,6 +21,8 @@ pub struct McpGrants {
     pub local_fs: bool,
     /// 允许访问的连接分组/标签（`--mcp-allow tag:<名称>`）；为空表示不按标签限制。
     pub tags: Vec<String>,
+    /// 允许访问的连接 IP / 主机 / 别名（`--mcp-allow host:<IP或别名>`）；与 `tags` 取并集。
+    pub hosts: Vec<String>,
 }
 
 impl McpGrants {
@@ -72,9 +74,23 @@ impl McpGrants {
                             grants.tags.push(tag.to_string());
                         }
                     }
+                    _ if lower.starts_with("host:")
+                        || lower.starts_with("ip:")
+                        || lower.starts_with("alias:")
+                        || lower.starts_with("name:") =>
+                    {
+                        let prefix_len = item.find(':').map(|i| i + 1).unwrap_or(0);
+                        let host = item[prefix_len..].trim();
+                        if host.is_empty() {
+                            return Err("--mcp-allow host: 缺少 IP 或连接别名".into());
+                        }
+                        if !grants.hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+                            grants.hosts.push(host.to_string());
+                        }
+                    }
                     _ => {
                         return Err(format!(
-                            "未知授权级别: {item}（支持 read / write / dangerous / local-fs / tool:<名称> / tag:<分组>）"
+                            "未知授权级别: {item}（支持 read / write / dangerous / local-fs / tool:<名称> / tag:<分组> / host:<IP或别名>）"
                         ));
                     }
                 }
@@ -103,6 +119,9 @@ impl McpGrants {
         for tag in &self.tags {
             server.grant_tag(tag);
         }
+        for host in &self.hosts {
+            server.grant_host(host);
+        }
     }
 
     /// 与 `apply` 一致的摘要（mcp_server_info 展示 / 审计写入）。
@@ -120,6 +139,9 @@ impl McpGrants {
         }
         for tag in &self.tags {
             scopes.push(format!("tag:{tag}"));
+        }
+        for host in &self.hosts {
+            scopes.push(format!("host:{host}"));
         }
         PolicySummary {
             granted_risks: risks,
@@ -143,6 +165,9 @@ impl McpGrants {
         }
         for tag in &self.tags {
             extras.push(format!("连接标签(tag:{tag})"));
+        }
+        for host in &self.hosts {
+            extras.push(format!("连接/主机(host:{host})"));
         }
         extras.extend(self.tools.iter().cloned());
         let tools = if extras.is_empty() {
@@ -192,6 +217,35 @@ mod tests {
             vec!["tag:生产环境".to_string(), "tag:测试".to_string()]
         );
         assert!(g.describe().contains("tag:生产环境"));
+    }
+
+    #[test]
+    fn host_and_alias_scope_parses_and_summarizes() {
+        let g = McpGrants::parse(
+            &args(&[
+                "--mcp-allow",
+                "read,host:192.168.1.10,alias:生产Web,ip:10.0.0.*",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            g.hosts,
+            vec![
+                "192.168.1.10".to_string(),
+                "生产Web".to_string(),
+                "10.0.0.*".to_string(),
+            ]
+        );
+        assert_eq!(
+            g.summary().granted_scopes,
+            vec![
+                "host:192.168.1.10".to_string(),
+                "host:生产Web".to_string(),
+                "host:10.0.0.*".to_string(),
+            ]
+        );
+        assert!(g.describe().contains("host:生产Web"));
     }
 
     #[test]

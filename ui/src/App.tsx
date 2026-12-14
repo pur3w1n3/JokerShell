@@ -160,6 +160,12 @@ export default function App() {
   // 重连会在内部关闭旧会话（失败时还会清理新骨架），产生 1~2 条 session:closed。
   // 这些关闭事件不能销毁保留的标签；用时间窗忽略，正常关闭走撤销定时器兜底。
   const ignoredCloseUntilRef = useRef<Map<number, number>>(new Map());
+  // SSH 弱网意外断联后的指数退避自动重连定时器与重试计数。
+  const autoReconnectTimersRef = useRef<Map<number, number>>(new Map());
+  const autoReconnectAttemptsRef = useRef<Map<number, number>>(new Map());
+  // 因网络异常保留的断开标签（SSH 自动重连中/达上限，或 RDP 意外断开等待手动重连）：
+  // session:snapshot 不得将其误删，仅在用户主动关闭或重连成功后移除。
+  const preservedDisconnectedRef = useRef<Set<number>>(new Set());
   // 关闭标签的撤销窗口：先移除 UI，延迟才真正关闭后端会话。
   const closedTabsRef = useRef<
     { sid: number; index: number; session: SessionInfo }[]
@@ -362,6 +368,15 @@ export default function App() {
     [pushToast],
   );
 
+  const cancelAutoReconnect = useCallback((sid: number) => {
+    const t = autoReconnectTimersRef.current.get(sid);
+    if (t !== undefined) {
+      window.clearTimeout(t);
+      autoReconnectTimersRef.current.delete(sid);
+    }
+    autoReconnectAttemptsRef.current.delete(sid);
+  }, []);
+
   /**
    * 关闭标签：UI 立即移除，后端延迟关闭，留出撤销窗口（Ctrl+Shift+T
    * 或提示里的「撤销」）。窗口过后才真正 close_session。
@@ -369,6 +384,8 @@ export default function App() {
   const UNDO_CLOSE_MS = 8000;
   const closeSession = useCallback(
     (sid: number) => {
+      cancelAutoReconnect(sid);
+      preservedDisconnectedRef.current.delete(sid);
       const list = sessionsRef.current;
       const index = list.findIndex((s) => s.sid === sid);
       if (index < 0) return;
@@ -401,7 +418,7 @@ export default function App() {
       // 关闭后焦点可能随按钮一起消失：还给当前可见终端。
       requestAnimationFrame(() => focusVisibleTerminal());
     },
-    [removeSession, finalizeSession, pushToast, undoClose],
+    [removeSession, finalizeSession, pushToast, undoClose, cancelAutoReconnect],
   );
 
   /**
@@ -435,6 +452,7 @@ export default function App() {
    * 失败时保留标签，把错误内联展示（重试 / 编辑连接 / 关闭）。
    */
   const reconnectSession = useCallback(async (sid: number) => {
+    cancelAutoReconnect(sid);
     const s = sessionsRef.current.find((x) => x.sid === sid);
     if (!s || reconnectingRef.current.has(sid)) return;
     reconnectingRef.current.add(sid);
@@ -451,6 +469,7 @@ export default function App() {
       await api.reconnectSession(sid, s.profileId, s.tabId ?? 0);
       // 重连期间标签已被关闭：墓碑负责挡住 ready，不能再更新它的状态。
       if (closingRef.current.has(sid)) return;
+      preservedDisconnectedRef.current.delete(sid);
       setSessionStates((cur) => ({ ...cur, [sid]: "Active" }));
       // 成功：旧会话的关闭事件已按序先到；再保留 3 秒防迟到重放。
       ignoredCloseUntilRef.current.set(sid, Date.now() + 3_000);
@@ -470,7 +489,95 @@ export default function App() {
         return next;
       });
     }
-  }, [pushActivity]);
+  }, [cancelAutoReconnect, pushActivity]);
+
+  /**
+   * SSH 弱网断联自动重连（指数退避：1.5s → 3s → 5s → 8s → 12s → 15s，最多 6 次）。
+   * 原地复用同一 sid，保留标签、终端回滚历史与分屏布局；用户关闭或手动重连会立即取消。
+   */
+  const scheduleSshAutoReconnectRef = useRef<(sid: number) => void>(() => {});
+  scheduleSshAutoReconnectRef.current = (sid: number) => {
+    const BACKOFF_MS = [1500, 3000, 5000, 8000, 12000, 15000];
+    if (closingRef.current.has(sid)) return;
+    const s = sessionsRef.current.find((x) => x.sid === sid);
+    if (!s || s.proto !== "SSH" || !s.profileId) return;
+    if (autoReconnectTimersRef.current.has(sid)) return;
+
+    const attempt = (autoReconnectAttemptsRef.current.get(sid) ?? 0) + 1;
+    if (attempt > BACKOFF_MS.length) {
+      autoReconnectAttemptsRef.current.delete(sid);
+      setSessionStates((cur) => ({ ...cur, [sid]: "Disconnected" }));
+      setSessionErrors((cur) => ({
+        ...cur,
+        [sid]: `网络断开，自动重连已达上限（${BACKOFF_MS.length} 次），请恢复网络后点击「重连」`,
+      }));
+      pushToast("error", `SSH「${s.name}」自动重连失败，请检查网络后手动重连`);
+      return;
+    }
+
+    autoReconnectAttemptsRef.current.set(sid, attempt);
+    preservedDisconnectedRef.current.add(sid);
+    const delay = BACKOFF_MS[attempt - 1];
+    setSessionStates((cur) => ({ ...cur, [sid]: "Connecting" }));
+    setSessionErrors((cur) => ({
+      ...cur,
+      [sid]: `SSH 连接因网络波动断开，${(delay / 1000).toFixed(1)}s 后进行第 ${attempt}/${BACKOFF_MS.length} 次自动重连…`,
+    }));
+
+    const timer = window.setTimeout(() => {
+      autoReconnectTimersRef.current.delete(sid);
+      void (async () => {
+        if (closingRef.current.has(sid) || reconnectingRef.current.has(sid)) return;
+        const curSession = sessionsRef.current.find((x) => x.sid === sid);
+        if (!curSession || !curSession.profileId) return;
+        reconnectingRef.current.add(sid);
+        ignoredCloseUntilRef.current.set(sid, Date.now() + 30_000);
+        setReconnecting((cur) => ({ ...cur, [sid]: true }));
+        try {
+          await api.reconnectSession(sid, curSession.profileId, curSession.tabId ?? 0);
+          if (closingRef.current.has(sid)) return;
+          autoReconnectAttemptsRef.current.delete(sid);
+          preservedDisconnectedRef.current.delete(sid);
+          setSessionStates((cur) => ({ ...cur, [sid]: "Active" }));
+          setSessionErrors((cur) => {
+            if (!(sid in cur)) return cur;
+            const next = { ...cur };
+            delete next[sid];
+            return next;
+          });
+          ignoredCloseUntilRef.current.set(sid, Date.now() + 3_000);
+          pushToast("info", `SSH「${curSession.name}」已自动重连`);
+          pushActivity("info", `SSH「${curSession.name}」第 ${attempt} 次自动重连成功`, sid);
+        } catch (e) {
+          if (closingRef.current.has(sid)) return;
+          ignoredCloseUntilRef.current.set(sid, Date.now() + 10_000);
+          pushActivity(
+            "error",
+            `SSH「${curSession.name}」第 ${attempt}/${BACKOFF_MS.length} 次自动重连失败：${String(e)}`,
+            sid,
+          );
+          // 继续排期下一次退避重试
+          reconnectingRef.current.delete(sid);
+          setReconnecting((cur) => {
+            if (!(sid in cur)) return cur;
+            const next = { ...cur };
+            delete next[sid];
+            return next;
+          });
+          scheduleSshAutoReconnectRef.current(sid);
+          return;
+        }
+        reconnectingRef.current.delete(sid);
+        setReconnecting((cur) => {
+          if (!(sid in cur)) return cur;
+          const next = { ...cur };
+          delete next[sid];
+          return next;
+        });
+      })();
+    }, delay);
+    autoReconnectTimersRef.current.set(sid, timer);
+  };
 
   /** 把标签拆出到独立窗口：新窗口承载该会话，本窗口移除标签（不关闭会话）。 */
   const detachSession = useCallback(
@@ -478,6 +585,8 @@ export default function App() {
       if (detached) return;
       const s = sessions.find((x) => x.sid === sid);
       if (!s) return;
+      cancelAutoReconnect(sid);
+      preservedDisconnectedRef.current.delete(sid);
       void api
         .detachSession({
           sid: s.sid,
@@ -769,7 +878,30 @@ export default function App() {
           return;
         }
         ignoredCloseUntilRef.current.delete(p.sid);
+        // 非用户主动关闭的意外断联：
+        // - SSH：保留标签与终端历史，自动启动指数退避后台重连；
+        // - RDP：保留标签并标记为已断开，方便一键点击重连恢复。
+        if (closing === undefined) {
+          const dropped = sessionsRef.current.find((x) => x.sid === p.sid);
+          if (dropped?.proto === "SSH" && dropped.profileId) {
+            pushToast("info", `SSH「${dropped.name}」因网络波动断开，正在自动重连…`);
+            scheduleSshAutoReconnectRef.current(p.sid);
+            return;
+          }
+          if (dropped?.proto === "RDP" && dropped.profileId) {
+            preservedDisconnectedRef.current.add(p.sid);
+            setSessionStates((cur) => ({ ...cur, [p.sid]: "Disconnected" }));
+            setSessionErrors((cur) => ({
+              ...cur,
+              [p.sid]: "RDP 连接已断开，可点击「重连」按钮恢复会话",
+            }));
+            pushToast("info", `RDP「${dropped.name}」连接已断开，可点击重连恢复`);
+            return;
+          }
+        }
         // 后端确认关闭：结束撤销窗口（若仍在），并丢弃该会话的前端状态。
+        cancelAutoReconnect(p.sid);
+        preservedDisconnectedRef.current.delete(p.sid);
         const timer = closeTimersRef.current.get(p.sid);
         if (timer !== undefined) {
           window.clearTimeout(timer);
@@ -808,8 +940,13 @@ export default function App() {
           const ids = new Set(list.map((s) => s.sid));
           setSessions((cur) => {
             const kept = cur
-              // 重连中的标签可能暂时不在快照里，保留它。
-              .filter((s) => ids.has(s.sid) || reconnectingRef.current.has(s.sid))
+              // 重连中或意外断联保留的标签可能暂时不在快照里，保留它。
+              .filter(
+                (s) =>
+                  ids.has(s.sid) ||
+                  reconnectingRef.current.has(s.sid) ||
+                  preservedDisconnectedRef.current.has(s.sid),
+              )
               .map((s) => {
                 const snap = list.find((x) => x.sid === s.sid);
                 // 快照是 ready 丢失/重放时的兜底：只在本地仍是未知占位时补齐，

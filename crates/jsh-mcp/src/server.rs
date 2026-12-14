@@ -92,6 +92,8 @@ pub struct CallContext {
     pub local_fs_unrestricted: bool,
     /// 允许访问的连接分组/标签（`--mcp-allow tag:<名称>`）；为空表示不按标签限制。
     pub allowed_tags: Vec<String>,
+    /// 允许访问的连接 IP / 主机 / 别名（`--mcp-allow host:<IP或别名>`）；与 `allowed_tags` 取并集，全空表示不限制。
+    pub allowed_hosts: Vec<String>,
 }
 
 /// 工具后端：把 MCP 工具调用转成实际命令（由 app 侧接入 EventBus/runtime/store）。
@@ -631,6 +633,8 @@ pub struct JshMcpServer {
     audit: std::sync::Mutex<crate::AuditLog>,
     /// 允许访问的连接分组/标签（为空表示不限制）。
     allowed_tags: std::sync::RwLock<Vec<String>>,
+    /// 允许访问的连接 IP / 主机 / 别名（与 allowed_tags 取并集，全空表示不限制）。
+    allowed_hosts: std::sync::RwLock<Vec<String>>,
     /// 在途请求：规范化 id → 取消令牌。`notifications/cancelled` 据此中断。
     inflight: std::sync::Mutex<HashMap<String, CancelToken>>,
     /// 取消通知先于请求登记到达时的暂存（请求登记后立即消费）。
@@ -644,6 +648,7 @@ impl JshMcpServer {
             policy: std::sync::RwLock::new(ToolPolicy::new()),
             audit: std::sync::Mutex::new(crate::AuditLog::new()),
             allowed_tags: std::sync::RwLock::new(Vec::new()),
+            allowed_hosts: std::sync::RwLock::new(Vec::new()),
             inflight: std::sync::Mutex::new(HashMap::new()),
             early_cancelled: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
@@ -692,6 +697,30 @@ impl JshMcpServer {
     /// 当前允许的连接分组/标签快照（空 = 不限制）。
     pub fn allowed_tags(&self) -> Vec<String> {
         self.allowed_tags.read().unwrap().clone()
+    }
+
+    /// 限制 MCP 服务端只能访问指定 IP / 主机 / 别名的连接（`--mcp-allow host:<IP或别名>`）。
+    /// 与 `grant_tag` 取并集；两者均为空则默认不限制。
+    pub fn grant_host(&self, host: &str) {
+        let trimmed = host.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        {
+            let mut hosts = self.allowed_hosts.write().unwrap();
+            if !hosts.iter().any(|h| h.eq_ignore_ascii_case(trimmed)) {
+                hosts.push(trimmed.to_string());
+            }
+        }
+        self.policy
+            .write()
+            .unwrap()
+            .grant_scope(&format!("host:{trimmed}"));
+    }
+
+    /// 当前允许的连接 IP / 主机 / 别名快照（空 = 不限制）。
+    pub fn allowed_hosts(&self) -> Vec<String> {
+        self.allowed_hosts.read().unwrap().clone()
     }
 
     /// 当前授权摘要。
@@ -892,6 +921,7 @@ impl JshMcpServer {
                     cancel: token.clone(),
                     local_fs_unrestricted: self.local_fs_unrestricted(),
                     allowed_tags: self.allowed_tags(),
+                    allowed_hosts: self.allowed_hosts(),
                 };
                 let outcome = self.call(name, &arguments, &ctx).await;
                 self.finish_inflight(&key, &token);

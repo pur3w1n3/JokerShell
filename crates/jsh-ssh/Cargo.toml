@@ -10,6 +10,7 @@ rust-version.workspace = true
 jsh-core = { path = "../jsh-core" }
 russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa", "des"] }
 tokio-socks = "0.5"
+socket2 = "0.6"
 base64 = "0.22"
 async-trait.workspace = true
 tokio.workspace = true

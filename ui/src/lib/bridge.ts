@@ -380,10 +380,20 @@ export interface TerminalSettings {
 /** 测试连接入参（覆盖全部协议）。 */
 export interface TestConnectionInput {
   kind: number;
+  profileId?: string;
   host: string;
   port: number;
   username?: string;
   password?: string;
+  authMethod?: string;
+  keyPath?: string;
+  keyContent?: string;
+  passphrase?: string;
+  domain?: string;
+  smbShare?: string;
+  vncUsernameAuth?: boolean;
+  vncTlsPolicy?: string;
+  legacyAlgorithms?: boolean;
   ftps?: boolean;
   ftpsAcceptInvalidCerts?: boolean;
   serialPort?: string;
@@ -394,6 +404,7 @@ export interface TestConnectionResult {
   ok: boolean;
   latencyMs: number;
   message: string;
+  logs: string[];
 }
 
 /** 在线更新检查结果（由后端请求 GitHub Releases API 返回）。 */
@@ -477,6 +488,8 @@ export interface AppSettings {
   uiFontSize?: number;
   /** MCP 服务端授权的连接标签/分组范围（生成 `--mcp-allow tag:<名称>`）。 */
   mcpAllowedTags?: string[];
+  /** MCP 服务端授权的 IP / 主机 / 连接别名范围（生成 `--mcp-allow host:<值>`）。 */
+  mcpAllowedHosts?: string[];
   /** 全局界面密度：comfortable（默认）/ compact。旧后端缺失时按 comfortable。 */
   uiDensity?: "comfortable" | "compact";
   /** 图形会话规格（分辨率 / 帧率）；旧后端缺失时按 1600×900@30。 */
@@ -722,6 +735,7 @@ function normalizeSettings(raw: AppSettings): AppSettings {
     uiDensity: raw.uiDensity === "compact" ? "compact" : "comfortable",
     // 与 currentSettings() 的字段集保持一致，避免设置弹框的同步比较因缺键永远不相等。
     mcpAllowedTags: raw.mcpAllowedTags ?? [],
+    mcpAllowedHosts: raw.mcpAllowedHosts ?? [],
     // 旧后端没有自动工具调用设置：默认关闭（与后端一致）。
     ai: {
       ...raw.ai,
@@ -1289,7 +1303,12 @@ export const api = {
       return Promise.resolve({
         ok: true,
         latencyMs: 12,
-        message: "浏览器预览模拟连接成功（12 ms）",
+        message: "浏览器预览模拟认证成功（12 ms）",
+        logs: [
+          "[+   0ms] 开始测试连接…",
+          "[+   5ms] TCP 端口连通",
+          "[+  12ms] 模拟凭据认证通过",
+        ],
       });
     }
     return tauriInvoke("test_connection", { input });

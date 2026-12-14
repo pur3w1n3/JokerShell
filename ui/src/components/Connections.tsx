@@ -1909,25 +1909,59 @@ function NewConnectionDialog({
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [touched, setTouched] = useState<Record<string, boolean>>({});
   const [testingConn, setTestingConn] = useState(false);
-  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    logs: string[];
+  } | null>(null);
+  const [testLogOpen, setTestLogOpen] = useState(true);
 
   const runTestConnection = async () => {
     setTestingConn(true);
     setTestResult(null);
+    setTestLogOpen(true);
     try {
+      const firstKey = keys.find((k) => k.content.trim().length > 0);
+      const resolvedAuthMethod =
+        kind === 0
+          ? authMethod === 3
+            ? "agent"
+            : authMethod === 2 || (authMethod === 0 && Boolean(firstKey))
+              ? "key"
+              : "password"
+          : (kind === 1 || kind === 5) && authMethod === 2
+            ? "ntHash"
+            : "password";
       const res = await api.testConnection({
         kind,
+        profileId: editing?.id,
         host: host.trim(),
         port: Number(port) || 0,
         username: username.trim(),
         password,
+        authMethod: resolvedAuthMethod,
+        keyContent: firstKey?.content,
+        passphrase: firstKey?.passphrase,
+        domain: domain.trim(),
+        smbShare: smbShare.trim(),
+        vncUsernameAuth: vncUserAuth,
+        vncTlsPolicy,
+        legacyAlgorithms,
         ftps,
         ftpsAcceptInvalidCerts,
         serialPort: serialPort.trim(),
       });
-      setTestResult({ ok: res.ok, message: res.message });
+      setTestResult({
+        ok: res.ok,
+        message: res.message,
+        logs: res.logs ?? [],
+      });
     } catch (e) {
-      setTestResult({ ok: false, message: String(e) });
+      setTestResult({
+        ok: false,
+        message: String(e),
+        logs: [`[异常] ${String(e)}`],
+      });
     } finally {
       setTestingConn(false);
     }
@@ -3549,6 +3583,73 @@ function NewConnectionDialog({
           </div>
         </div>
 
+        {/* ── 测试连接凭据认证日志面板（支持展开/收起） ── */}
+        {(testingConn || (testResult && testResult.logs.length > 0)) && (
+          <div className="shrink-0 border-t border-line/70 bg-input/90 px-5 py-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2 text-2xs">
+                {testingConn ? (
+                  <Loader2 className="size-3 shrink-0 animate-spin text-accent" />
+                ) : (
+                  <span
+                    className={`size-2 shrink-0 rounded-full ${
+                      testResult?.ok ? "bg-ok" : "bg-danger"
+                    }`}
+                  />
+                )}
+                <span
+                  className={`truncate font-medium ${
+                    testingConn
+                      ? "text-txt2"
+                      : testResult?.ok
+                        ? "text-ok"
+                        : "text-danger"
+                  }`}
+                >
+                  {testingConn
+                    ? "正在执行协议握手与凭据认证…"
+                    : testResult?.message}
+                </span>
+              </div>
+              {!testingConn && testResult && (
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setTestLogOpen((v) => !v)}
+                    className="text-2xs text-txt3 transition hover:text-accent"
+                  >
+                    {testLogOpen ? "收起日志" : `展开日志 (${testResult.logs.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTestResult(null)}
+                    className="text-2xs text-txt3 transition hover:text-txt1"
+                  >
+                    关闭
+                  </button>
+                </div>
+              )}
+            </div>
+            {testLogOpen && testResult && testResult.logs.length > 0 && (
+              <div className="mt-1.5 max-h-28 overflow-y-auto rounded-lg border border-line/60 bg-bg/90 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed text-txt2">
+                {testResult.logs.map((line, i) => (
+                  <div
+                    key={i}
+                    className={
+                      line.includes("失败") || line.includes("超时") || line.includes("为空")
+                        ? "text-danger"
+                        : line.includes("通过") || line.includes("成功") || line.includes("就绪")
+                          ? "text-ok"
+                          : "text-txt2"
+                    }
+                  >
+                    {line}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         {/* ── 固定底部操作栏（不随内容滚动） ── */}
         <div className="flex shrink-0 items-center gap-2.5 border-t border-line/70 px-5 py-3">
           <button
@@ -3568,7 +3669,7 @@ function NewConnectionDialog({
             {testingConn ? (
               <>
                 <Loader2 className="size-3.5 animate-spin" />
-                测试中…
+                认证测试中…
               </>
             ) : (
               <>
@@ -3577,19 +3678,7 @@ function NewConnectionDialog({
               </>
             )}
           </button>
-          {testResult ? (
-            <span
-              className={`min-w-0 flex-1 truncate text-2xs font-medium ${
-                testResult.ok ? "text-ok" : "text-danger"
-              }`}
-              title={testResult.message}
-            >
-              {testResult.ok ? "✓ " : "✕ "}
-              {testResult.message}
-            </span>
-          ) : (
-            <div className="flex-1" />
-          )}
+          <div className="flex-1" />
           <button
             type="button"
             disabled={saving || testingConn}

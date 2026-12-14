@@ -15,8 +15,9 @@ use tokio::io::AsyncWriteExt;
 /// 当前应用版本号（与 Cargo.toml / tauri.conf.json 同步）。
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// 默认更新仓库：CI 构建 release 时由 `JSH_UPDATE_REPO=${{ github.repository }}` 注入，
-/// 本地开发/测试也可通过环境变量 `JSH_UPDATE_REPO=owner/repo` 覆盖。
+/// 默认更新仓库：指向官方 GitHub 仓库，支持 CI 编译期或运行时通过 `JSH_UPDATE_REPO` 覆盖。
+pub const DEFAULT_UPDATE_REPO: &str = "pur3w1n3/JokerShell";
+
 fn resolve_update_repo() -> Option<String> {
     let raw = std::env::var("JSH_UPDATE_REPO")
         .ok()
@@ -26,7 +27,8 @@ fn resolve_update_repo() -> Option<String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-        })?;
+        })
+        .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_string());
     let trimmed = raw
         .trim()
         .trim_start_matches("https://github.com/")
@@ -584,5 +586,11 @@ mod tests {
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
         assert!(parse_sha256_for_asset(sums, "missing.zip").is_none());
+    }
+
+    #[test]
+    fn default_update_repo_is_configured() {
+        assert_eq!(DEFAULT_UPDATE_REPO, "pur3w1n3/JokerShell");
+        assert!(resolve_update_repo().is_some());
     }
 }
