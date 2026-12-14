@@ -1149,50 +1149,76 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                 </span>
               )}
             </div>
-            {/* 会话级错误内联横幅：失败不丢标签与终端缓冲，可重试 / 编辑连接 / 关闭。 */}
-            {sessionErrors[activeSid] && (
-              <div className="flex shrink-0 items-start gap-2 border-b border-danger/30 bg-danger/10 px-3 py-1.5 text-2xs text-txt1">
-                <Mascot
-                  state="confused"
-                  tone={themeLight ? "light" : "dark"}
-                  size={40}
-                  className="mt-0.5 shrink-0"
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="font-semibold text-danger">
-                    会话「{active.name}」{tabStateLabel("failed")}
+            {/* 会话级状态/错误内联横幅：重连/断联/失败均保留标签与终端缓冲，可重试 / 编辑连接 / 关闭。 */}
+            {sessionErrors[activeSid] && (() => {
+              const st = tabState(activeSid);
+              const isReconnectingBanner = st === "connecting";
+              const isDisconnectedBanner = st === "disconnected";
+              return (
+                <div
+                  className={`flex shrink-0 items-start gap-2 border-b px-3 py-1.5 text-2xs text-txt1 ${
+                    isReconnectingBanner
+                      ? "border-warn/30 bg-warn/10"
+                      : isDisconnectedBanner
+                        ? "border-linehi/60 bg-raised/70"
+                        : "border-danger/30 bg-danger/10"
+                  }`}
+                >
+                  <Mascot
+                    state={isReconnectingBanner ? "thinking" : "confused"}
+                    tone={themeLight ? "light" : "dark"}
+                    size={40}
+                    className="mt-0.5 shrink-0"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div
+                      className={`font-semibold ${
+                        isReconnectingBanner
+                          ? "text-warn"
+                          : isDisconnectedBanner
+                            ? "text-txt1"
+                            : "text-danger"
+                      }`}
+                    >
+                      会话「{active.name}」
+                      {isReconnectingBanner
+                        ? "正在自动重连…"
+                        : isDisconnectedBanner
+                          ? tabStateLabel("disconnected")
+                          : tabStateLabel("failed")}
+                    </div>
+                    <div className="break-all text-2xs leading-relaxed text-txt2">
+                      {sessionErrors[activeSid]}
+                    </div>
                   </div>
-                  <div className="break-all text-2xs leading-relaxed text-txt2">
-                    {sessionErrors[activeSid]}
-                  </div>
+                  <button
+                    className="h-6 shrink-0 rounded-md bg-accent px-2 text-2xs font-semibold text-onaccent hover:brightness-110"
+                    onClick={() => onReconnect(activeSid)}
+                  >
+                    {isReconnectingBanner ? "立即重试" : isDisconnectedBanner ? "重连" : "重试"}
+                  </button>
+                  <button
+                    className="h-6 shrink-0 rounded-md border border-line bg-raised px-2 text-2xs text-txt1 hover:border-accent/50 hover:text-accent"
+                    onClick={() => onEditProfile(active.profileId)}
+                  >
+                    编辑连接
+                  </button>
+                  <button
+                    className="h-6 shrink-0 rounded-md border border-line bg-raised px-2 text-2xs text-txt2 hover:border-danger/50 hover:text-danger"
+                    onClick={() => onClose(activeSid)}
+                  >
+                    关闭
+                  </button>
+                  <button
+                    className="grid size-6 shrink-0 place-items-center rounded-md text-txt3 hover:bg-raised hover:text-txt1"
+                    title="忽略提示（保留标签）"
+                    onClick={() => onDismissSessionError(activeSid)}
+                  >
+                    <X className="size-3" />
+                  </button>
                 </div>
-                <button
-                  className="h-6 shrink-0 rounded-md bg-accent px-2 text-2xs font-semibold text-onaccent hover:brightness-110"
-                  onClick={() => onReconnect(activeSid)}
-                >
-                  重试
-                </button>
-                <button
-                  className="h-6 shrink-0 rounded-md border border-line bg-raised px-2 text-2xs text-txt1 hover:border-accent/50 hover:text-accent"
-                  onClick={() => onEditProfile(active.profileId)}
-                >
-                  编辑连接
-                </button>
-                <button
-                  className="h-6 shrink-0 rounded-md border border-line bg-raised px-2 text-2xs text-txt2 hover:border-danger/50 hover:text-danger"
-                  onClick={() => onClose(activeSid)}
-                >
-                  关闭
-                </button>
-                <button
-                  className="grid size-6 shrink-0 place-items-center rounded-md text-txt3 hover:bg-raised hover:text-txt1"
-                  title="忽略错误（保留标签）"
-                  onClick={() => onDismissSessionError(activeSid)}
-                >
-                  <X className="size-3" />
-                </button>
-              </div>
-            )}
+              );
+            })()}
             {/* 每个标签一棵窗格树，全部常驻挂载（非活动标签 display:none）：
                 切标签只切可见性，终端实例不卸载，缓冲/回滚不丢。 */}
             <div className="relative flex min-h-0 flex-1 flex-col">

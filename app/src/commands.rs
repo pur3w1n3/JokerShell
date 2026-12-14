@@ -2550,17 +2550,16 @@ pub async fn test_connection(
         }};
     }
 
-    // 编辑已有连接且未重新输入密码时，自动回落读取保险库中已保存的凭证。
-    let saved_cred: Option<jsh_core::Credential> = input
+    // 编辑已有连接时加载已保存的 profile（含跳板机/代理配置）与凭证（未重输密码时自动复用）。
+    let saved_profile: Option<jsh_core::ConnectionProfile> = input
         .profile_id
         .as_deref()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .map(jsh_core::ProfileId)
-        .and_then(|pid| {
-            let store = state.store.as_ref()?;
-            let prof = store.profile(pid)?;
-            store.credential(&prof.credential_ref).ok()
-        });
+        .and_then(|pid| state.store.as_ref()?.profile(pid));
+    let saved_cred: Option<jsh_core::Credential> = saved_profile
+        .as_ref()
+        .and_then(|prof| state.store.as_ref()?.credential(&prof.credential_ref).ok());
 
     // 7 = 本地终端
     if input.kind == 7 {
@@ -2649,40 +2648,11 @@ pub async fn test_connection(
         _ => "TCP",
     };
 
-    // 第 1 步：TCP 连通性探测（快速区分网络不通 vs 凭据认证失败）。
+    // 直接进入目标协议的单次真实建连与凭据认证（不做多余的裸 TCP 预探，
+    // 避免触发严格限流/单会话设备锁死，并兼容经跳板机/代理才能到达的目标）。
     push_log!(&mut logs, format!("开始测试 {proto_label} → {host}:{port}"));
-    let dial_timeout = std::time::Duration::from_secs(6);
-    match tokio::time::timeout(dial_timeout, tokio::net::TcpStream::connect((host, port))).await {
-        Ok(Ok(_stream)) => {
-            push_log!(
-                &mut logs,
-                format!(
-                    "TCP 端口 {host}:{port} 连通（{} ms）",
-                    started.elapsed().as_millis()
-                ),
-            );
-        }
-        Ok(Err(e)) => {
-            push_log!(&mut logs, format!("TCP 连接失败：{e}"));
-            return Ok(TestConnectionResult {
-                ok: false,
-                latency_ms: started.elapsed().as_millis() as u64,
-                message: format!("无法连接到 {host}:{port}：{e}"),
-                logs,
-            });
-        }
-        Err(_) => {
-            push_log!(&mut logs, "TCP 连接超时（6 秒）");
-            return Ok(TestConnectionResult {
-                ok: false,
-                latency_ms: started.elapsed().as_millis() as u64,
-                message: format!("连接 {host}:{port} 超时（6 秒）"),
-                logs,
-            });
-        }
-    }
 
-    let auth_timeout = std::time::Duration::from_secs(12);
+    let auth_timeout = std::time::Duration::from_secs(15);
     let effective_user = if !input.username.trim().is_empty() {
         input.username.trim().to_string()
     } else {
@@ -2797,21 +2767,55 @@ pub async fn test_connection(
             let mut profile =
                 jsh_core::ConnectionProfile::new("test-ssh", jsh_core::Protocol::Ssh, host, port);
             profile.options.legacy_algorithms = input.legacy_algorithms;
+            if let Some(sp) = saved_profile.as_ref() {
+                if !sp.options.jump_hosts.is_empty() {
+                    profile.options.jump_hosts = sp.options.jump_hosts.clone();
+                    push_log!(
+                        &mut logs,
+                        format!(
+                            "复用已保存跳板机链（{} 跳）",
+                            profile.options.jump_hosts.len()
+                        ),
+                    );
+                }
+                if let Some(proxy) = sp.options.proxy.clone() {
+                    push_log!(
+                        &mut logs,
+                        format!(
+                            "复用已保存代理：{:?} {}:{}",
+                            proxy.kind, proxy.host, proxy.port
+                        ),
+                    );
+                    profile.options.proxy = Some(proxy);
+                }
+            }
             let cred = jsh_core::Credential {
                 username: effective_user.clone(),
                 secret,
             };
-            push_log!(&mut logs, "正在执行 SSH 协议握手、密钥交换与凭据认证…");
+            push_log!(
+                &mut logs,
+                "正在建立连接并执行 SSH 协议握手、密钥交换与凭据认证…"
+            );
             let verifier: std::sync::Arc<dyn jsh_core::traits::HostKeyVerifier> =
                 std::sync::Arc::new(jsh_core::traits::InMemoryHostKeyVerifier::default());
+            let jump_resolver = |key: &str| -> Option<jsh_core::Credential> {
+                state
+                    .store
+                    .as_ref()?
+                    .credential(&jsh_core::CredentialRef(key.to_string()))
+                    .ok()
+            };
             match tokio::time::timeout(
                 auth_timeout,
-                jsh_ssh::SshSession::connect_multi(
+                jsh_ssh::SshSession::connect_multi_with_jump_resolver(
                     &profile,
                     std::slice::from_ref(&cred),
                     80,
                     24,
                     verifier,
+                    false,
+                    &jump_resolver,
                 ),
             )
             .await
@@ -3077,7 +3081,7 @@ pub async fn test_connection(
             )
             .await
             {
-                Ok(Ok(session)) => {
+                Ok(Ok(mut session)) => {
                     push_log!(&mut logs, "Telnet NVT 协商完成，读取首屏响应…");
                     if let Ok(Ok(chunk)) = tokio::time::timeout(
                         std::time::Duration::from_secs(2),
@@ -3159,7 +3163,7 @@ pub async fn test_connection(
             cfg.tls_accept_invalid_certs = input.ftps && input.ftps_accept_invalid_certs;
             cfg.timeout_secs = 8;
             match tokio::time::timeout(auth_timeout, jsh_ftp::FtpSession::open(cfg)).await {
-                Ok(Ok(session)) => {
+                Ok(Ok(mut session)) => {
                     let cwd = session.pwd().await.unwrap_or_else(|_| "/".to_string());
                     push_log!(
                         &mut logs,
