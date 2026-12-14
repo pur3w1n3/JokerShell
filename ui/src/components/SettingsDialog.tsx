@@ -69,6 +69,7 @@ import { settingsEqual, shouldAdoptExternalSettings } from "../lib/settingsSync"
 import Mascot from "../lib/mascot";
 import { UpdatePanel } from "./UpdatePanel";
 import { BrandIcon } from "../lib/brandIcon";
+import pkg from "../../package.json";
 
 type Toast = (kind: "error" | "info", text: string) => void;
 
@@ -1484,7 +1485,7 @@ export default function SettingsDialog({
             </span>
             <div className="min-w-0 flex-1">
               <div className="text-sm font-bold leading-tight text-txt1">系统设置</div>
-              <div className="text-2xs text-txt3">v{serverInfo?.version ?? "0.1.0"}</div>
+              <div className="text-2xs text-txt3">v{serverInfo?.version ?? pkg.version}</div>
             </div>
           </div>
           <div className="relative pb-2.5">
@@ -2236,7 +2237,7 @@ export default function SettingsDialog({
                     "{serverInfo?.exePath ?? "app.exe"}" --mcp-server
                   </code>
                   <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-txt3">
-                    <span>版本 {serverInfo?.version ?? "0.1.0"}</span>
+                    <span>版本 {serverInfo?.version ?? pkg.version}</span>
                     <span>传输 {serverInfo?.transport ?? "stdio"}</span>
                     <span>{serverInfo?.tools.length ?? 0} 个工具</span>
                     <span>
@@ -4123,7 +4124,7 @@ export default function SettingsDialog({
                   <div className="min-w-0">
                     <div className="text-sm font-bold text-txt1">JokerShell</div>
                     <div className="text-2xs text-txt3">
-                      版本 v{serverInfo?.version ?? "0.1.0"} · 构建 Tauri 2 + React/TS
+                      版本 v{serverInfo?.version ?? pkg.version} · 构建 Tauri 2 + React/TS
                     </div>
                     <div className="text-2xs text-txt3">
                       本地优先的远程连接工作台
