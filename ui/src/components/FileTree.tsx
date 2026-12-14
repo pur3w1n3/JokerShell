@@ -80,6 +80,10 @@ type FileTreeProps = {
   onNotice: (text: string) => void;
   /** 选中/聚焦节点变化：targetDir 是工具栏新建/上传应作用到的目录。 */
   onSelectionChange: (node: FileNode, targetDir: string) => void;
+  /** 外部/内部拖拽悬停时的目标目录 key（用于高亮与自动展开反馈）。 */
+  dropHoverDir?: string | null;
+  /** 将远端文件直接拖出应用窗口释放时触发下载。 */
+  onDragOutWindow?: (node: FileNode) => void;
 };
 
 const MAX_DEPTH = 8;
@@ -150,6 +154,8 @@ export default function FileTree({
   onNodeCount,
   onNotice,
   onSelectionChange,
+  dropHoverDir = null,
+  onDragOutWindow,
 }: FileTreeProps) {
   const [, forceRender] = useState(0);
   const rerender = useCallback(() => forceRender((n) => n + 1), []);
@@ -517,6 +523,25 @@ export default function FileTree({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [collapseToken]);
 
+  // 拖拽悬停在折叠文件夹上 550ms 后自动展开，方便用户选择深层目标目录。
+  useEffect(() => {
+    const onAutoExpand = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ sid?: number; key?: string }>).detail;
+      if (!detail || detail.sid !== sid || !detail.key) return;
+      const node = nodesRef.current.get(detail.key);
+      if (!node || !node.isDir || node.depth >= MAX_DEPTH) return;
+      if (!expandedRef.current.has(node.key)) {
+        const next = new Set(expandedRef.current);
+        next.add(node.key);
+        setExpandedBoth(next);
+        void loadChildren(node.key, node.fullPath, node.depth, node.parentPath);
+      }
+    };
+    window.addEventListener("jsh:tree-expand", onAutoExpand);
+    return () => window.removeEventListener("jsh:tree-expand", onAutoExpand);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sid, loadChildren]);
+
   /** 节点操作目标：根节点用真实 cwd（FTP），其余目录用自身、文件用父目录。 */
   const targetForNode = (node: FileNode) => {
     if (node.key !== rootPath) return resolveTreeTarget(node);
@@ -575,20 +600,27 @@ export default function FileTree({
     const visibleKids = kids ? kids.filter(nodeMatchesTree) : undefined;
     const canExpand = node.isDir && node.depth < MAX_DEPTH;
     const isSelected = selectedKey === node.key;
+    const dropDir = node.isDir ? targetForNode(node) : undefined;
+    const isDropHovered =
+      !!dropHoverDir && node.isDir && (dropHoverDir === node.key || dropHoverDir === dropDir);
     const indentPx = 8 + node.depth * 14;
 
     return (
       <div key={node.key}>
         <div
           data-file-row="1"
+          data-drop-dir={dropDir}
+          data-drop-key={node.isDir ? node.key : undefined}
           draggable={!isRoot}
           className={`group relative mx-1 flex h-[var(--dens-file-row)] items-center gap-1 rounded-md pr-1.5 transition-colors select-none ${
-            isSelected
-              ? "bg-accentdim/75 text-accent ring-1 ring-inset ring-accent/25"
-              : "hover:bg-raised/65"
+            isDropHovered
+              ? "bg-accentdim/85 text-accent ring-1 ring-inset ring-accent"
+              : isSelected
+                ? "bg-accentdim/75 text-accent ring-1 ring-inset ring-accent/25"
+                : "hover:bg-raised/65"
           } ${dragKey === node.key ? "opacity-40" : ""}`}
           style={{ paddingLeft: indentPx }}
-          title={`${node.name}${node.isDir ? " · 点击展开/折叠" : " · 双击在内置编辑器打开"}`}
+          title={`${node.name}${node.isDir ? " · 点击展开/折叠 · 可拖入上传" : " · 双击在内置编辑器打开 · 拖出即可下载"}`}
           onClick={() => {
             selectNode(node, targetForNode(node));
             if (node.isDir) toggle(node);
@@ -603,7 +635,18 @@ export default function FileTree({
             const d = onDragPayload(node);
             if (d) ev.dataTransfer.setData(d.mime, d.data);
           }}
-          onDragEnd={() => setDragKey(null)}
+          onDragEnd={(ev: DragEvent<HTMLDivElement>) => {
+            setDragKey(null);
+            if (isRoot || !onDragOutWindow) return;
+            const outside =
+              ev.clientX <= 0 ||
+              ev.clientY <= 0 ||
+              ev.clientX >= window.innerWidth ||
+              ev.clientY >= window.innerHeight;
+            if (outside && ev.dataTransfer.dropEffect === "none") {
+              onDragOutWindow(node);
+            }
+          }}
           onDoubleClick={(ev) => {
             ev.stopPropagation();
             if (!node.isDir) onOpen(node);

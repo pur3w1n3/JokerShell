@@ -280,12 +280,58 @@ impl Default for TerminalSettings {
     fn default() -> Self {
         Self {
             font_size: 13,
-            scrollback: 5000,
+            // 2000 行默认回滚兼顾日常排查与 WebView2 渲染内存占用（可在设置中调高）。
+            scrollback: 2000,
             theme: "joker-dark".into(),
             font_family: String::new(),
             line_height: default_line_height(),
             cursor_style: default_cursor_style(),
             confirm_multiline_paste: default_confirm_multiline_paste(),
+        }
+    }
+}
+
+/// 内置 MCP HTTP 服务端配置（运行在当前 GUI 进程内，复用同一客户端状态，无需启动第二个进程）。
+/// 强制 Bearer Token 鉴权；Token 加密存放在凭证保险库，不写入本明文 JSON。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct McpHttpSettings {
+    /// 是否开启内置 MCP HTTP 服务（默认关闭）。
+    pub enabled: bool,
+    /// 监听主机地址（默认 "127.0.0.1"；可设为 "0.0.0.0" 或指定网卡 IP）。
+    #[serde(default = "default_mcp_http_host")]
+    pub host: String,
+    /// 监听端口（默认 18923，范围 1024..=65535）。
+    #[serde(default = "default_mcp_http_port")]
+    pub port: u16,
+    /// 授权级别："read"（默认只读）| "write" | "dangerous"。
+    #[serde(default = "default_mcp_http_grant_level")]
+    pub grant_level: String,
+    /// 是否允许访问工作根目录以外的本机路径（应用自身 data/ 与日志仍始终拒绝）。
+    #[serde(default)]
+    pub allow_local_fs: bool,
+}
+
+fn default_mcp_http_host() -> String {
+    "127.0.0.1".into()
+}
+
+fn default_mcp_http_port() -> u16 {
+    18923
+}
+
+fn default_mcp_http_grant_level() -> String {
+    "read".into()
+}
+
+impl Default for McpHttpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: default_mcp_http_host(),
+            port: default_mcp_http_port(),
+            grant_level: default_mcp_http_grant_level(),
+            allow_local_fs: false,
         }
     }
 }
@@ -386,6 +432,9 @@ pub struct AppSettings {
     /// MCP 服务端授权的 IP / 主机 / 连接别名范围（用于生成 `--mcp-allow host:<值>`，与标签取并集）。
     #[serde(default)]
     pub mcp_allowed_hosts: Vec<String>,
+    /// 内置 MCP HTTP 服务配置（复用当前 GUI 进程，强制 Bearer Auth）。
+    #[serde(default)]
+    pub mcp_http: McpHttpSettings,
 }
 
 impl Default for AppSettings {
@@ -404,6 +453,7 @@ impl Default for AppSettings {
             graphics: GraphicsSettings::default(),
             mcp_allowed_tags: Vec::new(),
             mcp_allowed_hosts: Vec::new(),
+            mcp_http: McpHttpSettings::default(),
         }
     }
 }

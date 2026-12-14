@@ -4457,21 +4457,72 @@ function FilePanel({
       : dtTypes(dt).includes(LOCAL_DRAG_MIME) || dtTypes(dt).includes("Files");
   };
 
+  const [dropHoverDir, setDropHoverDir] = useState<string | null>(null);
+  const dropHoverDirRef = useRef<string | null>(null);
+  const hoverExpandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastHoverKeyRef = useRef<string | null>(null);
+
+  const clearHoverExpand = useCallback(() => {
+    if (hoverExpandTimerRef.current) {
+      clearTimeout(hoverExpandTimerRef.current);
+      hoverExpandTimerRef.current = null;
+    }
+    lastHoverKeyRef.current = null;
+    dropHoverDirRef.current = null;
+    setDropHoverDir(null);
+  }, []);
+
+  /** 根据屏幕 CSS 坐标命中当前悬停的文件夹行，并启动 550ms 自动展开定时器。 */
+  const updateHoverDropTarget = useCallback(
+    (clientX: number, clientY: number) => {
+      const hit = document
+        .elementFromPoint(clientX, clientY)
+        ?.closest<HTMLElement>("[data-drop-dir]");
+      const dir = hit?.getAttribute("data-drop-dir") ?? null;
+      const key = hit?.getAttribute("data-drop-key") ?? dir;
+      dropHoverDirRef.current = dir;
+      setDropHoverDir(dir);
+      if (key === lastHoverKeyRef.current) return;
+      if (hoverExpandTimerRef.current) {
+        clearTimeout(hoverExpandTimerRef.current);
+        hoverExpandTimerRef.current = null;
+      }
+      lastHoverKeyRef.current = key;
+      if (!dir || !key) return;
+      hoverExpandTimerRef.current = setTimeout(() => {
+        hoverExpandTimerRef.current = null;
+        if (fileView === "tree") {
+          window.dispatchEvent(
+            new CustomEvent("jsh:tree-expand", { detail: { sid, key } }),
+          );
+        } else {
+          enterDir(dir);
+        }
+      }, 550);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sid, fileView],
+  );
+
   const onPanelDragOver = (ev: DragEvent<HTMLDivElement>) => {
     if (!acceptsDrop(ev.dataTransfer)) return;
     ev.preventDefault();
     ev.dataTransfer.dropEffect = "copy";
     setDropActive(true);
+    updateHoverDropTarget(ev.clientX, ev.clientY);
   };
 
   const onPanelDragLeave = (ev: DragEvent<HTMLDivElement>) => {
     if (!ev.currentTarget.contains(ev.relatedTarget as Node | null)) {
       setDropActive(false);
+      clearHoverExpand();
     }
   };
 
   const onPanelDrop = (ev: DragEvent<HTMLDivElement>) => {
+    const targetDir = dropHoverDirRef.current || toolbarDir();
     setDropActive(false);
+    clearHoverExpand();
     if (isLocal) {
       // 本地面板：远端条目拖入 → 下载（sid 必须匹配，避免串台）；
       // 本地面板条目拖入 → 本地复制（纳入统一传输中心）。
@@ -4494,7 +4545,7 @@ function FilePanel({
           return;
         }
         void api
-          .localCopy(lp.path, joinPath(toolbarDir(), lp.name))
+          .localCopy(lp.path, joinPath(targetDir, lp.name))
           .then(refresh)
           .catch((e) => showNotice(`本地复制失败：${String(e)}`));
       }
@@ -4503,7 +4554,7 @@ function FilePanel({
     // 远端面板：只处理上传，忽略从远端拖回来的条目。
     if (dtTypes(ev.dataTransfer).includes(REMOTE_DRAG_MIME)) {
       ev.preventDefault();
-      showNotice("远程条目请拖到终端/本地面板下载");
+      showNotice("远程条目请拖到终端、本地面板或窗口外下载");
       return;
     }
     const localRaw = ev.dataTransfer.getData(LOCAL_DRAG_MIME);
@@ -4511,19 +4562,27 @@ function FilePanel({
       ev.preventDefault();
       const lp = parseDragPayload<LocalDragPayload>(localRaw);
       if (lp) {
-        void upload({ path: lp.path, isDir: lp.isDir });
+        if (lp.isDir && isSftp) {
+          void runBusy("目录上传", async () => {
+            const msg = await api.uploadCompressed(sid, lp.path, targetDir);
+            refresh();
+            onToast("info", msg || `目录上传完成：${lp.name}`);
+          });
+          return;
+        }
+        void upload({ path: lp.path, isDir: lp.isDir }, targetDir);
         return;
       }
     }
     if (dtTypes(ev.dataTransfer).includes("Files")) {
       ev.preventDefault();
       // WebView 里拿不到系统拖拽文件的真实路径，弹框确认；
-      // FTP 目录改为目录选择框，选完后递归上传。
+      // FTP/SMB 目录改为目录选择框，选完后递归上传。
       if ((isFtp || isSmb) && dragHasDirectory(ev.dataTransfer)) {
-        void uploadDir();
+        void uploadDir(targetDir);
         return;
       }
-      void upload();
+      void upload(undefined, targetDir);
     }
   };
 
@@ -4847,28 +4906,38 @@ function FilePanel({
     window.addEventListener("jsh:file-search", onFileSearch);
     return () => window.removeEventListener("jsh:file-search", onFileSearch);
   }, []);
-  const osDropRef = useRef<(paths: string[]) => void>(() => {});
-  osDropRef.current = (paths) => {
+  const osDropRef = useRef<(paths: string[], targetDir?: string) => void>(() => {});
+  osDropRef.current = (paths, targetDir) => {
+    const destDir = targetDir || toolbarDir();
     void (async () => {
-      for (const path of paths) {
-        const info = await api.localPathInfo(path).catch(() => null);
+      for (const localPath of paths) {
+        const info = await api.localPathInfo(localPath).catch(() => null);
         if (!info?.exists) continue;
         if (isLocal) {
           if (info.isDir) {
             showNotice("本地面板暂不支持拖入目录复制（请选择文件）");
             continue;
           }
-          await upload({ path, isDir: false });
+          await upload({ path: localPath, isDir: false }, destDir);
           continue;
         }
-        if (info.isDir && !(isFtp || isSmb)) {
-          showNotice("目录上传仅支持 FTP / SMB 会话");
+        if (info.isDir && isSftp) {
+          await runBusy("目录上传", async () => {
+            const msg = await api.uploadCompressed(sid, localPath, destDir);
+            refresh();
+            onToast("info", msg || `目录上传完成：${localPath.split(/[\\/]/).pop() ?? localPath}`);
+          });
           continue;
         }
-        await upload({ path, isDir: info.isDir });
+        await upload({ path: localPath, isDir: info.isDir }, destDir);
       }
     })();
   };
+  const updateHoverDropTargetRef = useRef(updateHoverDropTarget);
+  updateHoverDropTargetRef.current = updateHoverDropTarget;
+  const clearHoverExpandRef = useRef(clearHoverExpand);
+  clearHoverExpandRef.current = clearHoverExpand;
+
   useEffect(() => {
     if (!isTauri) return;
     let disposed = false;
@@ -4883,10 +4952,16 @@ function FilePanel({
         if (rect.width <= 0 || rect.height <= 0) return;
         const payload = event.payload;
         const dpr = window.devicePixelRatio || 1;
-        const pos =
-          "position" in payload && payload.position
-            ? { x: payload.position.x / dpr, y: payload.position.y / dpr }
-            : null;
+        // Tauri 2 PhysicalPosition 在不同 DPI/Webview 缩放下：优先按 dpr 折算 CSS 坐标，
+        // 若未命中且原始坐标恰好落在面板内则回退原始坐标，避免高分屏缩放导致拖入失效。
+        let pos: { x: number; y: number } | null = null;
+        if ("position" in payload && payload.position) {
+          const scaled = { x: payload.position.x / dpr, y: payload.position.y / dpr };
+          const rawPos = { x: payload.position.x, y: payload.position.y };
+          const inRect = (p: { x: number; y: number }) =>
+            p.x >= rect.left && p.x <= rect.right && p.y >= rect.top && p.y <= rect.bottom;
+          pos = inRect(scaled) ? scaled : inRect(rawPos) ? rawPos : scaled;
+        }
         const inside =
           pos != null &&
           pos.x >= rect.left &&
@@ -4895,11 +4970,19 @@ function FilePanel({
           pos.y <= rect.bottom;
         if (payload.type === "enter" || payload.type === "over") {
           setDropActive(inside);
+          if (inside && pos) {
+            updateHoverDropTargetRef.current(pos.x, pos.y);
+          } else {
+            clearHoverExpandRef.current();
+          }
         } else if (payload.type === "leave") {
           setDropActive(false);
+          clearHoverExpandRef.current();
         } else if (payload.type === "drop") {
+          const hoveredDir = dropHoverDirRef.current ?? undefined;
           setDropActive(false);
-          if (inside) osDropRef.current(payload.paths ?? []);
+          clearHoverExpandRef.current();
+          if (inside) osDropRef.current(payload.paths ?? [], hoveredDir);
         }
       });
       if (disposed) {
@@ -4911,6 +4994,7 @@ function FilePanel({
     return () => {
       disposed = true;
       unlisten?.();
+      clearHoverExpandRef.current();
     };
   }, []);
 
@@ -5484,11 +5568,15 @@ function FilePanel({
               <div
                 key={e.name}
                 data-file-row="1"
+                data-drop-dir={e.isDir ? entryTargetPath : undefined}
+                data-drop-key={e.isDir ? entryTargetPath : undefined}
                 draggable
                 className={`group mx-1 flex h-[var(--dens-file-row)] items-center gap-2 rounded-md px-2 transition-colors select-none ${
-                  isSelected
-                    ? "bg-accentdim/75 text-accent ring-1 ring-inset ring-accent/25"
-                    : "hover:bg-raised/65"
+                  e.isDir && dropHoverDir === entryTargetPath
+                    ? "bg-accentdim/85 text-accent ring-1 ring-inset ring-accent"
+                    : isSelected
+                      ? "bg-accentdim/75 text-accent ring-1 ring-inset ring-accent/25"
+                      : "hover:bg-raised/65"
                 } ${dragName === e.name ? "opacity-40" : ""}`}
                 title={`${fileTypeLabel(e.name, e.isDir)} · ${e.isDir ? "单击进入目录" : "双击在内置编辑器打开"}${isLocal ? "" : " · 拖出下载"}`}
                 onClick={() => {
@@ -5535,7 +5623,24 @@ function FilePanel({
                     ev.dataTransfer.setData(REMOTE_DRAG_MIME, JSON.stringify(payload));
                   }
                 }}
-                onDragEnd={() => setDragName(null)}
+                onDragEnd={(ev) => {
+                  setDragName(null);
+                  if (isLocal) return;
+                  const outside =
+                    ev.clientX <= 0 ||
+                    ev.clientY <= 0 ||
+                    ev.clientX >= window.innerWidth ||
+                    ev.clientY >= window.innerHeight;
+                  if (outside && ev.dataTransfer.dropEffect === "none") {
+                    onRemoteDownload({
+                      sid,
+                      name: e.name,
+                      path: currentPath(e.name),
+                      mode: isSmb ? "smb" : isFtp ? "ftp" : "sftp",
+                      isDir: e.isDir,
+                    });
+                  }
+                }}
                 onDoubleClick={() => openEntry(e)}
                 onContextMenu={openRowMenu}
               >
@@ -5627,6 +5732,19 @@ function FilePanel({
           showHidden={showHidden}
           sortKey={sortKey}
           sortDir={sortDir}
+          dropHoverDir={dropHoverDir}
+          onDragOutWindow={
+            isLocal
+              ? undefined
+              : (node) =>
+                  onRemoteDownload({
+                    sid,
+                    name: node.name,
+                    path: node.fullPath,
+                    mode: isSmb ? "smb" : isFtp ? "ftp" : "sftp",
+                    isDir: node.isDir,
+                  })
+          }
           onOpen={(node) => openEntry(node, node.fullPath)}
           onDownload={(node) => void download(node.name, node.fullPath)}
           onContextMenu={(ev, node, parentPath) => {

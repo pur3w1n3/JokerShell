@@ -1856,7 +1856,14 @@ pub fn save_settings(
     .ok();
     let runtime = state.runtime.clone();
     let servers = settings.mcp_servers.clone();
+    let state_for_http = Arc::new(state.inner().clone());
+    let settings_for_http = settings.clone();
     tauri::async_runtime::spawn(async move {
+        // 同步刷新内置 MCP HTTP 服务（地址/端口/权限/标签范围实时生效）
+        let _ = state_for_http
+            .mcp_http
+            .reconcile(state_for_http.clone(), &settings_for_http)
+            .await;
         // 关闭不再启用/已移除的连接
         let ids: Vec<String> = servers.iter().map(|s| s.id.clone()).collect();
         for (id, _) in runtime.mcp.status().await {
@@ -2235,6 +2242,71 @@ pub fn mcp_server_info(state: State<AppState>) -> McpServerInfoDto {
             .display()
             .to_string(),
     }
+}
+
+/// 读取内置 MCP HTTP 服务实时状态（不含明文 Token）。
+#[tauri::command]
+pub fn mcp_http_status(state: State<AppState>) -> crate::mcp_http::McpHttpStatus {
+    let settings = AppSettings::load(state.store.as_deref());
+    state.mcp_http.status(&state, &settings)
+}
+
+/// 实时应用内置 MCP HTTP 服务配置（开关/监听地址/端口/权限级别/授权范围），立即生效并落盘。
+#[tauri::command]
+pub async fn mcp_http_apply(
+    state: State<'_, AppState>,
+    enabled: bool,
+    host: String,
+    port: u16,
+    grant_level: String,
+    allow_local_fs: bool,
+    allowed_tags: Vec<String>,
+    allowed_hosts: Vec<String>,
+) -> Result<crate::mcp_http::McpHttpApplyResult, String> {
+    let mut settings = AppSettings::load(state.store.as_deref());
+    settings.mcp_http.enabled = enabled;
+    settings.mcp_http.host = host.trim().to_string();
+    settings.mcp_http.port = port;
+    settings.mcp_http.grant_level = match grant_level.trim().to_ascii_lowercase().as_str() {
+        "write" => "write".into(),
+        "dangerous" => "dangerous".into(),
+        _ => "read".into(),
+    };
+    settings.mcp_http.allow_local_fs = allow_local_fs;
+    settings.mcp_allowed_tags = allowed_tags;
+    settings.mcp_allowed_hosts = allowed_hosts;
+
+    let state_arc = Arc::new(state.inner().clone());
+    let result = state
+        .mcp_http
+        .reconcile(state_arc, &settings)
+        .await?;
+    settings.save(state.store.as_deref())?;
+    Ok(result)
+}
+
+/// 轮换内置 MCP HTTP Auth Token（立即生效，返回新 Token 供界面仅此一次展示）。
+#[tauri::command]
+pub async fn mcp_http_rotate_token(
+    state: State<'_, AppState>,
+) -> Result<crate::mcp_http::McpHttpApplyResult, String> {
+    let settings = AppSettings::load(state.store.as_deref());
+    let (status, token) = state.mcp_http.rotate_token(&state, &settings).await?;
+    Ok(crate::mcp_http::McpHttpApplyResult {
+        status,
+        newly_generated_token: Some(token),
+    })
+}
+
+/// 通过校验凭证保险库主口令查看历史 MCP Auth Token（keyring 后端无主口令直接读取）。
+#[tauri::command]
+pub fn mcp_http_reveal_token(
+    state: State<AppState>,
+    passphrase: Option<String>,
+) -> Result<String, String> {
+    state
+        .mcp_http
+        .reveal_token(&state, passphrase.as_deref())
 }
 
 /// 读取 MCP 审计文件末尾若干行（GUI 内查看；MCP 模式本身写入同一文件）。
@@ -5658,6 +5730,7 @@ mod tests {
             gfx_hub: Arc::new(crate::gfx_hub::GfxHub::default()),
             known_hosts: verifier,
             transfers: runtime.transfers(),
+            mcp_http: Arc::new(crate::mcp_http::McpHttpManager::default()),
         };
         (app, store, dir)
     }

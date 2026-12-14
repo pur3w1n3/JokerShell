@@ -9,6 +9,7 @@ use jsh_store::AppStore;
 use crate::audit::AuditLogger;
 use crate::runtime::AppRuntime;
 
+#[derive(Clone)]
 pub struct AppState {
     pub bus: Arc<EventBus>,
     /// 运行时句柄（供命令层扩展使用）。
@@ -33,4 +34,6 @@ pub struct AppState {
     pub known_hosts: Arc<jsh_store::KnownHostsStore>,
     /// 统一传输中心（所有协议共用；与 AppRuntime 内的是同一个实例）。
     pub transfers: Arc<crate::transfers::TransferRegistry>,
+    /// 内置 MCP HTTP 服务端管理器（复用本 GUI 进程状态，支持热启停与实时改配）。
+    pub mcp_http: Arc<crate::mcp_http::McpHttpManager>,
 }

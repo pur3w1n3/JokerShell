@@ -13,6 +13,7 @@ mod gfx_hub;
 mod logging;
 mod mcp_caps;
 mod mcp_grants;
+mod mcp_http;
 mod mcp_server;
 mod metrics;
 mod runtime;
@@ -528,6 +529,7 @@ fn main() {
             gfx_hub: Arc::new(gfx_hub::GfxHub::default()),
             known_hosts: verifier.clone(),
             transfers: runtime.transfers(),
+            mcp_http: Arc::new(mcp_http::McpHttpManager::default()),
         });
         let server = Arc::new(jsh_mcp::server::JshMcpServer::new(Arc::new(
             mcp_server::AppBackend::new(mcp_state),
@@ -578,6 +580,7 @@ fn main() {
             gfx_hub: Arc::new(gfx_hub::GfxHub::default()),
             known_hosts: verifier.clone(),
             transfers: runtime.transfers(),
+            mcp_http: Arc::new(mcp_http::McpHttpManager::default()),
         };
         let rt_loop = runtime.clone();
         rt.spawn(async move { rt_loop.run().await });
@@ -723,7 +726,35 @@ fn main() {
         gfx_hub: gfx_hub.clone(),
         known_hosts: verifier,
         transfers: runtime.transfers(),
+        mcp_http: Arc::new(mcp_http::McpHttpManager::default()),
     };
+
+    // GUI 启动时若上次开启了内置 MCP HTTP 服务，自动在当前进程内拉起（复用同一客户端）。
+    if app_settings.mcp_http.enabled {
+        let state_for_mcp = Arc::new(state.clone());
+        let settings_for_mcp = app_settings.clone();
+        rt.spawn(async move {
+            if let Err(e) = state_for_mcp
+                .mcp_http
+                .reconcile(state_for_mcp.clone(), &settings_for_mcp)
+                .await
+            {
+                tracing::warn!("启动时自动拉起内置 MCP HTTP 服务失败: {e}");
+            }
+        });
+    }
+
+    // Windows WebView2 内存瘦身：关闭用不到的 Chromium 后台服务/扩展/同步/SmartScreen，
+    // 并限制 V8 老生代堆上限，降低空闲与长时间使用时的渲染内存占用（不覆盖用户自定义参数）。
+    #[cfg(windows)]
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        std::env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--disable-features=msEdgeSmartScreen,Translate,MediaRouter,CalculateNativeWinOcclusion \
+             --disable-background-networking --disable-component-update --disable-extensions \
+             --disable-sync --js-flags=--max-old-space-size=256",
+        );
+    }
 
     let runtime_for_persist = runtime.clone();
     // 主窗口几何持久化：启动恢复大小/位置/最大化，移动/缩放时跟踪，关闭前落盘。
@@ -877,6 +908,10 @@ fn main() {
             commands::mcp_status,
             commands::mcp_call_tool,
             commands::mcp_server_info,
+            commands::mcp_http_status,
+            commands::mcp_http_apply,
+            commands::mcp_http_rotate_token,
+            commands::mcp_http_reveal_token,
             commands::mcp_audit_tail,
             commands::add_forward,
             commands::remove_forward,

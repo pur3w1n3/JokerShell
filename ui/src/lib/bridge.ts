@@ -490,6 +490,8 @@ export interface AppSettings {
   mcpAllowedTags?: string[];
   /** MCP 服务端授权的 IP / 主机 / 连接别名范围（生成 `--mcp-allow host:<值>`）。 */
   mcpAllowedHosts?: string[];
+  /** 内置 MCP HTTP 服务配置（复用当前 GUI 进程，强制 Bearer Auth）。 */
+  mcpHttp?: McpHttpSettings;
   /** 全局界面密度：comfortable（默认）/ compact。旧后端缺失时按 comfortable。 */
   uiDensity?: "comfortable" | "compact";
   /** 图形会话规格（分辨率 / 帧率）；旧后端缺失时按 1600×900@30。 */
@@ -544,6 +546,36 @@ export interface McpServerTool {
   description: string;
   /** ReadOnly | Write | Dangerous */
   risk: string;
+}
+
+export interface McpHttpSettings {
+  enabled: boolean;
+  host: string;
+  port: number;
+  grantLevel: "read" | "write" | "dangerous";
+  allowLocalFs: boolean;
+}
+
+export interface McpHttpStatus {
+  running: boolean;
+  enabled: boolean;
+  host: string;
+  port: number;
+  bindAddr: string;
+  url: string;
+  hasToken: boolean;
+  tokenMask: string;
+  lastError?: string | null;
+  grantLevel: "read" | "write" | "dangerous";
+  allowLocalFs: boolean;
+  allowedTags: string[];
+  allowedHosts: string[];
+  authRequiresVaultPassphrase: boolean;
+}
+
+export interface McpHttpApplyResult {
+  status: McpHttpStatus;
+  newlyGeneratedToken?: string | null;
 }
 
 export interface McpServerInfo {
@@ -736,6 +768,16 @@ function normalizeSettings(raw: AppSettings): AppSettings {
     // 与 currentSettings() 的字段集保持一致，避免设置弹框的同步比较因缺键永远不相等。
     mcpAllowedTags: raw.mcpAllowedTags ?? [],
     mcpAllowedHosts: raw.mcpAllowedHosts ?? [],
+    mcpHttp: {
+      enabled: raw.mcpHttp?.enabled ?? false,
+      host: raw.mcpHttp?.host || "127.0.0.1",
+      port: raw.mcpHttp?.port ?? 18923,
+      grantLevel:
+        raw.mcpHttp?.grantLevel === "write" || raw.mcpHttp?.grantLevel === "dangerous"
+          ? raw.mcpHttp.grantLevel
+          : "read",
+      allowLocalFs: raw.mcpHttp?.allowLocalFs ?? false,
+    },
     // 旧后端没有自动工具调用设置：默认关闭（与后端一致）。
     ai: {
       ...raw.ai,
@@ -755,7 +797,7 @@ function normalizeSettings(raw: AppSettings): AppSettings {
     },
     terminal: {
       fontSize: raw.terminal?.fontSize ?? 13,
-      scrollback: raw.terminal?.scrollback ?? 5000,
+      scrollback: raw.terminal?.scrollback ?? 2000,
       theme: raw.terminal?.theme || "joker-dark",
       fontFamily: raw.terminal?.fontFamily ?? "",
       lineHeight: raw.terminal?.lineHeight ?? 1.25,
@@ -1408,6 +1450,57 @@ export const api = {
   async mcpServerInfo(): Promise<McpServerInfo> {
     if (!isTauri) return mock.mcpServerInfo();
     return tauriInvoke("mcp_server_info");
+  },
+  /** 读取内置 MCP HTTP 服务实时状态（不含明文 Token）。 */
+  async mcpHttpStatus(): Promise<McpHttpStatus> {
+    if (!isTauri) {
+      return {
+        running: false,
+        enabled: false,
+        host: "127.0.0.1",
+        port: 18923,
+        bindAddr: "127.0.0.1:18923",
+        url: "http://127.0.0.1:18923/mcp",
+        hasToken: false,
+        tokenMask: "",
+        lastError: null,
+        grantLevel: "read",
+        allowLocalFs: false,
+        allowedTags: [],
+        allowedHosts: [],
+        authRequiresVaultPassphrase: false,
+      };
+    }
+    return tauriInvoke("mcp_http_status");
+  },
+  /** 实时应用内置 MCP HTTP 配置（立即启停或热更新策略，首次启用返回一次性明文 Token）。 */
+  async mcpHttpApply(params: {
+    enabled: boolean;
+    host: string;
+    port: number;
+    grantLevel: "read" | "write" | "dangerous";
+    allowLocalFs: boolean;
+    allowedTags: string[];
+    allowedHosts: string[];
+  }): Promise<McpHttpApplyResult> {
+    if (!isTauri) {
+      const status = await this.mcpHttpStatus();
+      return { status: { ...status, ...params, running: params.enabled }, newlyGeneratedToken: null };
+    }
+    return tauriInvoke("mcp_http_apply", params);
+  },
+  /** 重置内置 MCP HTTP Bearer Token（立即生效并返回一次性明文 Token）。 */
+  async mcpHttpRotateToken(): Promise<McpHttpApplyResult> {
+    if (!isTauri) {
+      const status = await this.mcpHttpStatus();
+      return { status, newlyGeneratedToken: "jsh_mcp_mock_token" };
+    }
+    return tauriInvoke("mcp_http_rotate_token");
+  },
+  /** 校验保险库主口令后查看历史 MCP Auth Token（keyring 后端无需主口令）。 */
+  async mcpHttpRevealToken(passphrase?: string): Promise<string> {
+    if (!isTauri) return "jsh_mcp_mock_token";
+    return tauriInvoke("mcp_http_reveal_token", { passphrase: passphrase ?? null });
   },
   /** MCP 审计文件末尾若干行（GUI 内查看；MCP 进程写入同一文件）。 */
   async mcpAuditTail(limit = 100): Promise<string[]> {

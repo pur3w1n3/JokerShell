@@ -261,9 +261,10 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
   scrollbar-width: auto !important;
   overflow-y: auto !important;
 }
+/* 12px 宽点击热区 + 静止时 4px 细视觉，悬停时 border 收窄至 1px 让滑块自然放大到 10px 方便上下拖动 */
 .jsh-term-host .xterm-viewport::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 12px;
+  height: 12px;
   background: transparent;
 }
 .jsh-term-host .xterm-viewport::-webkit-scrollbar-track {
@@ -273,25 +274,29 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
   background: transparent;
 }
 .jsh-term-host[data-term-dark="true"] .xterm-viewport::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.18);
   border-radius: 999px;
-  border: 2px solid transparent;
+  border: 4px solid transparent;
   background-clip: padding-box;
+  min-height: 32px;
 }
-.jsh-term-host[data-term-dark="true"] .xterm-viewport::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--color-accent) 55%, rgba(255, 255, 255, 0.28));
-  border: 2px solid transparent;
+.jsh-term-host[data-term-dark="true"] .xterm-viewport::-webkit-scrollbar-thumb:hover,
+.jsh-term-host[data-term-dark="true"] .xterm-viewport::-webkit-scrollbar-thumb:active {
+  background: color-mix(in srgb, var(--color-accent) 68%, rgba(255, 255, 255, 0.35));
+  border: 1px solid transparent;
   background-clip: padding-box;
 }
 .jsh-term-host[data-term-dark="false"] .xterm-viewport::-webkit-scrollbar-thumb {
-  background: rgba(15, 23, 42, 0.16);
+  background: rgba(15, 23, 42, 0.22);
   border-radius: 999px;
-  border: 2px solid transparent;
+  border: 4px solid transparent;
   background-clip: padding-box;
+  min-height: 32px;
 }
-.jsh-term-host[data-term-dark="false"] .xterm-viewport::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--color-accent) 55%, rgba(15, 23, 42, 0.32));
-  border: 2px solid transparent;
+.jsh-term-host[data-term-dark="false"] .xterm-viewport::-webkit-scrollbar-thumb:hover,
+.jsh-term-host[data-term-dark="false"] .xterm-viewport::-webkit-scrollbar-thumb:active {
+  background: color-mix(in srgb, var(--color-accent) 65%, rgba(15, 23, 42, 0.35));
+  border: 1px solid transparent;
   background-clip: padding-box;
 }
 

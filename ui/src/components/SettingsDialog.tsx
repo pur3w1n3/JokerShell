@@ -5,7 +5,10 @@ import {
   ChevronDown,
   Cog,
   Copy,
+  Eye,
+  EyeOff,
   HardDrive,
+  KeyRound,
   Keyboard,
   Loader2,
   Maximize2,
@@ -15,6 +18,7 @@ import {
   Play,
   PlugZap,
   Plus,
+  RefreshCw,
   ScrollText,
   Search,
   Send,
@@ -33,6 +37,7 @@ import {
   type AiAccessPolicy,
   type AiProviderType,
   type AppSettings,
+  type McpHttpStatus,
   type McpServerConfig,
   type McpServerInfo,
   type McpToolInfo,
@@ -403,6 +408,26 @@ const MCP_CLIENTS: { id: McpClientKind; name: string; path: string }[] = [
 ];
 
 /** 生成外部客户端配置：command 用真实 exe 路径，args 含授权参数。 */
+function buildMcpHttpClientConfig(
+  kind: McpClientKind,
+  url: string,
+  tokenOrPlaceholder: string,
+): string {
+  const headers = { Authorization: `Bearer ${tokenOrPlaceholder}` };
+  if (kind === "vscode") {
+    return JSON.stringify(
+      { servers: { jokershell: { type: "http", url, headers } } },
+      null,
+      2,
+    );
+  }
+  return JSON.stringify(
+    { mcpServers: { jokershell: { url, headers } } },
+    null,
+    2,
+  );
+}
+
 function buildMcpClientConfig(
   kind: McpClientKind,
   exePath: string,
@@ -573,6 +598,16 @@ function normalizeSettings(s: AppSettings): AppSettings {
     // 弹框会一直把外部更新当成“有未保存编辑”。
     mcpAllowedTags: [...(s.mcpAllowedTags ?? [])],
     mcpAllowedHosts: [...(s.mcpAllowedHosts ?? [])],
+    mcpHttp: {
+      enabled: s.mcpHttp?.enabled ?? false,
+      host: s.mcpHttp?.host || "127.0.0.1",
+      port: s.mcpHttp?.port ?? 18923,
+      grantLevel:
+        s.mcpHttp?.grantLevel === "write" || s.mcpHttp?.grantLevel === "dangerous"
+          ? s.mcpHttp.grantLevel
+          : "read",
+      allowLocalFs: s.mcpHttp?.allowLocalFs ?? false,
+    },
     graphics: {
       resolution: s.graphics?.resolution ?? "1600x900",
       fps: s.graphics?.fps ?? 30,
@@ -690,8 +725,36 @@ export default function SettingsDialog({
   const [calling, setCalling] = useState(false);
   // ── MCP 服务端信息 / 客户端配置模板 / 审计日志 ──
   const [serverInfo, setServerInfo] = useState<McpServerInfo | null>(null);
-  const [configTarget, setConfigTarget] = useState<McpClientKind>("claude");
-  const [allowLevel, setAllowLevel] = useState<"read" | "write" | "dangerous">("read");
+  const [configTarget, setConfigTarget] = useState<McpClientKind>("cursor");
+  const [mcpConfigMode, setMcpConfigMode] = useState<"http" | "stdio">("http");
+  const [allowLevel, setAllowLevel] = useState<"read" | "write" | "dangerous">(
+    () =>
+      initial.mcpHttp?.grantLevel === "write" || initial.mcpHttp?.grantLevel === "dangerous"
+        ? initial.mcpHttp.grantLevel
+        : "read",
+  );
+  const [mcpHttpEnabled, setMcpHttpEnabled] = useState<boolean>(
+    () => initial.mcpHttp?.enabled ?? false,
+  );
+  const [mcpHttpHost, setMcpHttpHost] = useState<string>(
+    () => initial.mcpHttp?.host || "127.0.0.1",
+  );
+  const [mcpHttpPort, setMcpHttpPort] = useState<string>(
+    () => String(initial.mcpHttp?.port ?? 18923),
+  );
+  const [mcpHttpAllowLocalFs, setMcpHttpAllowLocalFs] = useState<boolean>(
+    () => initial.mcpHttp?.allowLocalFs ?? false,
+  );
+  const [mcpHttpStatus, setMcpHttpStatus] = useState<McpHttpStatus | null>(null);
+  const [mcpHttpBusy, setMcpHttpBusy] = useState(false);
+  const [mcpHttpError, setMcpHttpError] = useState("");
+  /** 仅在首次开启/重置/主口令解锁后暂存于内存，关闭设置页自动销毁。 */
+  const [mcpVisibleToken, setMcpVisibleToken] = useState<string | null>(null);
+  const [mcpTokenOnceBanner, setMcpTokenOnceBanner] = useState(false);
+  const [mcpRevealOpen, setMcpRevealOpen] = useState(false);
+  const [mcpRevealPass, setMcpRevealPass] = useState("");
+  const [mcpRevealErr, setMcpRevealErr] = useState("");
+  const [mcpRevealBusy, setMcpRevealBusy] = useState(false);
   const [mcpAllowedTags, setMcpAllowedTags] = useState<string[]>(
     () => initial.mcpAllowedTags ?? [],
   );
@@ -738,6 +801,13 @@ export default function SettingsDialog({
     uiDensity,
     mcpAllowedTags,
     mcpAllowedHosts,
+    mcpHttp: {
+      enabled: mcpHttpEnabled,
+      host: mcpHttpHost.trim() || "127.0.0.1",
+      port: Math.min(65535, Math.max(1024, Number(mcpHttpPort) || 18923)),
+      grantLevel: allowLevel,
+      allowLocalFs: mcpHttpAllowLocalFs,
+    },
   });
 
   const providerType: AiProviderType =
@@ -1442,9 +1512,154 @@ export default function SettingsDialog({
     baselineRef.current,
   );
 
-  // MCP 客户端配置模板：command 用后端返回的真实 exe 路径，args 随授权级别与连接授权范围变化。
+  const mcpHttpInitRef = useRef(false);
+  useEffect(() => {
+    void api
+      .mcpHttpStatus()
+      .then((st) => {
+        setMcpHttpStatus(st);
+        setMcpHttpEnabled(st.enabled);
+        setMcpHttpHost(st.host || "127.0.0.1");
+        setMcpHttpPort(String(st.port || 18923));
+        setMcpHttpAllowLocalFs(st.allowLocalFs);
+        setAllowLevel(st.grantLevel);
+        mcpHttpInitRef.current = true;
+      })
+      .catch(() => {});
+  }, []);
+
+  /** 实时应用内置 MCP HTTP 服务配置（改开关、地址、端口、权限、连接范围均即时生效）。 */
+  const applyMcpHttpNow = async (overrides?: {
+    enabled?: boolean;
+    host?: string;
+    port?: number;
+    grantLevel?: "read" | "write" | "dangerous";
+    allowLocalFs?: boolean;
+    allowedTags?: string[];
+    allowedHosts?: string[];
+    silent?: boolean;
+  }) => {
+    const nextEnabled = overrides?.enabled ?? mcpHttpEnabled;
+    const nextHost = (overrides?.host ?? mcpHttpHost).trim() || "127.0.0.1";
+    const parsedPort = overrides?.port ?? Number(mcpHttpPort);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
+      setMcpHttpError("监听端口必须为 1024–65535 之间的整数");
+      return;
+    }
+    const nextGrant = overrides?.grantLevel ?? allowLevel;
+    const nextLocalFs = overrides?.allowLocalFs ?? mcpHttpAllowLocalFs;
+    const nextTags = overrides?.allowedTags ?? mcpAllowedTags;
+    const nextHosts = overrides?.allowedHosts ?? mcpAllowedHosts;
+
+    setMcpHttpBusy(true);
+    setMcpHttpError("");
+    try {
+      const res = await api.mcpHttpApply({
+        enabled: nextEnabled,
+        host: nextHost,
+        port: parsedPort,
+        grantLevel: nextGrant,
+        allowLocalFs: nextLocalFs,
+        allowedTags: nextTags,
+        allowedHosts: nextHosts,
+      });
+      setMcpHttpStatus(res.status);
+      setMcpHttpEnabled(res.status.enabled);
+      setMcpHttpHost(res.status.host);
+      setMcpHttpPort(String(res.status.port));
+      setMcpHttpAllowLocalFs(res.status.allowLocalFs);
+      setAllowLevel(res.status.grantLevel);
+      // 同步 baseline，避免实时应用后底部仍提示“有未保存更改”
+      baselineRef.current = normalizeSettings({
+        ...baselineRef.current,
+        mcpAllowedTags: nextTags,
+        mcpAllowedHosts: nextHosts,
+        mcpHttp: {
+          enabled: res.status.enabled,
+          host: res.status.host,
+          port: res.status.port,
+          grantLevel: res.status.grantLevel,
+          allowLocalFs: res.status.allowLocalFs,
+        },
+      });
+      if (res.newlyGeneratedToken) {
+        setMcpVisibleToken(res.newlyGeneratedToken);
+        setMcpTokenOnceBanner(true);
+        onToast("info", "内置 MCP HTTP 服务已开启，已生成强制 Auth Token（仅显示一次，请立即保存）");
+      } else if (!overrides?.silent) {
+        onToast(
+          "info",
+          res.status.running
+            ? `内置 MCP HTTP 服务已实时生效（${res.status.url}）`
+            : "内置 MCP HTTP 服务已停止",
+        );
+      }
+    } catch (e) {
+      const msg = String(e);
+      setMcpHttpError(msg);
+      onToast("error", msg);
+    } finally {
+      setMcpHttpBusy(false);
+    }
+  };
+
+  // 内置 MCP HTTP 服务运行期间，修改授权连接范围（标签/IP/别名）实时热同步到服务端。
+  useEffect(() => {
+    if (!mcpHttpInitRef.current || !mcpHttpEnabled) return;
+    const t = setTimeout(() => {
+      void applyMcpHttpNow({
+        allowedTags: mcpAllowedTags,
+        allowedHosts: mcpAllowedHosts,
+        silent: true,
+      });
+    }, 180);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mcpAllowedTags, mcpAllowedHosts]);
+
+  const rotateMcpToken = async () => {
+    setMcpHttpBusy(true);
+    setMcpHttpError("");
+    try {
+      const res = await api.mcpHttpRotateToken();
+      setMcpHttpStatus(res.status);
+      if (res.newlyGeneratedToken) {
+        setMcpVisibleToken(res.newlyGeneratedToken);
+        setMcpTokenOnceBanner(true);
+      }
+      onToast("info", "MCP Auth Token 已重置并实时生效，旧 Token 立即失效");
+    } catch (e) {
+      const msg = String(e);
+      setMcpHttpError(msg);
+      onToast("error", msg);
+    } finally {
+      setMcpHttpBusy(false);
+    }
+  };
+
+  const revealMcpToken = async () => {
+    setMcpRevealBusy(true);
+    setMcpRevealErr("");
+    try {
+      const tok = await api.mcpHttpRevealToken(
+        mcpHttpStatus?.authRequiresVaultPassphrase ? mcpRevealPass : undefined,
+      );
+      setMcpVisibleToken(tok);
+      setMcpTokenOnceBanner(false);
+      setMcpRevealOpen(false);
+      setMcpRevealPass("");
+      onToast("info", "主口令校验通过，已临时显示历史 MCP Auth Token 与完整配置");
+    } catch (e) {
+      setMcpRevealErr(String(e));
+    } finally {
+      setMcpRevealBusy(false);
+    }
+  };
+
+  // MCP 客户端配置模板：实时随传输模式（内置 HTTP / stdio）、地址端口、Token、授权级别与连接范围刷新。
   const allowTokens = [
     ...(allowLevel === "read" ? [] : [allowLevel]),
+    ...(mcpHttpAllowLocalFs ? ["local-fs"] : []),
     ...mcpAllowedTags.map((t) => `tag:${t}`),
     ...mcpAllowedHosts.map((h) => `host:${h}`),
   ];
@@ -1452,11 +1667,26 @@ export default function SettingsDialog({
     "--mcp-server",
     ...(allowTokens.length > 0 ? ["--mcp-allow", allowTokens.join(",")] : []),
   ];
-  const configText = buildMcpClientConfig(
-    configTarget,
-    serverInfo?.exePath ?? "",
-    mcpArgs,
-  );
+  const liveHttpUrl = (() => {
+    const h = mcpHttpHost.trim() || "127.0.0.1";
+    const displayHost = h === "0.0.0.0" || h === "::" ? "127.0.0.1" : h;
+    const p = Math.min(65535, Math.max(1024, Number(mcpHttpPort) || 18923));
+    return displayHost.includes(":") && !displayHost.startsWith("[")
+      ? `http://[${displayHost}]:${p}/mcp`
+      : `http://${displayHost}:${p}/mcp`;
+  })();
+  const configText =
+    mcpConfigMode === "http"
+      ? buildMcpHttpClientConfig(
+          configTarget,
+          liveHttpUrl,
+          mcpVisibleToken || "<请点击上方查看历史 Token 或复制首次生成的 Token>",
+        )
+      : buildMcpClientConfig(
+          configTarget,
+          serverInfo?.exePath ?? "",
+          mcpArgs,
+        );
   const clientMeta =
     MCP_CLIENTS.find((c) => c.id === configTarget) ?? MCP_CLIENTS[0];
 
@@ -2232,56 +2462,267 @@ export default function SettingsDialog({
                   <Cable className="size-3.5 text-accent" />
                   本机服务端（JokerShell 作为 MCP Server）
                 </div>
-                <div className="rounded-lg border border-line bg-input p-3 text-2xs leading-relaxed text-txt2">
-                  <div className="mb-1.5 flex items-center gap-2 font-semibold text-txt1">
-                    <Cable className="size-4 text-accent" />
-                    把连接 / 会话 / 终端 / 命令 / 文件 / 转发 / 设置 / 服务端修改能力暴露给外部 AI 客户端
+                {/* 内置 MCP HTTP 服务（推荐：直接复用当前 GUI 客户端进程，不再拉起第二个 app.exe） */}
+                <div className="space-y-3 rounded-xl border border-line bg-input/90 p-3 text-2xs leading-relaxed text-txt2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`size-2 rounded-full ${
+                          mcpHttpStatus?.running ? "bg-ok ring-2 ring-ok/25" : "bg-txt3/50"
+                        }`}
+                      />
+                      <span className="text-xs font-semibold text-txt1">
+                        内置 MCP HTTP 服务（复用当前客户端）
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          mcpHttpStatus?.running
+                            ? "bg-ok/15 text-ok"
+                            : "bg-raised text-txt3"
+                        }`}
+                      >
+                        {mcpHttpStatus?.running ? "运行中" : "已停止"}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={mcpHttpBusy}
+                      onClick={() => void applyMcpHttpNow({ enabled: !mcpHttpEnabled })}
+                      className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition disabled:opacity-50 ${
+                        mcpHttpEnabled
+                          ? "border border-danger/40 bg-danger/10 text-danger hover:bg-danger/20"
+                          : "bg-accent text-onaccent hover:brightness-110"
+                      }`}
+                    >
+                      {mcpHttpBusy ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : mcpHttpEnabled ? (
+                        <Unplug className="size-3.5" />
+                      ) : (
+                        <Play className="size-3.5" />
+                      )}
+                      {mcpHttpEnabled ? "停止服务" : "立即开启"}
+                    </button>
                   </div>
-                  外部客户端以 stdio 子进程启动本程序：
-                  <code className="mt-1.5 block overflow-x-auto rounded bg-termbg px-2 py-1 font-mono text-2xs text-onterm">
-                    "{serverInfo?.exePath ?? "app.exe"}" --mcp-server
-                  </code>
-                  <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-txt3">
-                    <span>版本 {serverInfo?.version ?? pkg.version}</span>
-                    <span>传输 {serverInfo?.transport ?? "stdio"}</span>
-                    <span>{serverInfo?.tools.length ?? 0} 个工具</span>
-                    <span>
-                      {serverInfo?.runningAsServer
-                        ? "当前进程即服务端"
-                        : "当前是 GUI 进程；外部客户端会另起 --mcp-server 进程"}
-                    </span>
+
+                  <div className="text-txt3">
+                    在当前桌面进程内直接暴露 MCP Streamable HTTP 端点（{serverInfo?.tools.length ?? 36} 个工具），
+                    外部 AI 客户端直连即可共享当前已打开的会话与连接，无需另起第二个进程。所有配置修改实时生效。
+                  </div>
+
+                  {/* 监听地址与端口（默认 127.0.0.1:18923，可自定义其他 IP/端口） */}
+                  <div className="flex flex-wrap items-end gap-2">
+                    <label className="min-w-[160px] flex-1 space-y-1">
+                      <span className="block text-[11px] text-txt3">监听地址（默认 127.0.0.1）</span>
+                      <input
+                        type="text"
+                        value={mcpHttpHost}
+                        onChange={(e) => setMcpHttpHost(e.target.value)}
+                        placeholder="127.0.0.1 或 0.0.0.0"
+                        className={`${inputCls} h-7 font-mono text-2xs`}
+                      />
+                    </label>
+                    <label className="w-28 shrink-0 space-y-1">
+                      <span className="block text-[11px] text-txt3">端口</span>
+                      <input
+                        type="number"
+                        min={1024}
+                        max={65535}
+                        value={mcpHttpPort}
+                        onChange={(e) => setMcpHttpPort(e.target.value)}
+                        className={`${inputCls} h-7 font-mono text-2xs`}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      disabled={mcpHttpBusy}
+                      onClick={() => void applyMcpHttpNow()}
+                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-line/80 bg-raised px-2.5 text-2xs font-semibold text-txt1 transition hover:border-accent hover:text-accent disabled:opacity-50"
+                    >
+                      <RefreshCw className={`size-3 ${mcpHttpBusy ? "animate-spin" : ""}`} />
+                      应用地址/端口
+                    </button>
+                  </div>
+
+                  {mcpHttpHost.trim() !== "127.0.0.1" && mcpHttpHost.trim() !== "localhost" && (
+                    <div className="rounded-lg border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-2xs text-warn">
+                      当前监听非回环地址（{mcpHttpHost.trim()}），将接受局域网/外部连接；强制 Bearer Token 鉴权已自动启用，请妥善保管 Token。
+                    </div>
+                  )}
+
+                  {mcpHttpError && (
+                    <div className="rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-2xs text-danger">
+                      {mcpHttpError}
+                    </div>
+                  )}
+
+                  {/* 强制 Bearer Auth Token 管理区：首次仅显示一次 + 输入保险库主口令查看历史 Token */}
+                  <div className="space-y-2 rounded-lg border border-line/80 bg-panel/80 p-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 font-semibold text-txt1">
+                        <KeyRound className="size-3.5 text-accent" />
+                        强制鉴权（Bearer Auth Token）
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {mcpHttpStatus?.hasToken && !mcpVisibleToken && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!mcpHttpStatus.authRequiresVaultPassphrase) {
+                                void revealMcpToken();
+                              } else {
+                                setMcpRevealErr("");
+                                setMcpRevealOpen((v) => !v);
+                              }
+                            }}
+                            className="inline-flex h-6 items-center gap-1 rounded-md border border-line/80 bg-raised/70 px-2 text-2xs text-txt2 transition hover:border-accent hover:text-accent"
+                          >
+                            <Eye className="size-3" />
+                            查看历史 Token
+                          </button>
+                        )}
+                        {mcpVisibleToken && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMcpVisibleToken(null);
+                              setMcpTokenOnceBanner(false);
+                            }}
+                            className="inline-flex h-6 items-center gap-1 rounded-md border border-line/80 bg-raised/70 px-2 text-2xs text-txt2 transition hover:border-accent hover:text-accent"
+                          >
+                            <EyeOff className="size-3" />
+                            隐藏
+                          </button>
+                        )}
+                        {mcpHttpStatus?.hasToken && (
+                          <button
+                            type="button"
+                            disabled={mcpHttpBusy}
+                            onClick={() => void rotateMcpToken()}
+                            className="inline-flex h-6 items-center gap-1 rounded-md border border-warn/40 bg-warn/10 px-2 text-2xs text-warn transition hover:border-warn disabled:opacity-50"
+                          >
+                            <RefreshCw className="size-3" />
+                            重置 Token
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {mcpVisibleToken ? (
+                      <div className="space-y-1.5">
+                        {mcpTokenOnceBanner && (
+                          <div className="rounded-md border border-warn/40 bg-warn/10 px-2 py-1 text-2xs text-warn">
+                            Token 默认仅完整显示这一次，请立即复制保存；后续可通过输入凭证保险库主口令再次查看。
+                          </div>
+                        )}
+                        <div className="flex items-center gap-1.5">
+                          <code className="min-w-0 flex-1 overflow-x-auto rounded-md border border-accent/40 bg-termbg px-2 py-1 font-mono text-2xs text-onterm select-text">
+                            {mcpVisibleToken}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void api
+                                .clipboardWriteText(mcpVisibleToken)
+                                .catch(() => navigator.clipboard.writeText(mcpVisibleToken))
+                                .finally(() => onToast("info", "MCP Auth Token 已复制"));
+                            }}
+                            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-accent px-2.5 text-2xs font-semibold text-onaccent hover:brightness-110"
+                          >
+                            <Copy className="size-3" />
+                            复制 Token
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2 rounded-md border border-line/60 bg-input/70 px-2.5 py-1.5 font-mono text-2xs text-txt3">
+                        <span>
+                          {mcpHttpStatus?.hasToken
+                            ? mcpHttpStatus.tokenMask
+                            : "尚未生成（开启内置 HTTP 服务后自动生成并加密存入保险库）"}
+                        </span>
+                        <span className="shrink-0 font-sans text-[10px] text-ok">AES-256 加密保存</span>
+                      </div>
+                    )}
+
+                    {mcpRevealOpen && mcpHttpStatus?.authRequiresVaultPassphrase && (
+                      <div className="space-y-1.5 rounded-md border border-line/70 bg-input/80 p-2">
+                        <div className="text-2xs text-txt2">
+                          输入凭证保险库主口令以解密查看历史 Auth Token 与完整配置：
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            value={mcpRevealPass}
+                            onChange={(e) => setMcpRevealPass(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && mcpRevealPass) void revealMcpToken();
+                            }}
+                            placeholder="请输入主口令…"
+                            className={`${inputCls} h-7 min-w-0 flex-1`}
+                          />
+                          <button
+                            type="button"
+                            disabled={mcpRevealBusy || !mcpRevealPass}
+                            onClick={() => void revealMcpToken()}
+                            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-accent px-2.5 text-2xs font-semibold text-onaccent disabled:opacity-50"
+                          >
+                            {mcpRevealBusy && <Loader2 className="size-3 animate-spin" />}
+                            校验并查看
+                          </button>
+                        </div>
+                        {mcpRevealErr && (
+                          <div className="text-2xs text-danger">{mcpRevealErr}</div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                {/* 诚实说明：stdio 没有 token 鉴权，不再展示误导性的“会话密钥”。 */}
-                <div className="rounded-lg border border-warn/40 bg-warn/10 p-3 text-2xs leading-relaxed text-txt2">
-                  <div className="mb-1 flex items-center gap-2 font-semibold text-warn">
-                    <ShieldCheck className="size-3.5" />
-                    stdio 传输不校验 token
-                  </div>
-                  {serverInfo?.authNote ??
-                    "能启动本进程的本机用户已拥有进程权限；访问控制由启动参数授权与工具风险级别决定。"}
-                  <div className="mt-1 text-txt3">
-                    当前以本机 stdio 通道运行，由启动授权参数与工具风险级别控制权限。
-                  </div>
-                </div>
-
-                <Labeled label="外部客户端配置（选择客户端与授权级别后复制）">
+                <Labeled label="外部客户端配置（实时刷新，选择接入方式与客户端后复制）">
                   <div className="flex flex-col gap-2 rounded-lg border border-line bg-input p-2.5">
-                    <div className="flex flex-wrap gap-1.5">
-                      {MCP_CLIENTS.map((c) => (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap gap-1.5">
+                        {MCP_CLIENTS.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => setConfigTarget(c.id)}
+                            className={`h-6 rounded-md border px-2 text-2xs transition ${
+                              configTarget === c.id
+                                ? "border-accent bg-accentdim font-semibold text-accent"
+                                : "border-line/80 bg-raised/60 text-txt2 hover:border-accent"
+                            }`}
+                          >
+                            {c.name}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex items-center rounded-lg border border-line/80 bg-panel p-0.5 text-2xs">
                         <button
-                          key={c.id}
-                          onClick={() => setConfigTarget(c.id)}
-                          className={`h-6 rounded-md border px-2 text-2xs transition ${
-                            configTarget === c.id
-                              ? "border-accent bg-accentdim font-semibold text-accent"
-                              : "border-line/80 bg-raised/60 text-txt2 hover:border-accent"
+                          type="button"
+                          onClick={() => setMcpConfigMode("http")}
+                          className={`h-5.5 rounded px-2 transition ${
+                            mcpConfigMode === "http"
+                              ? "bg-accentdim font-semibold text-accent"
+                              : "text-txt3 hover:text-txt1"
                           }`}
                         >
-                          {c.name}
+                          内置 HTTP（推荐）
                         </button>
-                      ))}
+                        <button
+                          type="button"
+                          onClick={() => setMcpConfigMode("stdio")}
+                          className={`h-5.5 rounded px-2 transition ${
+                            mcpConfigMode === "stdio"
+                              ? "bg-accentdim font-semibold text-accent"
+                              : "text-txt3 hover:text-txt1"
+                          }`}
+                        >
+                          独立 stdio
+                        </button>
+                      </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-2xs text-txt3">授权级别</span>
@@ -2295,7 +2736,13 @@ export default function SettingsDialog({
                         ).map(([value, label]) => (
                           <button
                             key={value}
-                            onClick={() => setAllowLevel(value)}
+                            type="button"
+                            onClick={() => {
+                              setAllowLevel(value);
+                              if (mcpHttpEnabled) {
+                                void applyMcpHttpNow({ grantLevel: value, silent: true });
+                              }
+                            }}
                             className={`h-6 rounded px-2 text-2xs ${
                               allowLevel === value
                                 ? "bg-accentdim font-semibold text-accent"
@@ -2306,6 +2753,21 @@ export default function SettingsDialog({
                           </button>
                         ))}
                       </div>
+                      <label className="ml-auto flex cursor-pointer items-center gap-1.5 text-2xs text-txt2">
+                        <input
+                          type="checkbox"
+                          className="accent-accent"
+                          checked={mcpHttpAllowLocalFs}
+                          onChange={(e) => {
+                            const next = e.target.checked;
+                            setMcpHttpAllowLocalFs(next);
+                            if (mcpHttpEnabled) {
+                              void applyMcpHttpNow({ allowLocalFs: next, silent: true });
+                            }
+                          }}
+                        />
+                        允许本机任意路径（local-fs）
+                      </label>
                     </div>
                     <div className="text-2xs text-txt3">
                       {allowLevel === "read"

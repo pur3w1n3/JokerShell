@@ -2541,6 +2541,7 @@ pub async fn run(state: AppState, data_dir: PathBuf) -> i32 {
             gfx_hub: state.gfx_hub.clone(),
             known_hosts: state.known_hosts.clone(),
             transfers: state.transfers.clone(),
+            mcp_http: state.mcp_http.clone(),
         });
         let backend = Arc::new(crate::mcp_server::AppBackend::new(mcp_state));
         let ctx = jsh_mcp::server::CallContext::default();
