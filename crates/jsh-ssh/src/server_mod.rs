@@ -153,7 +153,7 @@ pub fn disable_lastlog_command(elevated: bool) -> String {
         // 回读段只读，无权限问题。
         format!(
             "{elev}grep -n pam_lastlog /etc/pam.d/sshd 2>/dev/null \
-             || printf '__NO_LASTLOG__\n'"
+             || printf '__NO_LASTLOG__\\n'"
         ),
     ]
     .join("; ")
@@ -221,13 +221,17 @@ pub fn restore_command(elevated: bool) -> String {
         // 恢复段整包 `sh -c`（同 disable：cp 必须发生在提权 shell 内，
         // `sudo cp` 单命令本身无重定向问题，但与 printf 组合统一走 sh -c 保持一致）。
         format!(
-            "{elev}sh -c 'test -f \"$2\" && cp -a \"$2\" \"$1\"              && printf \"__PAM_RESTORED__\n\"' RST              /etc/pam.d/sshd /etc/pam.d/sshd.pre-jsh"
+            "{elev}sh -c 'test -f \"$2\" && cp -a \"$2\" \"$1\" \
+             && printf \"__PAM_RESTORED__\\n\"' RST \
+             /etc/pam.d/sshd /etc/pam.d/sshd.pre-jsh"
         ),
         format!(
-            "{elev}auditctl -d exclude,always -F auid=\"$(id -u)\" 2>/dev/null;              printf '__AUDIT_DROP_ATTEMPTED__\n'"
+            "{elev}auditctl -d exclude,always -F auid=\"$(id -u)\" 2>/dev/null; \
+             printf '__AUDIT_DROP_ATTEMPTED__\\n'"
         ),
         format!(
-            "{elev}grep -n pam_lastlog /etc/pam.d/sshd 2>/dev/null              || printf '__NO_PAM_FILE__\n'"
+            "{elev}grep -n pam_lastlog /etc/pam.d/sshd 2>/dev/null \
+             || printf '__NO_PAM_FILE__\\n'"
         ),
         format!("{elev}auditctl -l 2>&1 | head -40"),
     ]
@@ -315,7 +319,7 @@ pub fn auto_cleanup_command(elevated: bool) -> String {
         elev = elev
     );
     let btmp_seg = format!(
-        "if test -f /var/log/btmp; then {{          od -v -x /var/log/btmp 2>/dev/null          | awk -v UN=\"$U\" -v SR=\"$SRC\" -v SH=\"$SRCH\" '{awk}'          | while IFS= read -r O; do          case \"$O\" in ''|*[!0-9]*) continue;; esac;          {elev}dd if=/dev/zero of=/var/log/btmp bs=1 seek=$((O+44)) count=32 conv=notrunc 2>/dev/null;          {elev}dd if=/dev/zero of=/var/log/btmp bs=1 seek=$((O+76)) count=256 conv=notrunc 2>/dev/null;          done; }}; fi",
+        "if test -f /var/log/btmp; then {{          {elev}od -v -x /var/log/btmp 2>/dev/null          | awk -v UN=\"$U\" -v SR=\"$SRC\" -v SH=\"$SRCH\" '{awk}'          | while IFS= read -r O; do          case \"$O\" in ''|*[!0-9]*) continue;; esac;          {elev}dd if=/dev/zero of=/var/log/btmp bs=1 seek=$((O+44)) count=32 conv=notrunc 2>/dev/null;          {elev}dd if=/dev/zero of=/var/log/btmp bs=1 seek=$((O+76)) count=256 conv=notrunc 2>/dev/null;          done; }}; fi",
         awk = BTMPCLEAN_AWK,
         elev = elev
     );
@@ -345,7 +349,7 @@ bs=256 seek=\"$(id -u)\" count=1 conv=notrunc 2>/dev/null || printf '__NO_LL__\\
 /// ① 会话指纹段：`\/` 为 awk 正则字面（Rust 字面写 `\\/`）。
 const CLEANUP_FP: &str = "U=$(id -un); \
 SPID=$(ps -o ppid= -p $$ | tr -d ' '); \
-SRC=$(echo ${SSH_CLIENT:-${SSH_CONNECTION:-}} | awk '{print $1}'); \
+SRC=$(printf '%s\\n' \"${SSH_CLIENT:-${SSH_CONNECTION:-}}\" | awk '{print $1}'); \
 SRCH=$(printf '%s' \"$SRC\" | awk -F. 'NF==4{printf \"%02x%02x%02x%02x\",$4,$3,$2,$1}'); \
 PTS=$(ps -eo ppid= -o tty= 2>/dev/null | awk -v s=\"$SPID\" \
 '$1==s && $2 ~ /^pts\\// {print $2; exit}'); \
@@ -368,7 +372,7 @@ const UTMPCLEAN_AWK: &str = r##"BEGIN { HEX = "0123456789abcdef"; OFF = 0 }
   # od -x: each field is a little-endian 2-byte word (hex b1b0; low 2 hex = byte 0).
   # GNU od prefixes every line with an address column whose width grows with the
   # file size (7 hex/octal digits, then 8...); BusyBox od does not. Data words are
-  # always exactly 4 hex chars, so any first field that isn't 4 chars is the
+  # always exactly 4 hex chars, so any first field that is not 4 chars is the
   # address -- matching a fixed width silently shifts the stream on big files.
   i0 = 1
   if (NF >= 2 && length($1) != 4) { i0 = 2 }
@@ -409,7 +413,7 @@ function chr(h,  a, b) {
 const BTMPCLEAN_AWK: &str = r##"BEGIN { HEX = "0123456789abcdef"; OFF = 0 }
 {
   # od -x: each field is a little-endian 2-byte word (hex b1b0; low 2 hex = byte 0).
-  # The address column's width grows with the file; data words are always 4 hex
+  # The address column width grows with the file; data words are always 4 hex
   # chars, so a first field of any other length is the address (see UTMPCLEAN_AWK).
   i0 = 1
   if (NF >= 2 && length($1) != 4) { i0 = 2 }
@@ -550,6 +554,72 @@ pub fn parse_auto_cleanup(code: i32, out: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn awk_scripts_contain_no_single_quotes() {
+        // UTMPCLEAN_AWK / BTMPCLEAN_AWK 会被直接拼入 shell 的 awk '...' 单引号字面量中，
+        // 哪怕注释里出现英文撇号（如 isn't / column's）都会提前闭合单引号导致 bash 语法错误（退出码 2）。
+        assert!(
+            !UTMPCLEAN_AWK.contains('\''),
+            "UTMPCLEAN_AWK must not contain single quotes"
+        );
+        assert!(
+            !BTMPCLEAN_AWK.contains('\''),
+            "BTMPCLEAN_AWK must not contain single quotes"
+        );
+    }
+
+    #[test]
+    fn generated_shell_commands_pass_bash_syntax_check() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let cmds: &[(&str, String)] = &[
+            ("audit_status", audit_status_command()),
+            ("cleanup_capability", cleanup_capability_command()),
+            ("disable_lastlog_root", disable_lastlog_command(false)),
+            ("disable_lastlog_sudo", disable_lastlog_command(true)),
+            ("audit_exclude_root", audit_exclude_self_command(1000, false)),
+            ("audit_exclude_sudo", audit_exclude_self_command(1000, true)),
+            ("restore_root", restore_command(false)),
+            ("restore_sudo", restore_command(true)),
+            ("auto_cleanup_root", auto_cleanup_command(false)),
+            ("auto_cleanup_sudo", auto_cleanup_command(true)),
+        ];
+
+        // 若本机存在 bash（Linux/macOS/WSL/Git Bash），用真实的 `bash -n` 逐条做语法校验。
+        let has_bash = Command::new("bash")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_bash {
+            return;
+        }
+        for (name, script) in cmds {
+            let mut child = Command::new("bash")
+                .arg("-n")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn bash -n");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .expect("write script");
+            let out = child.wait_with_output().expect("wait bash -n");
+            assert!(
+                out.status.success(),
+                "bash -n failed for {name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 
     const STATUS_SAMPLE: &str = "\
 __UID=1000
