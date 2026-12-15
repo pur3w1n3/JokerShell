@@ -272,6 +272,37 @@ pub async fn ftp_list_dir(
     Ok(FtpListingDto { cwd, entries: dtos })
 }
 
+pub(crate) async fn ftp_read_raw_bytes(
+    state: &AppState,
+    sid: String,
+    path: String,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let sid = parse_sid(&sid)?;
+    no_crlf(&path, "文件路径")?;
+    let session = ftp_session(state, sid).await?;
+    let mut s = session.lock().await;
+    let size = s.file_size(&path).await.ok_or_else(|| {
+        "FTP 服务器未返回 SIZE，无法确定文件大小，拒绝读取以防无界下载".to_string()
+    })?;
+    if size > max_bytes {
+        return Err(format!(
+            "文件过大（{} MB），超过内置查看器上限（{} MB）",
+            size / 1048576,
+            max_bytes / 1048576
+        ));
+    }
+    let bytes = s.read_file(&path).await.map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "文件过大（{} MB），超过内置查看器上限（{} MB）",
+            bytes.len() as u64 / 1048576,
+            max_bytes / 1048576
+        ));
+    }
+    Ok(bytes)
+}
+
 #[tauri::command]
 pub async fn ftp_read_file(
     state: State<'_, AppState>,

@@ -16,6 +16,7 @@ mod mcp_grants;
 mod mcp_http;
 mod mcp_server;
 mod metrics;
+mod preview;
 mod runtime;
 mod selftest;
 mod server_mod;
@@ -826,6 +827,7 @@ fn main() {
             updater::install_downloaded_update,
             updater::open_external_url,
             commands::read_local_file,
+            preview::inspect_file,
             commands::write_local_file,
             commands::local_mkdir,
             commands::local_rename,

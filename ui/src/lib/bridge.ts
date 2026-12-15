@@ -732,6 +732,25 @@ function rememberDirRequest(requestId: number, sid: number): void {
 
 export type LocalFileItem = { name: string; isDir: boolean; size: number; path?: string };
 export type FileContent = { content: string; binary: boolean; size: number };
+export type ArchiveEntry = {
+  path: string;
+  name: string;
+  isDir: boolean;
+  size: number;
+  compressedSize: number;
+  isArchive: boolean;
+};
+export type FileInspectResult = {
+  kind: "text" | "image" | "archive" | "hex";
+  size: number;
+  mime: string;
+  editable: boolean;
+  content: string;
+  dataUrl: string | null;
+  archiveFormat: string | null;
+  entries: ArchiveEntry[];
+  truncated: boolean;
+};
 
 /** 浏览器预览模式下内置编辑器的内存文件系统。 */
 const mockFiles: Record<string, string> = {};
@@ -1595,6 +1614,33 @@ export const api = {
     return tauriInvoke("open_log_dir");
   },
   /** 内置编辑器：读取本地 / 远程文本文件。 */
+  async inspectFile(
+    kind: "local" | "remote" | "ftp" | "smb",
+    sid: number,
+    path: string,
+    nestedPath: string[] = [],
+  ): Promise<FileInspectResult> {
+    if (!isTauri) {
+      const content = mockFiles[path] ?? `// ${path}\n{"ok": true, "mode": "preview"}\n`;
+      return {
+        kind: "text",
+        size: content.length,
+        mime: "text/plain",
+        editable: nestedPath.length === 0,
+        content,
+        dataUrl: null,
+        archiveFormat: null,
+        entries: [],
+        truncated: false,
+      };
+    }
+    return tauriInvoke("inspect_file", {
+      kind,
+      sid: String(sid),
+      path,
+      nestedPath,
+    });
+  },
   async readLocalFile(path: string): Promise<FileContent> {
     if (!isTauri) {
       return { content: mockFiles[path] ?? `// ${path}\n（浏览器预览模式示例内容）\n`, binary: false, size: 128 };
