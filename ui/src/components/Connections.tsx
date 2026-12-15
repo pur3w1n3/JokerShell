@@ -2415,7 +2415,7 @@ function NewConnectionDialog({
     >
       <div
         tabIndex={-1}
-        className="animate-jsh-pop flex max-h-[90vh] w-[min(720px,calc(100vw-24px))] flex-col overflow-hidden rounded-2xl border border-linehi/60 bg-panel/95 shadow-2xl outline-none backdrop-blur"
+        className="animate-jsh-pop flex h-[min(680px,88vh)] w-[min(720px,calc(100vw-24px))] flex-col overflow-hidden rounded-2xl border border-linehi/60 bg-panel/95 shadow-2xl outline-none backdrop-blur"
         onKeyDown={(e) => {
           if (e.key === "Escape" && !saving) {
             e.preventDefault();
@@ -2475,6 +2475,8 @@ function NewConnectionDialog({
                         // 切换协议必须重置，否则会静默误选并错误校验。
                         setAuthMethod(i === 0 ? 0 : 1);
                         setPassword("");
+                        setActiveSection("core");
+                        scrollRef.current?.scrollTo({ top: 0 });
                       }
                       setPort(defaultPorts[i]);
                     }}
