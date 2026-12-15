@@ -2084,7 +2084,7 @@ export default function App() {
 
       {/* Toasts：右下角、状态栏之上，避免遮挡 TopBar 右上角的设置按钮；
           限制最大高度，多条堆叠时可在容器内滚动，不溢出窗口。 */}
-      <div className="pointer-events-none fixed bottom-10 right-4 z-50 flex max-h-[calc(100vh-5.5rem)] w-96 max-w-[calc(100vw-2rem)] flex-col gap-2 overflow-y-auto">
+      <div className="pointer-events-none fixed bottom-10 right-7 z-50 flex max-h-[calc(100vh-5.5rem)] w-96 max-w-[calc(100vw-2rem)] flex-col gap-2 overflow-y-auto">
         {toasts.map((t) => (
           <div
             key={t.id}

@@ -241,7 +241,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 
 .jsh-term-host .xterm {
   height: 100%;
-  padding: 4px 6px;
+  padding: 4px 0 4px 6px;
 }
 
 .jsh-term-host .xterm-screen {
@@ -254,48 +254,57 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
   transition: background-color 120ms ease;
 }
 
-/* 终端独立细滚动条：
+/* 终端独立滚动条（紧贴右边缘零死区）：
    注意绝不能写 scrollbar-width: thin！Chromium 121+ (WebView2) 一旦设置标准
    scrollbar-width，会直接禁用 ::-webkit-scrollbar 并回退成刺眼的白色原生滚动条。 */
 .jsh-term-host .xterm-viewport {
   scrollbar-width: auto !important;
   overflow-y: auto !important;
 }
-/* 14px 宽点击热区 + 静止时细视觉，悬停时 border 收窄至 1px 让滑块自然放大到 12px 且最小高 40px 方便上下拖动 */
+/* 16px 宽点击热区 + 清晰可见轨道；静止时 10px 视觉宽度，悬停/拖拽时放大至 14px，最小高度 48px 方便精准抓取 */
 .jsh-term-host .xterm-viewport::-webkit-scrollbar {
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
   background: transparent;
 }
-.jsh-term-host .xterm-viewport::-webkit-scrollbar-track {
-  background: transparent;
+.jsh-term-host[data-term-dark="true"] .xterm-viewport::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.03);
+}
+.jsh-term-host[data-term-dark="true"] .xterm-viewport::-webkit-scrollbar-track:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+.jsh-term-host[data-term-dark="false"] .xterm-viewport::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.04);
+}
+.jsh-term-host[data-term-dark="false"] .xterm-viewport::-webkit-scrollbar-track:hover {
+  background: rgba(15, 23, 42, 0.09);
 }
 .jsh-term-host .xterm-viewport::-webkit-scrollbar-corner {
   background: transparent;
 }
 .jsh-term-host[data-term-dark="true"] .xterm-viewport::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.28);
   border-radius: 999px;
-  border: 4px solid transparent;
+  border: 3px solid transparent;
   background-clip: padding-box;
-  min-height: 40px;
+  min-height: 48px;
 }
 .jsh-term-host[data-term-dark="true"] .xterm-viewport::-webkit-scrollbar-thumb:hover,
 .jsh-term-host[data-term-dark="true"] .xterm-viewport::-webkit-scrollbar-thumb:active {
-  background: color-mix(in srgb, var(--color-accent) 72%, rgba(255, 255, 255, 0.35));
+  background: color-mix(in srgb, var(--color-accent) 78%, rgba(255, 255, 255, 0.35));
   border: 1px solid transparent;
   background-clip: padding-box;
 }
 .jsh-term-host[data-term-dark="false"] .xterm-viewport::-webkit-scrollbar-thumb {
-  background: rgba(15, 23, 42, 0.24);
+  background: rgba(15, 23, 42, 0.32);
   border-radius: 999px;
-  border: 4px solid transparent;
+  border: 3px solid transparent;
   background-clip: padding-box;
-  min-height: 40px;
+  min-height: 48px;
 }
 .jsh-term-host[data-term-dark="false"] .xterm-viewport::-webkit-scrollbar-thumb:hover,
 .jsh-term-host[data-term-dark="false"] .xterm-viewport::-webkit-scrollbar-thumb:active {
-  background: color-mix(in srgb, var(--color-accent) 68%, rgba(15, 23, 42, 0.35));
+  background: color-mix(in srgb, var(--color-accent) 76%, rgba(15, 23, 42, 0.35));
   border: 1px solid transparent;
   background-clip: padding-box;
 }

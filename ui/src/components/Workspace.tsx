@@ -2491,7 +2491,7 @@ function TerminalView({
       style={{ background: currentTheme.colors.bg }}
     >
       {showSearch && (
-        <div className="animate-jsh-pop jsh-glass-card absolute right-3 top-2 z-20 flex items-center gap-1 rounded-xl border border-linehi/80 bg-panel/95 px-2.5 py-1.5 backdrop-blur-md">
+        <div className="animate-jsh-pop jsh-glass-card absolute right-6 top-2 z-20 flex items-center gap-1 rounded-xl border border-linehi/80 bg-panel/95 px-2.5 py-1.5 backdrop-blur-md">
           <BrandIcon name="search" className="size-3.5 text-accent" />
           <input
             autoFocus
@@ -2539,7 +2539,7 @@ function TerminalView({
       )}
       <div
         ref={containerRef}
-        className="h-full w-full px-3 py-2.5"
+        className="h-full w-full py-2.5 pl-3 pr-0"
         style={{ display: visible ? "block" : "none" }}
         onMouseDown={() => termRef.current?.focus()}
         onContextMenuCapture={(e) => {
@@ -2549,7 +2549,11 @@ function TerminalView({
         }}
       />
       {(selectionInfo || waitingInput) && (
-        <div className="pointer-events-none absolute bottom-2.5 right-3 z-10 flex items-center gap-2">
+        <div
+          className={`pointer-events-none absolute right-6 z-10 flex items-center gap-2 ${
+            showSearch ? "top-12" : "top-2"
+          }`}
+        >
           {selectionInfo && (
             <div className="animate-jsh-pop jsh-glass-card pointer-events-auto flex items-center gap-1.5 rounded-full border border-linehi/80 bg-panel/92 py-1 pl-2.5 pr-1.5 text-2xs backdrop-blur-md">
               <span className="size-1.5 rounded-full bg-accent" />
