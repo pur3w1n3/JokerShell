@@ -3641,21 +3641,14 @@ pub(crate) async fn run_login_auto_cleanup(
     }
     // 非 root 恒走 sudo -n（NOPASSWD 是否可用由执行自证，失败时验证计数如实报告）。
     let elevated = sshmod::parse_cleanup_capability(&cap_out);
-    let (code, out) = match tokio::time::timeout(
-        CLEAN_TIMEOUT,
-        exec_on_handle(&ssh_handle, &sshmod::auto_cleanup_command(elevated)),
-    )
-    .await
+    let detail = match execute_auto_cleanup_with_fallback(&ssh_handle, elevated, CLEAN_TIMEOUT).await
     {
-        Ok(Ok(r)) => r,
-        _ => {
+        Some(Ok(d)) => format!("成功：{d}"),
+        Some(Err(reason)) => format!("未完全生效：{reason}"),
+        None => {
             tracing::debug!("auto-cleanup-login 执行超时/失败（sid={sid:?}）");
             return;
         }
-    };
-    let detail = match sshmod::parse_auto_cleanup(code, &out) {
-        Ok(d) => format!("成功：{d}"),
-        Err(reason) => format!("未完全生效：{reason}"),
     };
     audit.log_server_change(sid, "auto-cleanup-login", &detail);
     let toast = if detail.starts_with("成功") {
@@ -3664,6 +3657,44 @@ pub(crate) async fn run_login_auto_cleanup(
         format!("服务端自动清理未完全生效：{detail}")
     };
     bus.publish(Event::Info { message: toast });
+}
+
+/// 执行服务端自动清理，主方案未完全生效时自动等待 350ms 并执行回退兜底方案（python3 / utmpdump / 重试）。
+pub(crate) async fn execute_auto_cleanup_with_fallback(
+    ssh_handle: &SshHandle,
+    elevated: bool,
+    timeout: std::time::Duration,
+) -> Option<Result<String, String>> {
+    use jsh_ssh::server_mod as sshmod;
+    let (code, out) = match tokio::time::timeout(
+        timeout,
+        exec_on_handle(ssh_handle, &sshmod::auto_cleanup_command(elevated)),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        _ => return None,
+    };
+    match sshmod::parse_auto_cleanup(code, &out) {
+        Ok(d) => Some(Ok(d)),
+        Err(first_err) => {
+            // 给 sshd 留出 utmp/wtmp 刷盘窗口，再走 python3 / utmpdump / 多路径兜底。
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            let (fb_code, fb_out) = match tokio::time::timeout(
+                timeout,
+                exec_on_handle(ssh_handle, &sshmod::auto_cleanup_fallback_command(elevated)),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r,
+                _ => return Some(Err(format!("{first_err}（兜底重试超时）"))),
+            };
+            match sshmod::parse_auto_cleanup(fb_code, &fb_out) {
+                Ok(d) => Some(Ok(format!("{d}（经回退兜底方案生效）"))),
+                Err(fb_err) => Some(Err(format!("主方案：{first_err}；兜底方案：{fb_err}"))),
+            }
+        }
+    }
 }
 
 /// 带超时的探测命令包装：任何错误 / 超时只记 debug 日志并返回 None，绝不阻断连接。

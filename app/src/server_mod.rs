@@ -251,34 +251,27 @@ pub(crate) async fn auto_cleanup_on_close(state: &AppState, sid: SessionId) {
         return;
     }
     let elevated = sshmod::parse_cleanup_capability(&cap_out);
-    let (code, out) = match tokio::time::timeout(
-        CLEANUP_TIMEOUT,
-        exec_on_handle(&handle, &sshmod::auto_cleanup_command(elevated)),
-    )
-    .await
+    match crate::runtime::execute_auto_cleanup_with_fallback(&handle, elevated, CLEANUP_TIMEOUT)
+        .await
     {
-        Ok(Ok(r)) => r,
-        _ => {
-            tracing::debug!("auto-cleanup 执行超时/失败（sid={sid:?}），关闭继续");
-            return;
-        }
-    };
-    let out = clamp_output(&out);
-    match sshmod::parse_auto_cleanup(code, &out) {
-        Ok(detail) => {
+        Some(Ok(detail)) => {
             state
                 .audit
                 .log_server_change(sid, "auto-cleanup-close", &format!("成功：{detail}"));
             tracing::info!("auto-cleanup 完成（sid={sid:?}）：{detail}");
         }
-        Err(reason) => {
+        Some(Err(reason)) => {
             // 失败如实留档：这是对账需要的事实，不是噪音。
+            let reason = clamp_output(&reason);
             state.audit.log_server_change(
                 sid,
                 "auto-cleanup-close",
                 &format!("未完全生效：{reason}"),
             );
             tracing::warn!("auto-cleanup 未完全生效（sid={sid:?}）：{reason}");
+        }
+        None => {
+            tracing::debug!("auto-cleanup 执行超时/失败（sid={sid:?}），关闭继续");
         }
     }
 }
