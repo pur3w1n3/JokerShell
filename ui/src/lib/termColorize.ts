@@ -8,11 +8,14 @@
 //   - 短回显/交互打字行（无换行且不命中结构特征）原样透传，绝不干扰 vim / htop / PowerShell / 键入光标；
 //   - 全程使用标准柔和 ANSI 色（不滥用粗体亮色），配合护眼主题长时间阅读不疲劳。
 
-const ANSI_SGR_RE = /\x1b\[[0-9;]*m/;
+// 仅当输出包含真正的 ANSI 视觉属性（前景色/背景色/反显/256色/真彩色）时才跳过；
+// Windows ConPTY 在滚动与批量重绘时会频繁注入裸复位码（\x1b[0m / \x1b[m），不应因此整块放弃着色。
+const ANSI_COLOR_SGR_RE =
+  /\x1b\[(?:[0-9;]*;)?(?:7|3[0-78]|4[0-78]|9[0-7]|10[0-7])(?:;[0-9;]*)*m/;
 const ALT_SCREEN_RE = /\x1b\[\?(?:1049|47|1047)[hl]/;
 
 const WIN_DIR_RE =
-  /^(\d{4}[/-]\d{2}[/-]\d{2}\s+\d{2}:\d{2}\s+)(<DIR>|<JUNCTION>|<SYMLINKD?>|[\d,]+)(\s+)(.+)$/;
+  /^(\d{4}[/-]\d{2}[/-]\d{2}(?:\s|\x1b\[\d*C)+\d{2}:\d{2}(?:\s|\x1b\[\d*C)+)(<DIR>|<JUNCTION>|<SYMLINKD?>|[\d,]+)((?:\s|\x1b\[\d*C)+)(.+)$/;
 
 const WIN_DIR_HEADER_RE = /^(\s*)(.+?)(\s+的目录|\s*Directory of\s+)(.*)$/;
 const WIN_DIR_SUMMARY_RE = /^(\s*)([\d,]+)(\s+(?:个文件|个目录|File\(s\)|Dir\(s\))\s+)([\d,]+)(\s+.*)$/;
@@ -32,6 +35,12 @@ const EXT_DOC = /\.(?:md|txt|log|csv|tsv|docx?|xlsx?|pptx?)$/i;
 
 const RESET = "\x1b[0m";
 const LEADING_CSI_RE = /^((?:\x1b\[[0-9;?]*[A-Za-z])+)(.*)$/;
+const TRAILING_CSI_RE = /^(.*?)((?:\x1b\[[0-9;?]*[A-Za-z])+)$/;
+// 行内仅放行 ConPTY 常见的裸复位码（\x1b[0m / \x1b[m）和光标右移（\x1b[nC），其余控制序列一律原样跳过。
+const DISALLOWED_ESC_RE = /\x1b(?!\[(?:\d*C|0?m))/;
+const BARE_RESET_RE = /\x1b\[0?m/g;
+// 拆分换行以及 ConPTY 滚动重绘常用的行首定位序列（\x1b[row;1H / \x1b[rowH / \x1b[H）。
+const ROW_SPLIT_RE = /(\r\n|\n|\r|\x1b\[\d+;1[Hf]|\x1b\[\d*[Hf])/;
 
 function colorizeFileName(name: string): string {
   const trimmed = name.trimEnd();
@@ -100,52 +109,59 @@ function colorizeGeneralLine(line: string): string {
 
 function colorizeLine(rawLine: string, allowGeneral: boolean): string {
   let prefix = "";
+  let suffix = "";
   let line = rawLine;
-  const lead = LEADING_CSI_RE.exec(rawLine);
+  const lead = LEADING_CSI_RE.exec(line);
   if (lead) {
     prefix = lead[1];
     line = lead[2];
   }
-  // 正文里仍有 ESC 控制序列时跳过，避免破坏特殊控制行
-  if (line.includes("\x1b")) return rawLine;
+  const trail = TRAILING_CSI_RE.exec(line);
+  if (trail) {
+    line = trail[1];
+    suffix = trail[2];
+  }
+  // 正文里仍有非裸复位/非光标右移的 ESC 控制序列时跳过，避免破坏特殊控制行
+  if (!line || DISALLOWED_ESC_RE.test(line)) return rawLine;
+  const cleanLine = line.includes("\x1b") ? line.replace(BARE_RESET_RE, "") : line;
 
   // 1) Windows `dir` 目录项
-  const wm = WIN_DIR_RE.exec(line);
+  const wm = WIN_DIR_RE.exec(cleanLine);
   if (wm) {
     const [, ts, kindOrSize, gap, name] = wm;
     const dimTs = `\x1b[90m${ts}${RESET}`;
     if (kindOrSize === "<DIR>") {
-      return `${prefix}${dimTs}\x1b[36m${kindOrSize}${RESET}${gap}\x1b[34m${name}${RESET}`;
+      return `${prefix}${dimTs}\x1b[36m${kindOrSize}${RESET}${gap}\x1b[34m${name}${RESET}${suffix}`;
     }
     if (kindOrSize.startsWith("<")) {
       const linkParts = /^([^\[]+)(\[.+\])$/.exec(name);
       if (linkParts) {
-        return `${prefix}${dimTs}\x1b[35m${kindOrSize}${RESET}${gap}\x1b[36m${linkParts[1]}${RESET}\x1b[90m${linkParts[2]}${RESET}`;
+        return `${prefix}${dimTs}\x1b[35m${kindOrSize}${RESET}${gap}\x1b[36m${linkParts[1]}${RESET}\x1b[90m${linkParts[2]}${RESET}${suffix}`;
       }
-      return `${prefix}${dimTs}\x1b[35m${kindOrSize}${RESET}${gap}\x1b[36m${name}${RESET}`;
+      return `${prefix}${dimTs}\x1b[35m${kindOrSize}${RESET}${gap}\x1b[36m${name}${RESET}${suffix}`;
     }
-    return `${prefix}${dimTs}\x1b[90m${kindOrSize}${RESET}${gap}${colorizeFileName(name)}`;
+    return `${prefix}${dimTs}\x1b[90m${kindOrSize}${RESET}${gap}${colorizeFileName(name)}${suffix}`;
   }
 
   // 2) Windows `dir` 目录标题行与汇总行
-  if (line.includes(" 的目录") || line.includes("Directory of ")) {
-    const hm = WIN_DIR_HEADER_RE.exec(line);
+  if (cleanLine.includes(" 的目录") || cleanLine.includes("Directory of ")) {
+    const hm = WIN_DIR_HEADER_RE.exec(cleanLine);
     if (hm) {
       const [, sp, a, mid, b] = hm;
       if (mid.includes("Directory of")) {
-        return `${prefix}${sp}\x1b[90m${a}${mid}${RESET}\x1b[36m${b}${RESET}`;
+        return `${prefix}${sp}\x1b[90m${a}${mid}${RESET}\x1b[36m${b}${RESET}${suffix}`;
       }
-      return `${prefix}${sp}\x1b[36m${a}${RESET}\x1b[90m${mid}${b}${RESET}`;
+      return `${prefix}${sp}\x1b[36m${a}${RESET}\x1b[90m${mid}${b}${RESET}${suffix}`;
     }
   }
-  const sm = WIN_DIR_SUMMARY_RE.exec(line);
+  const sm = WIN_DIR_SUMMARY_RE.exec(cleanLine);
   if (sm) {
     const [, sp, count, mid, bytes, tail] = sm;
-    return `${prefix}${sp}\x1b[36m${count}${RESET}\x1b[90m${mid}${RESET}\x1b[36m${bytes}${RESET}\x1b[90m${tail}${RESET}`;
+    return `${prefix}${sp}\x1b[36m${count}${RESET}\x1b[90m${mid}${RESET}\x1b[36m${bytes}${RESET}\x1b[90m${tail}${RESET}${suffix}`;
   }
 
   // 3) Unix 无色 `ls -l` 目录项
-  const um = UNIX_LS_RE.exec(line);
+  const um = UNIX_LS_RE.exec(cleanLine);
   if (um) {
     const [, perms, meta, name] = um;
     const kind = perms[0];
@@ -171,13 +187,13 @@ function colorizeLine(rawLine: string, allowGeneral: boolean): string {
     } else {
       coloredName = colorizeFileName(name);
     }
-    return `${prefix}${permColor}${perms}${RESET}\x1b[90m${meta}${RESET}${coloredName}`;
+    return `${prefix}${permColor}${perms}${RESET}\x1b[90m${meta}${RESET}${coloredName}${suffix}`;
   }
 
   // 4) 通用运维日志 / 网络 / 状态高亮（仅在含换行的输出块中启用，避免干扰交互式键入回显）
-  if (allowGeneral) {
-    const colored = colorizeGeneralLine(line);
-    if (colored !== line) return `${prefix}${colored}`;
+  if (allowGeneral && !cleanLine.includes("\x1b")) {
+    const colored = colorizeGeneralLine(cleanLine);
+    if (colored !== cleanLine) return `${prefix}${colored}${suffix}`;
   }
 
   return rawLine;
@@ -185,17 +201,20 @@ function colorizeLine(rawLine: string, allowGeneral: boolean): string {
 
 /** 对不含 ANSI 色彩码的纯文本输出做轻量护眼着色。 */
 export function colorizePlainTerminalChunk(chunk: string): string {
-  if (!chunk || chunk.length < 4 || ANSI_SGR_RE.test(chunk) || ALT_SCREEN_RE.test(chunk)) {
+  if (!chunk || chunk.length < 4 || ANSI_COLOR_SGR_RE.test(chunk) || ALT_SCREEN_RE.test(chunk)) {
     return chunk;
   }
-  const hasNewline = chunk.includes("\n") || chunk.includes("\r");
+  const hasRowBreak =
+    chunk.includes("\n") ||
+    chunk.includes("\r") ||
+    /\x1b\[\d+;1[Hf]|\x1b\[\d*[Hf]/.test(chunk);
   const hasDirLike =
     /\d{4}[/-]\d{2}[/-]\d{2}|[dlcbps-][rwxstST-]{9}| 的目录|Directory of /.test(chunk);
-  if (!hasNewline && !hasDirLike) {
+  if (!hasRowBreak && !hasDirLike) {
     return chunk;
   }
   return chunk
-    .split(/(\r\n|\n|\r)/)
-    .map((part, idx) => (idx % 2 === 1 ? part : colorizeLine(part, hasNewline)))
+    .split(ROW_SPLIT_RE)
+    .map((part, idx) => (idx % 2 === 1 ? part : colorizeLine(part, hasRowBreak)))
     .join("");
 }

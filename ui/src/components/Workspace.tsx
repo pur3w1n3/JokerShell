@@ -2180,7 +2180,7 @@ function TerminalView({
       if (prefill) {
         const snapshot = (await api.terminalText(sid).catch(() => "")).replace(/(?:\r?\n)+$/, "");
         if (disposed) return;
-        if (snapshot) term.write(snapshot.replace(/\r?\n/g, "\r\n"));
+        if (snapshot) term.write(colorizePlainTerminalChunk(snapshot.replace(/\r?\n/g, "\r\n")));
       } else {
         // 撤销关闭：卸载前的画面快照写回（后端会话一直存活）。
         const snapshot = terminalSnapshots.get(sid);
@@ -2323,7 +2323,7 @@ function TerminalView({
               .split(/\r?\n/)
               .map((l) => l.trim())
               .find((l) => l.length > 0) ?? "";
-          term.write(cleaned.replace(/\r?\n/g, "\r\n"));
+          term.write(colorizePlainTerminalChunk(cleaned.replace(/\r?\n/g, "\r\n")));
           term.refresh(0, Math.max(0, term.rows - 1));
           return true;
         };

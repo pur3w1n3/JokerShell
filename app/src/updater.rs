@@ -490,19 +490,17 @@ pub fn install_downloaded_update(app: tauri::AppHandle, file_path: String) -> Re
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // 延迟 ~1 秒待当前进程退出释放 app.exe 文件锁后再启动 NSIS 安装程序。
-        // canonicalize 在 Windows 上会带 `\\?\` 扩展前缀，cmd `start` 不识别该前缀，必须剥离。
-        let raw = canon_target.to_string_lossy();
-        let escaped = raw
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&raw)
-            .replace('"', "");
+        // 延迟 ~1 秒待当前进程退出释放 app.exe 文件锁后再启动 NSIS 安装程序：
+        // 1) canonicalize 在 Windows 上会带 `\\?\` 扩展前缀，cmd `start` 不识别该前缀，必须剥离；
+        // 2) 通过 `/P /UPDATE /R` 直接进入被动覆盖更新模式（跳过“先卸载再安装”向导、保留用户数据并在完成后自动重启）；
+        // 3) 通过 `/D=<当前安装目录>` 保证精确覆盖当前所在目录（如 D:\JokerShell），避免安装到默认路径。
+        let install_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let cmd_line = build_windows_update_command(&canon_target, install_dir.as_deref());
         std::process::Command::new("cmd")
             .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "/c",
-                &format!("ping -n 2 127.0.0.1 >nul && start \"\" \"{escaped}\""),
-            ])
+            .args(["/c", &cmd_line])
             .spawn()
             .map_err(|e| format!("启动安装程序失败: {e}"))?;
     }
@@ -563,6 +561,36 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 构造 Windows 覆盖更新启动命令：使用 `start ""`（走 ShellExecute 支持 UAC 提权）
+/// 并传入 NSIS `/P /UPDATE /R` 及可选 `/D=<目录>`（NSIS 规定 `/D=` 必须位于最后且不加引号）。
+#[cfg(any(windows, test))]
+fn build_windows_update_command(installer_path: &Path, install_dir: Option<&Path>) -> String {
+    let raw = installer_path.to_string_lossy();
+    let escaped = raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw)
+        .replace('"', "");
+    let safe_dir = install_dir
+        .map(|d| {
+            let s = d.to_string_lossy();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).replace('"', "")
+        })
+        .filter(|s| {
+            !s.is_empty()
+                && !s
+                    .chars()
+                    .any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | ';'))
+        });
+    match safe_dir {
+        Some(dir) => format!(
+            "ping -n 2 127.0.0.1 >nul && start \"\" \"{escaped}\" /P /UPDATE /R /D={dir}"
+        ),
+        None => format!(
+            "ping -n 2 127.0.0.1 >nul && start \"\" \"{escaped}\" /P /UPDATE /R"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,5 +625,16 @@ mod tests {
     fn default_update_repo_is_configured() {
         assert_eq!(DEFAULT_UPDATE_REPO, "pur3w1n3/JokerShell");
         assert!(resolve_update_repo().is_some());
+    }
+
+    #[test]
+    fn windows_update_command_strips_unc_and_appends_overwrite_flags() {
+        let cmd = build_windows_update_command(
+            Path::new(r"\\?\C:\Temp\JokerShell-windows-x86_64-setup.exe"),
+            Some(Path::new(r"\\?\D:\JokerShell")),
+        );
+        assert!(cmd.contains(r#""C:\Temp\JokerShell-windows-x86_64-setup.exe""#));
+        assert!(!cmd.contains(r"\\?\"));
+        assert!(cmd.ends_with(r"/P /UPDATE /R /D=D:\JokerShell"));
     }
 }
