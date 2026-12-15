@@ -2256,12 +2256,12 @@ function NewConnectionDialog({
       const g = normalizeGroup(group);
       const conn: NewConnection = {
         name:
-          name ||
+          name.trim() ||
           (kind === 6
-            ? serialPort || "串口设备"
+            ? serialPort.trim() || "串口设备"
             : kind === 7
               ? "本地终端"
-              : host || "localhost"),
+              : host.trim() || "localhost"),
         kind,
         // 串口的端口就是 profile 的 host：后端据此写 serial_port 标记。
         // 本地终端保持空 host（不把表单展示用的 127.0.0.1 写进 profile）。
@@ -3540,8 +3540,20 @@ function NewConnectionDialog({
             {/* ⑤ 会话信息：名称与分组，靠后放置，不占黄金位置 */}
             <SectionTitle id="section-session" className="pt-3">会话信息</SectionTitle>
             <SectionPane>
-              <Label tight>名称</Label>
-              <Field placeholder="例如：生产服务器" value={name} onChange={setName} />
+              <Label tight>名称（可选，留空默认以 IP / 主机命名）</Label>
+              <Field
+                placeholder={
+                  kind === 6
+                    ? serialPort.trim()
+                      ? `留空默认使用 ${serialPort.trim()}`
+                      : "留空默认以串口设备名命名"
+                    : host.trim()
+                      ? `留空默认使用 ${host.trim()}`
+                      : "留空默认以 IP / 主机地址命名"
+                }
+                value={name}
+                onChange={setName}
+              />
               <Label tight>分组（可选）</Label>
               <Field
                 placeholder="例如：生产环境（最多 40 字符）"
