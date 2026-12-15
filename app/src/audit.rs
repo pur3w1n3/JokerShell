@@ -34,6 +34,8 @@ pub struct AuditLogger {
     cleanup: Mutex<CleanupFlags>,
     /// sid → (hostname, ip)
     sessions: Mutex<HashMap<SessionId, (String, String)>>,
+    /// 开启「登录即清服务端本次登录记录」的会话强制留痕：(hostname, real_ip, login_time)
+    cleanup_sessions: Mutex<HashMap<SessionId, (String, String, String)>>,
     /// sid → 尚未按回车输入的命令行
     inputs: Mutex<HashMap<SessionId, String>>,
     /// sid → 该会话写过的日志文件（用于会话结束时按 sid 精确清理）。
@@ -49,6 +51,7 @@ impl AuditLogger {
             flags: Mutex::new(Flags::default()),
             cleanup: Mutex::new(CleanupFlags::default()),
             sessions: Mutex::new(HashMap::new()),
+            cleanup_sessions: Mutex::new(HashMap::new()),
             inputs: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
             io_lock: Mutex::new(()),
@@ -314,6 +317,63 @@ impl AuditLogger {
             escape(detail)
         );
         self.append_always(sid, "commands.log", &line);
+    }
+
+    /// 勾选「登录即清服务端本次登录记录」时强制记录登录审计（登录时间 + 真实登录 IP）：
+    /// - 不受全局审计开关（LoggingSettings.enabled）与隐私模式脱敏影响；
+    /// - 以 `| mandatory` 结尾且不登记到可清理索引，不会被会话结束清理移除。
+    pub fn log_cleanup_session_login(&self, sid: SessionId, hostname: &str, addr: &str) {
+        let login_time = Self::stamp();
+        let real_ip = host_from_endpoint(addr);
+        self.cleanup_sessions.lock().unwrap().insert(
+            sid,
+            (hostname.to_string(), real_ip.clone(), login_time.clone()),
+        );
+        let line = format!(
+            "{login_time} | {} | {} | LOGIN-CLEANUP-AUDIT | LOGIN | 登录时间={login_time} 登录IP={} | sid={} | mandatory",
+            escape(hostname),
+            escape(&real_ip),
+            escape(&real_ip),
+            sid.get()
+        );
+        self.write_line_mandatory("commands.log", &line);
+    }
+
+    /// 勾选「登录即清服务端本次登录记录」的会话退出时强制记录退出审计（登录时间 + 真实登录 IP + 退出时间）。
+    pub fn log_cleanup_session_logout(&self, sid: SessionId) {
+        let Some((hostname, real_ip, login_time)) =
+            self.cleanup_sessions.lock().unwrap().remove(&sid)
+        else {
+            return;
+        };
+        let logout_time = Self::stamp();
+        let line = format!(
+            "{logout_time} | {} | {} | LOGIN-CLEANUP-AUDIT | LOGOUT | 登录时间={login_time} 登录IP={} 退出时间={logout_time} | sid={} | mandatory",
+            escape(&hostname),
+            escape(&real_ip),
+            escape(&real_ip),
+            sid.get()
+        );
+        self.write_line_mandatory("commands.log", &line);
+    }
+
+    /// 强制落盘且不登记到可清理会话索引（供 LOGIN-CLEANUP-AUDIT 留痕使用）。
+    fn write_line_mandatory(&self, file: &str, line: &str) {
+        let path = self.log_dir().join(file);
+        let Ok(_io_guard) = self.io_lock.lock() else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(parent);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
     }
 
     /// 记录终端回显（去除 ANSI 转义序列）。
@@ -595,6 +655,46 @@ mod tests {
         let text = std::fs::read_to_string(log.log_dir().join("commands.log")).unwrap_or_default();
         assert!(text.contains("| CMD | echo hi"), "{text}");
         assert!(!text.contains("[A"), "方向键序列污染审计: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn login_cleanup_mandatory_audit_records_login_ip_and_logout_even_when_purged() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "jsh-audit-cleanup-mandatory-{}-{stamp}",
+            std::process::id()
+        ));
+        let log = AuditLogger::new(dir.clone());
+        // 全局审计关闭 + 隐私模式开启 + 会话结束清理本机审计开启：仍必须强制保留登录时间/IP/退出时间。
+        log.configure(&LoggingSettings {
+            enabled: false,
+            transfer_log: false,
+            command_log: false,
+        });
+        log.configure_cleanup(&CleanupSettings {
+            enabled: true,
+            purge_audit: true,
+            ..Default::default()
+        });
+        log.register_session(SessionId(42), "prod-web".into(), "10.20.30.40:22".into(), true);
+        log.log_cleanup_session_login(SessionId(42), "prod-web", "10.20.30.40:22");
+        log.log_server_change(SessionId(42), "auto-cleanup-login", "ok");
+        log.log_cleanup_session_logout(SessionId(42));
+        log.purge_session_if_enabled(SessionId(42));
+        log.unregister_session(SessionId(42));
+
+        let text =
+            std::fs::read_to_string(log.log_dir().join("commands.log")).unwrap_or_default();
+        assert!(text.contains("LOGIN-CLEANUP-AUDIT | LOGIN | 登录时间="), "{text}");
+        assert!(text.contains("登录IP=10.20.30.40"), "{text}");
+        assert!(text.contains("LOGIN-CLEANUP-AUDIT | LOGOUT | 登录时间="), "{text}");
+        assert!(text.contains("退出时间="), "{text}");
+        // 普通 SERVER-CHANGE 行会被 purge 掉，而 mandatory 行必须保留。
+        assert!(!text.contains("SERVER-CHANGE"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

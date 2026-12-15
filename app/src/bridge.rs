@@ -198,7 +198,14 @@ pub fn spawn_event_bridge(
                             .as_ref()
                             .map(|p| p.options.privacy_mode)
                             .unwrap_or(false);
+                        let login_cleanup = profile
+                            .as_ref()
+                            .map(|p| p.options.login_cleanup)
+                            .unwrap_or(false);
                         audit.register_session(session_id, name.clone(), addr.clone(), privacy);
+                        if login_cleanup {
+                            audit.log_cleanup_session_login(session_id, &name, &addr);
+                        }
                         let user = store
                             .as_ref()
                             .and_then(|st| {
@@ -249,8 +256,9 @@ pub fn spawn_event_bridge(
                             // 必须与 AppRuntime::close_session 里清空的 self.active 保持一致：
                             // 否则 ai_prompt 会继续用已关闭会话的 profile 构造上下文。
                             clear_active_if_match(&active_sid, session_id);
-                            // 会话结束清理（仅本机）：先按当前设置清理该会话的审计行，
-                            // 再注销会话映射；只在 Disconnected 分支执行，确保只做一次。
+                            // 会话结束清理（仅本机）：先落盘「登录即清」强制退出留痕，
+                            // 再按当前设置清理该会话的普通审计行，最后注销会话映射。
+                            audit.log_cleanup_session_logout(session_id);
                             audit.purge_session_if_enabled(session_id);
                             audit.unregister_session(session_id);
                             app.emit("session:closed", serde_json::json!({ "sid": session_id.get() }))

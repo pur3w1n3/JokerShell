@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
@@ -1880,6 +1881,7 @@ function NewConnectionDialog({
   const [privacyMode, setPrivacyMode] = useState(seed.privacyMode);
   // SSH：连接级「登录即清」服务端本次登录记录（优先于全局「会话结束清理」）。
   const [loginCleanup, setLoginCleanup] = useState(seed.loginCleanup);
+  const [confirmLoginCleanup, setConfirmLoginCleanup] = useState(false);
   const [legacyAlgorithms, setLegacyAlgorithms] = useState(seed.legacyAlgorithms);
   // RDP NT hash：连接前自动启用受限管理员（持久化在 ProtocolOptions.extra）。
   const [autoEnableRam, setAutoEnableRam] = useState(seed.autoEnableRam);
@@ -3577,6 +3579,10 @@ function NewConnectionDialog({
                         checked={privacyMode}
                         onChange={(e) => setPrivacyMode(e.target.checked)}
                       />
+                      <AlertTriangle
+                        className="size-3.5 shrink-0 text-warn"
+                        aria-label="高敏操作提示"
+                      />
                       <span>隐私登录（SSH）</span>
                       <Hint text="隐私登录只处理客户端可枚举面：关闭远端 shell/REPL 历史、隐私模式下随机化 SSH 标识并强制关闭 agent forwarding、本地审计来源脱敏。它不修改目标服务端日志；如需擦除本次登录记录，可勾选旁边的「登录即清」，或在设置 →『会话结束清理』开启总开关与『服务端自动清理』（仅按本会话指纹清理，需目标 root 或 sudo -n）。" />
                     </label>
@@ -3585,10 +3591,20 @@ function NewConnectionDialog({
                         type="checkbox"
                         className="accent-accent"
                         checked={loginCleanup}
-                        onChange={(e) => setLoginCleanup(e.target.checked)}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setConfirmLoginCleanup(true);
+                          } else {
+                            setLoginCleanup(false);
+                          }
+                        }}
+                      />
+                      <AlertTriangle
+                        className="size-3.5 shrink-0 text-warn"
+                        aria-label="会影响服务端记录"
                       />
                       <span>登录即清服务端本次登录记录</span>
-                      <Hint text="认证成功后按本会话指纹（用户 × 源 IP × pts）擦除 utmp/wtmp/btmp/lastlog/auth 中本次登录条目，正常关闭时再幂等清理一次；需要目标 root 或 sudo -n（NOPASSWD），不满足自动跳过；只处理本次登录，不误伤其它用户/会话；动作记入本机 commands.log（SERVER-CHANGE）；不勾选时沿用设置里的全局开关。" />
+                      <Hint text="认证成功后按本会话指纹（用户 × 源 IP × pts）擦除 utmp/wtmp/btmp/lastlog/auth 中本次登录条目，正常关闭时再幂等清理一次；需要目标 root 或 sudo -n（NOPASSWD），不满足自动跳过；勾选后本机审计日志将强制记录本次会话的登录时间、登录 IP 与退出时间。" />
                     </label>
                     <label className="flex cursor-pointer items-center gap-2 text-2xs text-txt2">
                       <input
@@ -3733,6 +3749,68 @@ function NewConnectionDialog({
           </button>
         </div>
       </div>
+
+      {confirmLoginCleanup && (
+        <div
+          className="fixed inset-0 z-[95] grid place-items-center bg-black/55 p-4 backdrop-blur-xs"
+          onClick={() => setConfirmLoginCleanup(false)}
+        >
+          <div
+            className="animate-jsh-pop jsh-glass-card w-[min(460px,92vw)] overflow-hidden rounded-2xl border border-warn/50 bg-panel/98 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2.5 border-b border-line bg-warn/10 px-5 py-3.5">
+              <AlertTriangle className="size-5 shrink-0 text-warn" />
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-txt1">
+                  确认开启「登录即清服务端本次登录记录」？
+                </div>
+                <div className="text-2xs text-txt3">此选项会直接修改目标服务器上的登录审计记录</div>
+              </div>
+            </div>
+            <div className="space-y-3 px-5 py-4 text-xs leading-relaxed text-txt2">
+              <div className="rounded-lg border border-warn/30 bg-warn/8 px-3.5 py-2.5">
+                <div className="font-semibold text-warn">1. 会直接影响服务端记录</div>
+                <p className="mt-1 text-2xs text-txt2">
+                  开启后，每次认证成功及关闭会话时将自动修改远端服务器的登录审计文件（
+                  <code className="font-mono">utmp / wtmp / btmp / lastlog / auth.log</code>
+                  ）。请确保仅在<strong className="text-txt1">已获明确授权</strong>的环境中使用。
+                </p>
+              </div>
+              <div className="rounded-lg border border-accent/30 bg-accent/8 px-3.5 py-2.5">
+                <div className="font-semibold text-accent">2. 本地审计日志将强制自动留痕</div>
+                <p className="mt-1 text-2xs text-txt2">
+                  勾选开启后，无论全局审计开关或隐私模式是否启用，
+                  <strong className="text-txt1">
+                    本机审计日志都会自动记录本次会话的登录时间、登录 IP 与退出时间
+                  </strong>
+                  （且不会被会话结束清理移除），以便合规核查与对账。
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-line bg-raised/60 px-5 py-3">
+              <button
+                type="button"
+                className="h-8 rounded-lg border border-line bg-panel px-3.5 text-xs font-medium text-txt2 hover:bg-raised hover:text-txt1"
+                onClick={() => setConfirmLoginCleanup(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="flex h-8 items-center gap-1.5 rounded-lg bg-warn px-3.5 text-xs font-semibold text-black transition hover:brightness-110"
+                onClick={() => {
+                  setLoginCleanup(true);
+                  setConfirmLoginCleanup(false);
+                }}
+              >
+                <AlertTriangle className="size-3.5" />
+                已知晓影响，确认开启
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
