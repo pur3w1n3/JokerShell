@@ -289,6 +289,51 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
   const compact = view === "connections";
   // 工作区主区域：远端文件“拖出下载”的高亮。
   const [mainDropActive, setMainDropActive] = useState(false);
+  // 左侧文件面板宽度：支持拖拽右侧分隔条左右调宽（220–640px，双击恢复默认 272px），持久化到 localStorage。
+  const [filePanelWidth, setFilePanelWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("jsh:filePanelWidth"));
+      if (Number.isFinite(saved) && saved >= 220 && saved <= 640) return saved;
+    } catch {
+      // 忽略存储不可用
+    }
+    return 272;
+  });
+  const [resizingFiles, setResizingFiles] = useState(false);
+  const startResizeFilePanel = useCallback(
+    (ev: React.MouseEvent<HTMLDivElement>) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      const startX = ev.clientX;
+      const startW = filePanelWidth;
+      let latestW = startW;
+      setResizingFiles(true);
+      const prevCursor = document.body.style.cursor;
+      const prevSelect = document.body.style.userSelect;
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
+      const onMove = (e: MouseEvent) => {
+        const maxW = Math.min(640, Math.max(320, Math.floor(window.innerWidth * 0.55)));
+        latestW = Math.min(maxW, Math.max(220, Math.round(startW + (e.clientX - startX))));
+        setFilePanelWidth(latestW);
+      };
+      const onUp = () => {
+        setResizingFiles(false);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevSelect;
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        try {
+          localStorage.setItem("jsh:filePanelWidth", String(latestW));
+        } catch {
+          // 忽略存储不可用
+        }
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [filePanelWidth],
+  );
   // 终端顶栏配色快捷面板开关
   const [termThemeMenuOpen, setTermThemeMenuOpen] = useState(false);
   const termThemeMenuRef = useRef<HTMLDivElement>(null);
@@ -971,21 +1016,42 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
             canFiles &&
             active.proto !== "FTP" &&
             !(active.proto === "SMB" && !active.smbWmi) && (
-            <FilePanel
-              sid={activeSid}
-              cwd={cwd}
-              sftpKind={sftpKind}
-              entries={fileEntries}
-              status={fileStatus}
-              path={filePath}
-              onPathChange={setActiveFilePath}
-              fileView={fileView}
-              onFileViewChange={setActiveFileView}
-              onToast={onToast}
-              onRemoteDownload={handleRemoteDrop}
-              mode={fileMode}
-              transferTasks={transferTasks}
-            />
+            <>
+              <FilePanel
+                sid={activeSid}
+                cwd={cwd}
+                sftpKind={sftpKind}
+                entries={fileEntries}
+                status={fileStatus}
+                path={filePath}
+                onPathChange={setActiveFilePath}
+                fileView={fileView}
+                onFileViewChange={setActiveFileView}
+                onToast={onToast}
+                onRemoteDownload={handleRemoteDrop}
+                mode={fileMode}
+                transferTasks={transferTasks}
+                width={filePanelWidth}
+              />
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="调整文件面板宽度"
+                title="左右拖动调整文件栏宽度 · 双击恢复默认"
+                onMouseDown={startResizeFilePanel}
+                onDoubleClick={() => {
+                  setFilePanelWidth(272);
+                  try {
+                    localStorage.setItem("jsh:filePanelWidth", "272");
+                  } catch {
+                    // 忽略存储不可用
+                  }
+                }}
+                className={`group relative z-20 -ml-[3px] w-1.5 shrink-0 cursor-col-resize select-none transition-colors ${
+                  resizingFiles ? "bg-accent/70" : "hover:bg-accent/45"
+                }`}
+              />
+            </>
           )}
           {/* 终端 / 图形：所有会话常驻挂载（切标签不丢缓冲）；同时作为“拖出下载”目标 */}
           <div
@@ -3756,6 +3822,7 @@ function FilePanel({
   onRemoteDownload,
   transferTasks,
   centered = false,
+  width = 272,
 }: {
   sid: number;
   cwd: string;
@@ -3774,8 +3841,10 @@ function FilePanel({
   onRemoteDownload: (payload: RemoteDragPayload) => void;
   /** 统一传输中心任务：文件行内显示同名任务的进度。 */
   transferTasks: TransferTaskView[];
-  /** 主区居中展示（常规 SMB 无终端时铺满居中容器，不用 272px 侧栏宽度）。 */
+  /** 主区居中展示（常规 SMB 无终端时铺满居中容器，不用侧栏宽度）。 */
   centered?: boolean;
+  /** 侧栏模式下的面板宽度（px，由 Workspace 分隔条拖拽调整）。 */
+  width?: number;
 }) {
   const isLocal = mode === "local";
   const isFtp = mode === "ftp";
@@ -5054,10 +5123,11 @@ function FilePanel({
       data-file-panel="true"
       tabIndex={-1}
       title="拖出下载 · 拖入上传"
+      style={centered ? undefined : { width }}
       className={`${
         centered
           ? "flex min-h-0 flex-1 flex-col overflow-hidden bg-panel/20"
-          : "flex w-[272px] shrink-0 flex-col overflow-hidden border-r border-line/70 bg-panel/20"
+          : "flex shrink-0 flex-col overflow-hidden border-r border-line/70 bg-panel/20"
       } outline-none transition-shadow ${
         dropActive ? "ring-2 ring-inset ring-accent bg-accent/5" : ""
       }`}
