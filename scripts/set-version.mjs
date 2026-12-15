@@ -1,8 +1,11 @@
 #!/usr/bin/env node
-// 把 tag（v1.2.3 / v1.2.3-beta.1）写入 workspace 版本与 Tauri 配置。
-// 仅供 CI 发布使用；本地不传参数时只校验当前版本，不做修改。
+// 把 tag（v1.2.3 / v1.2.3-beta.1）写入根 Cargo.toml 的 [workspace.package] version。
+// 根 Cargo.toml 是唯一版本源：
+//   - 所有 Rust crate（含 app）通过 version.workspace = true 继承；
+//   - app/tauri.conf.json 省略 version 字段，由 Tauri 2 自动从 app/Cargo.toml 读取；
+//   - ui/vite.config.ts 在构建/开发时直接从根 Cargo.toml 读取并注入 __APP_VERSION__。
 //
-// 用法：node scripts/set-version.mjs v0.2.0
+// 用法：node scripts/set-version.mjs v0.0.4
 
 import fs from "node:fs";
 import path from "node:path";
@@ -42,25 +45,7 @@ function updateCargoToml() {
     throw new Error("Cargo.toml 中未找到 [workspace.package] version");
   }
   fs.writeFileSync(file, lines.join(eol));
-  console.log(`Cargo.toml workspace version -> ${version}`);
-}
-
-function updateTauriConf() {
-  const file = path.join(root, "app", "tauri.conf.json");
-  const conf = JSON.parse(fs.readFileSync(file, "utf8"));
-  conf.version = version;
-  fs.writeFileSync(file, `${JSON.stringify(conf, null, 2)}\n`);
-  console.log(`app/tauri.conf.json version -> ${version}`);
-}
-
-function updateUiPackageJson() {
-  const file = path.join(root, "ui", "package.json");
-  const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
-  pkg.version = version;
-  fs.writeFileSync(file, `${JSON.stringify(pkg, null, 2)}\n`);
-  console.log(`ui/package.json version -> ${version}`);
+  console.log(`Cargo.toml [workspace.package] version -> ${version}`);
 }
 
 updateCargoToml();
-updateTauriConf();
-updateUiPackageJson();

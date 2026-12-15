@@ -16,7 +16,6 @@ import {
 } from "./lib/bridge";
 import ConnectionsPage from "./components/Connections";
 import TitleBar from "./components/TitleBar";
-import pkg from "../package.json";
 import TopBar from "./components/TopBar";
 import WorkspacePage, {
   type RightPanel,
@@ -2076,7 +2075,7 @@ export default function App() {
           {updateInfo?.hasUpdate ? `更新 v${updateInfo.latestVersion}` : "检查更新"}
         </button>
         <span className="rounded-full border border-line/60 px-1.5 py-0.5 text-2xs text-txt3">
-          v{pkg.version} · {isTauri ? "Tauri" : "浏览器预览"}
+          v{__APP_VERSION__} · {isTauri ? "Tauri" : "浏览器预览"}
         </span>
       </div>
 

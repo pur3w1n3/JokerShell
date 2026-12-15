@@ -79,7 +79,6 @@ import { settingsEqual, shouldAdoptExternalSettings } from "../lib/settingsSync"
 import Mascot from "../lib/mascot";
 import { UpdatePanel } from "./UpdatePanel";
 import { BrandIcon } from "../lib/brandIcon";
-import pkg from "../../package.json";
 
 type Toast = (kind: "error" | "info", text: string) => void;
 
@@ -1720,7 +1719,7 @@ export default function SettingsDialog({
             </span>
             <div className="min-w-0 flex-1">
               <div className="text-sm font-bold leading-tight text-txt1">系统设置</div>
-              <div className="text-2xs text-txt3">v{serverInfo?.version ?? pkg.version}</div>
+              <div className="text-2xs text-txt3">v{serverInfo?.version ?? __APP_VERSION__}</div>
             </div>
           </div>
           <div className="relative pb-2.5">
@@ -4642,7 +4641,7 @@ export default function SettingsDialog({
                   <div className="min-w-0">
                     <div className="text-sm font-bold text-txt1">JokerShell</div>
                     <div className="text-2xs text-txt3">
-                      版本 v{serverInfo?.version ?? pkg.version} · 构建 Tauri 2 + React/TS
+                      版本 v{serverInfo?.version ?? __APP_VERSION__} · 构建 Tauri 2 + React/TS
                     </div>
                     <div className="text-2xs text-txt3">
                       本地优先的远程连接工作台
