@@ -261,10 +261,10 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
   scrollbar-width: auto !important;
   overflow-y: auto !important;
 }
-/* 12px 宽点击热区 + 静止时 4px 细视觉，悬停时 border 收窄至 1px 让滑块自然放大到 10px 方便上下拖动 */
+/* 14px 宽点击热区 + 静止时细视觉，悬停时 border 收窄至 1px 让滑块自然放大到 12px 且最小高 40px 方便上下拖动 */
 .jsh-term-host .xterm-viewport::-webkit-scrollbar {
-  width: 12px;
-  height: 12px;
+  width: 14px;
+  height: 14px;
   background: transparent;
 }
 .jsh-term-host .xterm-viewport::-webkit-scrollbar-track {
@@ -274,28 +274,28 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
   background: transparent;
 }
 .jsh-term-host[data-term-dark="true"] .xterm-viewport::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.2);
   border-radius: 999px;
   border: 4px solid transparent;
   background-clip: padding-box;
-  min-height: 32px;
+  min-height: 40px;
 }
 .jsh-term-host[data-term-dark="true"] .xterm-viewport::-webkit-scrollbar-thumb:hover,
 .jsh-term-host[data-term-dark="true"] .xterm-viewport::-webkit-scrollbar-thumb:active {
-  background: color-mix(in srgb, var(--color-accent) 68%, rgba(255, 255, 255, 0.35));
+  background: color-mix(in srgb, var(--color-accent) 72%, rgba(255, 255, 255, 0.35));
   border: 1px solid transparent;
   background-clip: padding-box;
 }
 .jsh-term-host[data-term-dark="false"] .xterm-viewport::-webkit-scrollbar-thumb {
-  background: rgba(15, 23, 42, 0.22);
+  background: rgba(15, 23, 42, 0.24);
   border-radius: 999px;
   border: 4px solid transparent;
   background-clip: padding-box;
-  min-height: 32px;
+  min-height: 40px;
 }
 .jsh-term-host[data-term-dark="false"] .xterm-viewport::-webkit-scrollbar-thumb:hover,
 .jsh-term-host[data-term-dark="false"] .xterm-viewport::-webkit-scrollbar-thumb:active {
-  background: color-mix(in srgb, var(--color-accent) 65%, rgba(15, 23, 42, 0.35));
+  background: color-mix(in srgb, var(--color-accent) 68%, rgba(15, 23, 42, 0.35));
   border: 1px solid transparent;
   background-clip: padding-box;
 }
