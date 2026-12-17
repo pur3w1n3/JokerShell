@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use jsh_core::{
-    AuthMethod, ConnectionProfile, Credential, CredentialRef, CredentialStore, FileSystem,
-    ProfileId, Protocol, Secret, PROXY_PASSWORD_REF_PREFIX,
+    AuthMethod, ConnectionProfile, Credential, CredentialRef, FileSystem, ProfileId, Protocol,
+    Secret, PROXY_PASSWORD_REF_PREFIX,
 };
 use jsh_protocol::{Command, Event};
 use tauri::State;
@@ -480,7 +480,8 @@ fn apply_conn_fields(
     p: &mut ConnectionProfile,
     conn: &NewConnection,
     s: &AppStore,
-) -> Result<(), String> {
+) -> Result<Vec<(CredentialRef, Credential)>, String> {
+    let mut pending_credentials: Vec<(CredentialRef, Credential)> = Vec::new();
     let name = conn.name.trim().to_string();
     if name.is_empty() {
         return Err("名称不能为空".into());
@@ -601,14 +602,13 @@ fn apply_conn_fields(
                 old_proxy_password
             } else {
                 let r = CredentialRef::new(format!("{PROXY_PASSWORD_REF_PREFIX}{}", p.id.get()));
-                s.put_credential(
-                    &r,
-                    &Credential {
+                pending_credentials.push((
+                    r.clone(),
+                    Credential {
                         username: px.username.clone(),
                         secret: Secret::Password(px.password.clone()),
                     },
-                )
-                .map_err(|e| e.to_string())?;
+                ));
                 Some(r.as_str().to_string())
             };
             p.options.proxy = Some(jsh_core::ProxyConfig {
@@ -643,8 +643,9 @@ fn apply_conn_fields(
     } else if proto == Protocol::Ssh && !conn.jump_hosts.is_empty() {
         // 空列表且未显式清除 = 编辑表单没有回填跳板秘密：保留已保存的链。
         let mut jump_hosts = Vec::with_capacity(conn.jump_hosts.len());
-        for jh in &conn.jump_hosts {
+        for (idx, jh) in conn.jump_hosts.iter().enumerate() {
             let mut cfg = jh.config.clone();
+            let mut resolved_by_profile_ref = false;
             if let Some(profile_ref) = jh
                 .profile_ref
                 .as_deref()
@@ -655,8 +656,7 @@ fn apply_conn_fields(
                     .parse::<u64>()
                     .map(ProfileId)
                     .map_err(|_| "跳板机引用的 SSH 连接不存在".to_string())?;
-                // 防御自引用：p.id 在 ConnectionProfile::new 时已分配，正常情况下
-                // 不可能命中 store 中已有条目；命中则拒绝，避免跳板链成环。
+                // 防御自引用：p.id 在新建时已分配，编辑时是原 id；命中则拒绝，避免跳板链成环。
                 if target_id == p.id {
                     return Err("跳板机不能引用当前连接自身".into());
                 }
@@ -673,6 +673,69 @@ fn apply_conn_fields(
                     .map(|c| c.username)
                     .unwrap_or_default();
                 cfg.auth = jsh_core::JumpAuth::Ref(target.credential_ref.as_str().to_string());
+                resolved_by_profile_ref = true;
+            }
+            // 内联跳板秘密绝不落盘：改写为指向凭证后端的引用，由运行时 resolver 解析。
+            if !resolved_by_profile_ref {
+                match std::mem::take(&mut cfg.auth) {
+                    jsh_core::JumpAuth::Password(pw) if !pw.is_empty() => {
+                        let r = CredentialRef::new(format!(
+                            "jokershell:profile:{}:jump:{}",
+                            p.id.get(),
+                            idx
+                        ));
+                        pending_credentials.push((
+                            r.clone(),
+                            Credential {
+                                username: cfg.username.trim().to_string(),
+                                secret: Secret::Password(pw),
+                            },
+                        ));
+                        cfg.auth = jsh_core::JumpAuth::Ref(r.as_str().to_string());
+                    }
+                    jsh_core::JumpAuth::PrivateKey {
+                        content,
+                        passphrase,
+                    } if !content.trim().is_empty() => {
+                        let r = CredentialRef::new(format!(
+                            "jokershell:profile:{}:jump:{}",
+                            p.id.get(),
+                            idx
+                        ));
+                        pending_credentials.push((
+                            r.clone(),
+                            Credential {
+                                username: cfg.username.trim().to_string(),
+                                secret: Secret::PrivateKey {
+                                    key: content,
+                                    passphrase,
+                                },
+                            },
+                        ));
+                        cfg.auth = jsh_core::JumpAuth::Ref(r.as_str().to_string());
+                    }
+                    other => cfg.auth = other,
+                }
+            }
+            // 跳板机代理密码同样只保存引用（jokershell:proxy:<id>:jump:<idx>）。
+            if let Some(px) = cfg.proxy.as_mut() {
+                if let Some(pw) = px.password.clone() {
+                    if !pw.is_empty() && !pw.starts_with(PROXY_PASSWORD_REF_PREFIX) {
+                        let r = CredentialRef::new(format!(
+                            "{PROXY_PASSWORD_REF_PREFIX}{}:jump:{}",
+                            p.id.get(),
+                            idx
+                        ));
+                        pending_credentials.push((
+                            r.clone(),
+                            Credential {
+                                username: px.username.clone().unwrap_or_default(),
+                                secret: Secret::Password(pw),
+                            },
+                        ));
+                        px.password = Some(r.as_str().to_string());
+                    }
+                }
             }
             jump_hosts.push(cfg);
         }
@@ -750,16 +813,18 @@ fn apply_conn_fields(
         Vec::new()
     };
 
-    Ok(())
+    Ok(pending_credentials)
 }
 
-/// 写主凭证与附加私钥。`p.id` 即目标 profile：新建时是新分配的 id，编辑时是原 id，
-/// 因此凭证引用一律形如 `jokershell:profile:{p.id}`，新建/编辑规则完全一致。
-fn write_conn_credentials(
-    p: &mut ConnectionProfile,
+type PendingCredentialWrites = Vec<(CredentialRef, Credential)>;
+type PreparedConnCredentials = (PendingCredentialWrites, Vec<CredentialRef>);
+
+/// 纯计算：主凭证与附加私钥要写入的（引用, 凭证）列表，不产生任何存储副作用。
+/// 所有格式校验（如 NT hash）都在这里完成，调用方据此保证失败时旧凭证不被破坏。
+fn prepare_conn_credentials(
+    p: &ConnectionProfile,
     conn: &NewConnection,
-    s: &AppStore,
-) -> Result<(), String> {
+) -> Result<PreparedConnCredentials, String> {
     let proto = p.protocol;
     // 主凭证按协议归一化：非 SSH 协议绝不能落入 SSH 的私钥/agent 语义。
     let primary_secret = match proto {
@@ -805,32 +870,100 @@ fn write_conn_credentials(
         },
     };
 
-    p.credential_ref = CredentialRef::new(format!("jokershell:profile:{}", p.id.get()));
-    s.put_credential(
-        &p.credential_ref,
-        &Credential {
+    let main_ref = CredentialRef::new(format!("jokershell:profile:{}", p.id.get()));
+    let mut writes = vec![(
+        main_ref,
+        Credential {
             username: conn.username.trim().to_string(),
             secret: primary_secret,
         },
-    )
-    .map_err(|e| e.to_string())?;
+    )];
 
     // 附加私钥：第 0 把已作为主凭证，其余逐把分配独立 keyring 引用（带序号），
     // 否则多把 key 会互相覆盖，多密钥协商失效。
+    let mut extra_refs = Vec::new();
     for (i, key) in conn.keys.iter().enumerate().skip(1) {
         let r = CredentialRef::new(format!("jokershell:profile:{}:key:{}", p.id.get(), i));
-        s.put_credential(
-            &r,
-            &Credential {
+        writes.push((
+            r.clone(),
+            Credential {
                 username: conn.username.trim().to_string(),
                 secret: secret_from_key_input(key),
             },
-        )
-        .map_err(|e| e.to_string())?;
-        p.extra_credentials.push(r);
+        ));
+        extra_refs.push(r);
     }
 
-    Ok(())
+    Ok((writes, extra_refs))
+}
+
+fn snapshot_credentials(
+    s: &AppStore,
+    refs: &[CredentialRef],
+) -> Vec<(CredentialRef, Option<Credential>)> {
+    refs.iter()
+        .map(|r| (r.clone(), s.credential(r).ok()))
+        .collect()
+}
+
+fn restore_credentials(s: &AppStore, snapshots: &[(CredentialRef, Option<Credential>)]) {
+    for (r, old) in snapshots {
+        match old {
+            Some(c) => {
+                let _ = s.put_credential(r, c);
+            }
+            None => {
+                let _ = s.delete_credential(r);
+            }
+        }
+    }
+}
+
+/// 提交一组凭证写入；任一写入或后续 `upsert_profile` 失败时恢复旧值。
+/// `commit` 闭包负责落 profile，确保“凭证 + profile”要么都成功要么回滚。
+fn commit_credentials_and_profile<T>(
+    s: &AppStore,
+    writes: &[(CredentialRef, Credential)],
+    commit: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let refs: Vec<CredentialRef> = writes.iter().map(|(r, _)| r.clone()).collect();
+    let snapshots = snapshot_credentials(s, &refs);
+    for (r, c) in writes {
+        if let Err(e) = s.put_credential(r, c) {
+            restore_credentials(s, &snapshots);
+            return Err(e.to_string());
+        }
+    }
+    match commit() {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            restore_credentials(s, &snapshots);
+            Err(e)
+        }
+    }
+}
+
+/// 本连接独占的跳板机凭证引用（内联转存后的 `…:jump:N` 与跳板代理密码）。
+/// 不含 `profileRef` 展开得到的其它 profile 主凭证引用，避免误删被引用连接的凭证。
+fn own_jump_credential_refs(p: &ConnectionProfile) -> Vec<CredentialRef> {
+    let jump_prefix = format!("jokershell:profile:{}:jump:", p.id.get());
+    let proxy_prefix = format!("{}{}:jump:", PROXY_PASSWORD_REF_PREFIX, p.id.get());
+    let mut out = Vec::new();
+    for jh in &p.options.jump_hosts {
+        if let jsh_core::JumpAuth::Ref(k) = &jh.auth {
+            if k.starts_with(&jump_prefix) {
+                out.push(CredentialRef::new(k.clone()));
+            }
+        }
+        if let Some(px) = &jh.proxy {
+            if let Some(pw) = px.password.as_deref() {
+                if pw.starts_with(&proxy_prefix) {
+                    out.push(CredentialRef::new(pw.to_string()));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 完整构造：配置字段 + 凭证（新建连接路径）。
@@ -838,9 +971,13 @@ fn build_profile_fields(
     p: &mut ConnectionProfile,
     conn: &NewConnection,
     s: &AppStore,
-) -> Result<(), String> {
-    apply_conn_fields(p, conn, s)?;
-    write_conn_credentials(p, conn, s)
+) -> Result<Vec<(CredentialRef, Credential)>, String> {
+    let mut writes = apply_conn_fields(p, conn, s)?;
+    let (cred_writes, extra_refs) = prepare_conn_credentials(p, conn)?;
+    writes.extend(cred_writes);
+    p.credential_ref = CredentialRef::new(format!("jokershell:profile:{}", p.id.get()));
+    p.extra_credentials = extra_refs;
+    Ok(writes)
 }
 
 /// 无 UI 可调用的实现：Tauri 命令与 `--selftest` 共用，避免测试只能靠 EventBus 间接验证。
@@ -850,10 +987,14 @@ pub fn create_profile_impl(app: &AppState, conn: NewConnection) -> Result<Profil
     };
     let (proto, default_port) = protocol_and_default_port(conn.kind);
     let port_num = conn.port.trim().parse::<u16>().unwrap_or(default_port);
+    let new_id = s.allocate_profile_id().map_err(|e| e.to_string())?;
     let mut p = ConnectionProfile::new(conn.name.trim(), proto, conn.host.trim(), port_num);
-    build_profile_fields(&mut p, &conn, s)?;
-
-    s.upsert_profile(&p).map_err(|e| e.to_string())?;
+    p.id = new_id;
+    p.credential_ref = CredentialRef::new(format!("jokershell:profile:{}", p.id.get()));
+    let writes = build_profile_fields(&mut p, &conn, s)?;
+    commit_credentials_and_profile(s, &writes, || {
+        s.upsert_profile(&p).map_err(|e| e.to_string())
+    })?;
     Ok(profile_dto(s, &p))
 }
 
@@ -886,42 +1027,21 @@ pub fn update_profile_impl(
     let Some(s) = &app.store else {
         return Err("未启用持久化存储".into());
     };
-    // 先校验 id 对应原 profile，不存在则明确报错；直接在其上改字段，天然保留元数据。
-    let mut p = s.profile(pid).ok_or_else(|| format!("连接不存在: {id}"))?;
+    // 先校验 id 对应原 profile；在完整副本上做所有字段/凭证校验，失败时原数据与
+    // 既有凭证保持不动（旧实现先删凭证再校验/落库，失败会破坏原连接）。
+    let original = s.profile(pid).ok_or_else(|| format!("连接不存在: {id}"))?;
+    let mut p = original.clone();
 
-    // 先记下旧凭证引用（apply_conn_fields 会覆盖 proxy 配置），并在字段校验通过后才
-    // 做删除动作，避免校验失败时误删仍在使用的凭证。
-    let old_extra_refs = p.extra_credentials.clone();
-    let old_proxy_pw_ref = p
-        .options
-        .proxy
-        .as_ref()
-        .and_then(|px| px.password.as_deref())
-        .filter(|pw| pw.starts_with(PROXY_PASSWORD_REF_PREFIX))
-        .map(CredentialRef::new);
+    // 任意字段校验失败前不得写入任何凭证：apply_conn_fields 只收集待写入凭证。
+    let mut writes = apply_conn_fields(&mut p, &conn, s)?;
 
-    apply_conn_fields(&mut p, &conn, s)?;
-
-    // 代理口令凭证独立于主凭证：只有 profile 不再引用它时才删除。
-    // （新口令写入的是同一个引用键，此时不能删；代理被移除时才真正清理。）
-    let proxy_ref_still_used = p
-        .options
-        .proxy
-        .as_ref()
-        .and_then(|px| px.password.as_deref())
-        == old_proxy_pw_ref.as_ref().map(|r| r.as_str());
-    if !proxy_ref_still_used {
-        if let Some(r) = &old_proxy_pw_ref {
-            let _ = s.delete_credential(r);
-        }
-    }
-
-    let keep_credentials = conn.password.is_empty() && conn.keys.is_empty();
+    let explicit_agent = p.protocol == Protocol::Ssh && conn.auth_method == 3;
+    let keep_credentials = !explicit_agent && conn.password.is_empty() && conn.keys.is_empty();
     if keep_credentials && p.protocol == Protocol::Ssh {
         // 保留旧凭证时认证偏好必须与已存秘密类型兼容：切换认证方式但密码留空，
         // 会出现「私钥凭证 + 密码优先」的计划，私钥永远不会被尝试。
         // 自动模式（空计划）保持原样（会依次尝试所有方式）。
-        if let Ok(c) = s.credential(&p.credential_ref) {
+        if let Ok(c) = s.credential(&original.credential_ref) {
             let plan = &mut p.options.auth_preference;
             match &c.secret {
                 Secret::PrivateKey { .. } | Secret::OpenSshCertificate { .. } => {
@@ -946,16 +1066,50 @@ pub fn update_profile_impl(
         }
     }
     if !keep_credentials {
-        // 附加私钥引用不能在编辑后累积：删旧引用指向的凭证，再清空引用列表，
-        // 后面 write_conn_credentials 会按新 keys 重新分配（第 0 把为主凭证）。
-        for r in &old_extra_refs {
-            let _ = s.delete_credential(r);
-        }
-        p.extra_credentials.clear();
-        write_conn_credentials(&mut p, &conn, s)?;
+        let (cred_writes, extra_refs) = prepare_conn_credentials(&p, &conn)?;
+        writes.extend(cred_writes);
+        p.credential_ref = CredentialRef::new(format!("jokershell:profile:{}", p.id.get()));
+        p.extra_credentials = extra_refs;
     }
     p.updated_at = chrono::Utc::now();
-    s.upsert_profile(&p).map_err(|e| e.to_string())?;
+
+    let old_extra_refs = original.extra_credentials.clone();
+    let old_proxy_pw_ref = original
+        .options
+        .proxy
+        .as_ref()
+        .and_then(|px| px.password.as_deref())
+        .filter(|pw| pw.starts_with(PROXY_PASSWORD_REF_PREFIX))
+        .map(CredentialRef::new);
+    let old_jump_refs = own_jump_credential_refs(&original);
+    let new_jump_refs = own_jump_credential_refs(&p);
+
+    // 先写凭证，再落 profile；任一步失败都回滚到旧凭证并保持旧 profile 不变。
+    commit_credentials_and_profile(s, &writes, || {
+        s.upsert_profile(&p).map_err(|e| e.to_string())
+    })?;
+
+    // 落库成功后再清理不再被引用的旧凭证，避免失败时丢秘密。
+    let new_proxy_ref = p
+        .options
+        .proxy
+        .as_ref()
+        .and_then(|px| px.password.as_deref());
+    if let Some(r) = &old_proxy_pw_ref {
+        if Some(r.as_str()) != new_proxy_ref {
+            let _ = s.delete_credential(r);
+        }
+    }
+    for r in &old_extra_refs {
+        if !p.extra_credentials.contains(r) {
+            let _ = s.delete_credential(r);
+        }
+    }
+    for r in &old_jump_refs {
+        if !new_jump_refs.contains(r) {
+            let _ = s.delete_credential(r);
+        }
+    }
     Ok(profile_dto(s, &p))
 }
 
@@ -977,6 +1131,10 @@ pub fn delete_profile_impl(state: &AppState, id: &str) -> Result<(), String> {
         let _ = s.delete_credential(&p.credential_ref);
         for r in &p.extra_credentials {
             let _ = s.delete_credential(r);
+        }
+        // 本连接内联转存的跳板机凭证/跳板代理密码同样需要清理。
+        for r in own_jump_credential_refs(&p) {
+            let _ = s.delete_credential(&r);
         }
         // 代理密码引用同样是 keyring 条目，删除连接时一并清理，避免孤秘密。
         if let Some(pw) = p
@@ -1032,7 +1190,7 @@ pub fn duplicate_profile_impl(
     };
 
     let mut p = src.clone();
-    p.id = ProfileId::next();
+    p.id = s.allocate_profile_id().map_err(|e| e.to_string())?;
     p.name = format!("{} 副本", src.name);
     p.created_at = chrono::Utc::now();
     p.updated_at = p.created_at;
@@ -1079,6 +1237,41 @@ pub fn duplicate_profile_impl(
                     CredentialRef::new(format!("{PROXY_PASSWORD_REF_PREFIX}{}", p.id.get()));
                 copy_credential(&CredentialRef::new(&old), new_ref.clone(), &mut created)?;
                 proxy.password = Some(new_ref.as_str().to_string());
+            }
+        }
+        // 复制本连接内联转存的跳板机凭证，并把引用重写到副本自己的 id。
+        let old_jump_prefix = format!("jokershell:profile:{}:jump:", src.id.get());
+        let old_jump_proxy_prefix = format!("{PROXY_PASSWORD_REF_PREFIX}{}:jump:", src.id.get());
+        for (idx, jh) in p.options.jump_hosts.iter_mut().enumerate() {
+            if let jsh_core::JumpAuth::Ref(k) = &jh.auth {
+                if k.starts_with(&old_jump_prefix) {
+                    let new_ref = CredentialRef::new(format!(
+                        "jokershell:profile:{}:jump:{}",
+                        p.id.get(),
+                        idx
+                    ));
+                    copy_credential(
+                        &CredentialRef::new(k.clone()),
+                        new_ref.clone(),
+                        &mut created,
+                    )?;
+                    jh.auth = jsh_core::JumpAuth::Ref(new_ref.as_str().to_string());
+                }
+            }
+            if let Some(proxy) = jh.proxy.as_mut() {
+                if let Some(old) = proxy
+                    .password
+                    .clone()
+                    .filter(|pw| pw.starts_with(&old_jump_proxy_prefix))
+                {
+                    let new_ref = CredentialRef::new(format!(
+                        "{PROXY_PASSWORD_REF_PREFIX}{}:jump:{}",
+                        p.id.get(),
+                        idx
+                    ));
+                    copy_credential(&CredentialRef::new(old), new_ref.clone(), &mut created)?;
+                    proxy.password = Some(new_ref.as_str().to_string());
+                }
             }
         }
         Ok(())
@@ -1188,29 +1381,24 @@ pub async fn connect_impl(state: &AppState, id: &str) -> Result<(), String> {
         .parse::<u64>()
         .map(ProfileId)
         .map_err(|_| format!("无效的连接 id: {id}"))?;
-    let profile = state.store.as_ref().and_then(|s| s.profile(pid));
+    let profile = state
+        .store
+        .as_ref()
+        .and_then(|s| s.profile(pid))
+        .ok_or_else(|| format!("连接不存在: {id}"))?;
     tracing::info!(
         "connect: id={id} protocol={:?} name={}",
-        profile.as_ref().map(|p| p.protocol),
-        profile
-            .as_ref()
-            .map(|p| p.name.as_str())
-            .unwrap_or("<missing>")
+        profile.protocol,
+        profile.name
     );
-    if profile.as_ref().map(|p| p.protocol) == Some(Protocol::Ftp) {
-        let profile = profile.ok_or("连接不存在")?;
+    if profile.protocol == Protocol::Ftp {
         return crate::ftp::connect_ftp(state, &profile).await;
     }
-    if profile.as_ref().map(|p| p.protocol) == Some(Protocol::Smb) {
-        let profile = profile.ok_or("连接不存在")?;
+    if profile.protocol == Protocol::Smb {
         return crate::smb::connect_smb(state, &profile).await;
     }
     // 串口连接必须回到串口，不能落进 OpenSession（Local → 本地 shell）。
-    if profile
-        .as_ref()
-        .is_some_and(|p| p.options.extra.contains_key("serial_port"))
-    {
-        let profile = profile.ok_or("连接不存在")?;
+    if profile.options.extra.contains_key("serial_port") {
         let config: jsh_serial::SerialConfig = serial_config_json_from_profile(&profile)
             .ok_or("串口连接缺少端口信息，请重新编辑连接")?
             .into();
@@ -1571,6 +1759,12 @@ pub struct DetachedSessionInfo {
     pub addr: String,
     #[serde(default)]
     pub os_kind: Option<String>,
+    /// 拆窗时保留标签 id，便于拆分窗口失败重试/事件投影对齐。
+    #[serde(default)]
+    pub tab_id: Option<u64>,
+    /// SMB 是否启用 WMI 终端：拆窗后不能退化成纯文件会话。
+    #[serde(default)]
+    pub smb_wmi: Option<bool>,
 }
 
 /// 把会话标签拆出到独立窗口：会话保持连接，主窗口随后移除该标签。
@@ -2252,6 +2446,7 @@ pub fn mcp_http_status(state: State<AppState>) -> crate::mcp_http::McpHttpStatus
 }
 
 /// 实时应用内置 MCP HTTP 服务配置（开关/监听地址/端口/权限级别/授权范围），立即生效并落盘。
+#[allow(clippy::too_many_arguments)] // Tauri command 参数即前端 invoke 的扁平 JSON 字段
 #[tauri::command]
 pub async fn mcp_http_apply(
     state: State<'_, AppState>,
@@ -2277,10 +2472,7 @@ pub async fn mcp_http_apply(
     settings.mcp_allowed_hosts = allowed_hosts;
 
     let state_arc = Arc::new(state.inner().clone());
-    let result = state
-        .mcp_http
-        .reconcile(state_arc, &settings)
-        .await?;
+    let result = state.mcp_http.reconcile(state_arc, &settings).await?;
     settings.save(state.store.as_deref())?;
     Ok(result)
 }
@@ -2304,9 +2496,7 @@ pub fn mcp_http_reveal_token(
     state: State<AppState>,
     passphrase: Option<String>,
 ) -> Result<String, String> {
-    state
-        .mcp_http
-        .reveal_token(&state, passphrase.as_deref())
+    state.mcp_http.reveal_token(&state, passphrase.as_deref())
 }
 
 /// 读取 MCP 审计文件末尾若干行（GUI 内查看；MCP 模式本身写入同一文件）。
@@ -2342,6 +2532,7 @@ fn ensure_local_profile(s: &AppStore) -> Result<ConnectionProfile, String> {
         return Ok(p);
     }
     let mut p = ConnectionProfile::new("Local Shell", Protocol::Local, "localhost", 0);
+    p.id = s.allocate_profile_id().map_err(|e| e.to_string())?;
     p.credential_ref = CredentialRef::new("jokershell:local");
     s.put_credential(
         &p.credential_ref,
@@ -3771,6 +3962,21 @@ pub(crate) async fn enqueue_transfer(
         .map_err(|e| e.to_string())?;
     let id = task.id;
     // 登记到统一传输中心（SFTP 队列的进度事件随后更新同一记录）。
+    let _ = local_display;
+    let rx = register_and_start_sftp_task(state, task)?;
+    Ok((id, rx))
+}
+
+/// 把 SFTP 任务登记到统一传输中心并投递 StartTransfer。
+/// 压缩上传/下载与普通 enqueue_transfer 共用，缺少 register 会导致
+/// 进度转发与 wait_transfer_terminal 永远收不到终态事件。
+fn register_and_start_sftp_task(
+    state: &AppState,
+    task: jsh_core::TransferTask,
+) -> Result<tokio::sync::broadcast::Receiver<Event>, String> {
+    let id = task.id;
+    let sid = task.session_id;
+    let direction = task.direction;
     let name = match direction {
         jsh_core::TransferDirection::Upload => {
             crate::transfers::file_name_of(&task.local_path.to_string_lossy())
@@ -3784,7 +3990,7 @@ pub(crate) async fn enqueue_transfer(
         "sftp",
         direction,
         name,
-        local_display,
+        task.local_path.to_string_lossy().to_string(),
         task.remote_path.clone(),
         task.bytes_total,
         true,
@@ -3802,7 +4008,7 @@ pub(crate) async fn enqueue_transfer(
             .fail(id, "命令队列已满，传输未能启动");
         return Err("命令队列已满".to_string());
     }
-    Ok((id, rx))
+    Ok(rx)
 }
 
 // ─── 统一传输中心：列表 / 暂停 / 恢复 / 取消 / 重试 / 清空 ──────────────
@@ -3983,6 +4189,33 @@ pub async fn local_copy(
 
 /// 无 UI 可调用的本地复制实现；`existing` 为暂停恢复/失败重试沿用的任务 id。
 /// 目标已有长度与任务记录一致时从该偏移续写，否则从头覆盖。
+/// 比较源/目标 metadata 是否指向同一文件；用于拒绝自复制截断源文件。
+/// Unix 上比较 dev+ino 可识别硬链接；其它平台再配合 canonicalize 路径比较。
+fn same_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows 的卷序列号/文件索引 API 在 stable Rust 尚未稳定，改由
+        // canonicalize 比较 + 同路径/大小写差异检查兜底。
+        let _ = (a, b);
+        false
+    }
+}
+
+fn same_file_path(from: &str, to: &str) -> bool {
+    if from == to {
+        return true;
+    }
+    match (std::fs::canonicalize(from), std::fs::canonicalize(to)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 pub(crate) async fn local_copy_impl(
     state: &AppState,
     from: String,
@@ -4002,6 +4235,18 @@ pub(crate) async fn local_copy_impl(
         .map_err(|e| format!("读取源文件信息失败: {e}"))?;
     if !src_meta.is_file() {
         return Err("本地复制只支持普通文件".into());
+    }
+    let same_path = same_file_path(&from, &to);
+    let same_inode = match tokio::fs::metadata(&to).await {
+        Ok(dst_meta) => same_file_identity(&src_meta, &dst_meta),
+        Err(_) => false,
+    };
+    if same_path || same_inode {
+        let msg = "源路径与目标路径指向同一文件，已拒绝复制".to_string();
+        if let Some(id) = existing {
+            state.runtime.transfers().fail(id, msg.clone());
+        }
+        return Err(msg);
     }
     let total = src_meta.len();
     let registry = state.runtime.transfers();
@@ -4378,13 +4623,19 @@ pub async fn upload_compressed_impl(
             let _ = std::fs::remove_file(&archive_path);
             e.to_string()
         })?;
-    // 必须在投递任务前订阅：完成判定以 TransferEvent 终态为准，而不是"文件大小达到预期"。
-    let mut transfer_rx = state.bus.subscribe();
+    // 必须在投递任务前登记并订阅：完成判定以 TransferEvent 终态为准。
     let transfer_id = task.id;
-    state
-        .bus
-        .try_send_command(Command::StartTransfer { task })
-        .ok_or("命令队列已满")?;
+    let mut transfer_rx = match register_and_start_sftp_task(state, task) {
+        Ok(rx) => rx,
+        Err(e) => {
+            let _ = state
+                .runtime
+                .exec_remote_argv(sid_num, &["rm", "-f", remote.as_str()])
+                .await;
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(e);
+        }
+    };
     if let Err(e) = wait_transfer_terminal(
         &mut transfer_rx,
         transfer_id,
@@ -4501,13 +4752,19 @@ pub async fn download_compressed_impl(
         )
         .await
         .map_err(|e| e.to_string())?;
-    // 先订阅再投递，确保拿到终态事件；不再依赖本地文件大小做完成判定。
-    let mut transfer_rx = state.bus.subscribe();
+    // 先登记并订阅再投递，确保拿到终态事件；不再依赖本地文件大小做完成判定。
     let transfer_id = task.id;
-    state
-        .bus
-        .try_send_command(Command::StartTransfer { task })
-        .ok_or("命令队列已满")?;
+    let mut transfer_rx = match register_and_start_sftp_task(state, task) {
+        Ok(rx) => rx,
+        Err(e) => {
+            let _ = state
+                .runtime
+                .exec_remote_argv(sid_num, &["rm", "-f", remote_archive.as_str()])
+                .await;
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(e);
+        }
+    };
     if let Err(e) = wait_transfer_terminal(
         &mut transfer_rx,
         transfer_id,
@@ -4791,7 +5048,9 @@ pub fn vault_unlock(state: State<AppState>, passphrase: String) -> Result<(), St
 
 #[tauri::command]
 pub fn vault_lock(state: State<AppState>) -> Result<(), String> {
-    require_vault(&state)?.lock();
+    require_vault(&state)?
+        .lock()
+        .map_err(|e| format!("锁定凭证保险库失败: {e}"))?;
     Ok(())
 }
 
@@ -4813,16 +5072,14 @@ pub fn vault_change_passphrase(
     Ok(())
 }
 
-/// 导出凭证：必须重新输入主口令验证，返回 JSON（前端选择路径保存）。
-#[tauri::command]
-pub fn vault_export(state: State<AppState>, passphrase: String) -> Result<String, String> {
-    let vault = require_vault(&state)?;
-    vault
-        .verify_passphrase(&passphrase)
+fn vault_export_impl(vault: &jsh_store::Vault, passphrase: &str) -> Result<String, String> {
+    // 用主口令临时解出 DK 读取全部凭证：保险库锁定且无 vault.key 时也能导出，
+    // 且不改变全局锁定状态。
+    let creds = vault
+        .export_all_with_passphrase(passphrase)
         .map_err(|_| "主口令不正确，无法导出凭证".to_string())?;
-    let mut items = Vec::new();
-    for r in vault.list().map_err(|e| e.to_string())? {
-        let c = vault.get(&r).map_err(|e| e.to_string())?;
+    let mut items = Vec::with_capacity(creds.len());
+    for (r, c) in creds {
         items.push(serde_json::json!({
             "ref": r.as_str(),
             "username": c.username,
@@ -4835,6 +5092,13 @@ pub fn vault_export(state: State<AppState>, passphrase: String) -> Result<String
         "credentials": items,
     }))
     .map_err(|e| e.to_string())
+}
+
+/// 导出凭证：必须重新输入主口令验证，返回 JSON（前端选择路径保存）。
+#[tauri::command]
+pub fn vault_export(state: State<AppState>, passphrase: String) -> Result<String, String> {
+    let vault = require_vault(&state)?;
+    vault_export_impl(&vault, &passphrase)
 }
 
 // ─── 会话导入 / 导出（不含明文凭证）──────────────────────────────────────
@@ -4858,12 +5122,28 @@ struct ProfilesExport {
     profiles: Vec<ExportedProfile>,
 }
 
-/// 清掉可能残留的明文代理密码；只保留 keyring 引用形态的 credential_ref。
+/// 清掉可能残留的明文代理密码/跳板机内联秘密；只保留凭证引用形态。
 fn exportable_profile(mut p: jsh_core::ConnectionProfile) -> jsh_core::ConnectionProfile {
     if let Some(proxy) = p.options.proxy.as_mut() {
         if let Some(pw) = proxy.password.as_deref() {
             if !pw.starts_with(jsh_core::PROXY_PASSWORD_REF_PREFIX) {
                 proxy.password = None;
+            }
+        }
+    }
+    for jh in &mut p.options.jump_hosts {
+        // 跳板内联密码/私钥绝不能进导出 JSON；降级为 Agent，要求重新填写凭证。
+        if matches!(
+            jh.auth,
+            jsh_core::JumpAuth::Password(_) | jsh_core::JumpAuth::PrivateKey { .. }
+        ) {
+            jh.auth = jsh_core::JumpAuth::Agent;
+        }
+        if let Some(px) = jh.proxy.as_mut() {
+            if let Some(pw) = px.password.as_deref() {
+                if !pw.starts_with(jsh_core::PROXY_PASSWORD_REF_PREFIX) {
+                    px.password = None;
+                }
             }
         }
     }
@@ -4879,6 +5159,11 @@ fn imported_profile(src: jsh_core::ConnectionProfile) -> jsh_core::ConnectionPro
     p.options = exportable_profile(src).options;
     if let Some(proxy) = p.options.proxy.as_mut() {
         proxy.password = None;
+    }
+    for jh in &mut p.options.jump_hosts {
+        if let Some(px) = jh.proxy.as_mut() {
+            px.password = None;
+        }
     }
     p
 }
@@ -4917,11 +5202,7 @@ fn select_imports(
 
 /// 导出全部连接配置为 JSON 字符串（pretty 格式，便于前端直接落盘/预览）。
 /// 只含元信息与 credential_ref，绝不含明文凭证；导入后需重新输入密码。
-#[tauri::command]
-pub fn export_profiles(state: State<AppState>) -> Result<String, String> {
-    let Some(s) = &state.store else {
-        return Err("未启用持久化存储".into());
-    };
+fn export_profiles_impl(s: &AppStore) -> Result<String, String> {
     let profiles = s
         .profiles()
         .into_iter()
@@ -4942,6 +5223,14 @@ pub fn export_profiles(state: State<AppState>) -> Result<String, String> {
         profiles,
     };
     serde_json::to_string_pretty(&export).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn export_profiles(state: State<AppState>) -> Result<String, String> {
+    let Some(s) = &state.store else {
+        return Err("未启用持久化存储".into());
+    };
+    export_profiles_impl(s)
 }
 
 /// 导入连接配置。mode="merge" 按 name+host+protocol 去重跳过已存在项；
@@ -4976,7 +5265,9 @@ pub fn import_profiles(
     }
     let mut imported = 0usize;
     for src in selected {
-        let p = imported_profile(src);
+        let mut p = imported_profile(src);
+        p.id = s.allocate_profile_id().map_err(|e| e.to_string())?;
+        p.credential_ref = CredentialRef::new(format!("jokershell:profile:{}", p.id.get()));
         s.upsert_profile(&p).map_err(|e| e.to_string())?;
         imported += 1;
     }
@@ -5252,6 +5543,21 @@ mod tests {
             !text.contains(PROXY_SECRET),
             "SQLite 文件中出现了明文代理密码！违反零明文落盘约束"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_copy_rejects_same_source_and_target_without_truncating() {
+        let (state, _store, dir) = jump_test_state();
+        let path = dir.join("same-file.bin");
+        let payload = b"must not be truncated";
+        std::fs::write(&path, payload).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let err = local_copy_impl(&state, p.clone(), p, None)
+            .await
+            .expect_err("自复制必须拒绝");
+        assert!(err.contains("同一文件"), "err={err}");
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6355,5 +6661,365 @@ mod tests {
         assert_eq!(scope_target_host(&app, "read_terminal", &unknown), "");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jump_inline_secrets_are_stored_as_refs_and_never_exported_in_plaintext() {
+        let (app, store, dir) = jump_test_state();
+        let mut conn = edit_conn("jump-inline", "target.example", "22", "target-pw", 1);
+        conn.jump_hosts = vec![
+            JumpHostInput {
+                config: jsh_core::JumpHostConfig {
+                    host: "jump1.example".into(),
+                    port: 22,
+                    username: "j1".into(),
+                    auth: jsh_core::JumpAuth::Password("JUMP_PASSWORD_SECRET".into()),
+                    proxy: Some(jsh_core::ProxyConfig {
+                        kind: jsh_core::ProxyKind::Socks5,
+                        host: "127.0.0.1".into(),
+                        port: 1080,
+                        username: Some("px".into()),
+                        password: Some("JUMP_PROXY_SECRET".into()),
+                    }),
+                },
+                profile_ref: None,
+            },
+            JumpHostInput {
+                config: jsh_core::JumpHostConfig {
+                    host: "jump2.example".into(),
+                    port: 22,
+                    username: "j2".into(),
+                    auth: jsh_core::JumpAuth::PrivateKey {
+                        content: "-----BEGIN OPENSSH PRIVATE KEY-----JUMP_KEY_SECRET".into(),
+                        passphrase: Some("KEY_PASS_SECRET".into()),
+                    },
+                    proxy: None,
+                },
+                profile_ref: None,
+            },
+        ];
+        let dto = create_profile_impl(&app, conn).unwrap();
+        let pid = ProfileId(dto.id.parse().unwrap());
+        let stored = store.profile(pid).unwrap();
+        let stored_json = serde_json::to_string(&stored).unwrap();
+        let secrets = [
+            "JUMP_PASSWORD_SECRET",
+            "JUMP_PROXY_SECRET",
+            "JUMP_KEY_SECRET",
+            "KEY_PASS_SECRET",
+        ];
+        for secret in secrets {
+            assert!(!stored_json.contains(secret), "profile 落库含明文 {secret}");
+        }
+        // SQLite 主文件与 WAL 原始字节都不得出现跳板机明文秘密。
+        let db_path = dir.join("test.db");
+        for suffix in ["", "-wal", "-shm"] {
+            let p = format!("{}{}", db_path.display(), suffix);
+            if let Ok(bytes) = std::fs::read(&p) {
+                let text = String::from_utf8_lossy(&bytes);
+                for secret in secrets {
+                    assert!(!text.contains(secret), "SQLite 文件 {p} 含明文 {secret}");
+                }
+            }
+        }
+        let auth0 = &stored.options.jump_hosts[0].auth;
+        let jsh_core::JumpAuth::Ref(pw_ref) = auth0 else {
+            panic!("inline password 必须转为 Ref，实际 {auth0:?}");
+        };
+        assert!(pw_ref.starts_with(&format!("jokershell:profile:{}:jump:0", pid.get())));
+        let pw_cred = store
+            .credential(&CredentialRef::new(pw_ref.clone()))
+            .unwrap();
+        assert_eq!(
+            pw_cred.secret,
+            Secret::Password("JUMP_PASSWORD_SECRET".into())
+        );
+        let px_ref = stored.options.jump_hosts[0]
+            .proxy
+            .as_ref()
+            .and_then(|p| p.password.clone())
+            .expect("跳板代理密码应写引用");
+        assert!(px_ref.starts_with(PROXY_PASSWORD_REF_PREFIX));
+        assert_eq!(
+            store
+                .credential(&CredentialRef::new(px_ref))
+                .unwrap()
+                .secret,
+            Secret::Password("JUMP_PROXY_SECRET".into())
+        );
+        let jsh_core::JumpAuth::Ref(key_ref) = &stored.options.jump_hosts[1].auth else {
+            panic!("inline private key 必须转为 Ref");
+        };
+        assert!(matches!(
+            store
+                .credential(&CredentialRef::new(key_ref.clone()))
+                .unwrap()
+                .secret,
+            Secret::PrivateKey { .. }
+        ));
+
+        let exported = export_profiles_impl(&store).unwrap();
+        for secret in [
+            "JUMP_PASSWORD_SECRET",
+            "JUMP_PROXY_SECRET",
+            "JUMP_KEY_SECRET",
+            "KEY_PASS_SECRET",
+        ] {
+            assert!(!exported.contains(secret), "导出 JSON 含明文 {secret}");
+        }
+        // 复制连接必须复制跳板机凭证并重写为副本自己的引用，删除原连接不影响副本。
+        let copy = duplicate_profile_impl(&app, &dto.id, None).unwrap();
+        let copy_pid = ProfileId(copy.id.parse().unwrap());
+        let copy_profile = store.profile(copy_pid).unwrap();
+        let Some(jsh_core::JumpAuth::Ref(copy_ref)) = copy_profile
+            .options
+            .jump_hosts
+            .first()
+            .map(|j| j.auth.clone())
+        else {
+            panic!("副本跳板机应保留 Ref");
+        };
+        assert!(copy_ref.starts_with(&format!("jokershell:profile:{}:jump:0", copy_pid.get())));
+        assert_eq!(
+            store
+                .credential(&CredentialRef::new(copy_ref))
+                .unwrap()
+                .secret,
+            Secret::Password("JUMP_PASSWORD_SECRET".into())
+        );
+        delete_profile_impl(&app, &dto.id).unwrap();
+        assert!(
+            store
+                .credential(&CredentialRef::new(pw_ref.clone()))
+                .unwrap_err()
+                .to_string()
+                .contains("未找到凭证"),
+            "删除原连接应清理原跳板机凭证"
+        );
+        assert!(store
+            .credential(&CredentialRef::new(
+                match &copy_profile.options.jump_hosts[1].auth {
+                    jsh_core::JumpAuth::Ref(k) => k.clone(),
+                    other => panic!("副本第二跳应为 Ref，实际 {other:?}"),
+                }
+            ))
+            .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_profile_validation_failure_preserves_old_credentials() {
+        let (app, store, dir) = jump_test_state();
+        let mut conn = edit_conn("tx", "1.2.3.4", "22", "", 2);
+        conn.keys = vec![key_input("ONE"), key_input("TWO")];
+        let dto = create_profile_impl(&app, conn).unwrap();
+        let pid = ProfileId(dto.id.parse().unwrap());
+        let before = store.profile(pid).unwrap();
+        let old_refs = before.credential_refs();
+        // 场景 A：SSH 含附加私钥 -> 编辑成 RDP 非法 NT hash，必须失败且旧凭证仍在。
+        let mut bad_rdp = edit_conn("tx", "1.2.3.4", "3389", "bad", 2);
+        bad_rdp.kind = 1;
+        let err = update_profile_impl(&app, &dto.id, bad_rdp)
+            .err()
+            .expect("非法 NT hash 更新必须失败");
+        assert!(err.contains("NT hash"), "err={err}");
+        let after = store.profile(pid).unwrap();
+        assert_eq!(after.protocol, Protocol::Ssh);
+        assert_eq!(after.extra_credentials, before.extra_credentials);
+        for r in &old_refs {
+            assert!(store.credential(r).is_ok(), "旧凭证 {r:?} 被误删");
+        }
+
+        // 场景 B：新代理密码 + 无效跳板 profileRef，失败后旧代理密码不得被覆盖。
+        let mut with_proxy = edit_conn("tx-proxy", "1.2.3.4", "22", "pw", 1);
+        with_proxy.proxy = Some(ProxyInput {
+            kind: "socks5".into(),
+            host: "127.0.0.1".into(),
+            port: "1080".into(),
+            username: "px".into(),
+            password: "OLD_PROXY_PW".into(),
+        });
+        let dto2 = create_profile_impl(&app, with_proxy).unwrap();
+        let pid2 = ProfileId(dto2.id.parse().unwrap());
+        let px_ref = store
+            .profile(pid2)
+            .unwrap()
+            .options
+            .proxy
+            .unwrap()
+            .password
+            .unwrap();
+        let mut bad_jump = edit_conn("tx-proxy", "1.2.3.4", "22", "", 1);
+        bad_jump.proxy = Some(ProxyInput {
+            kind: "socks5".into(),
+            host: "127.0.0.1".into(),
+            port: "1080".into(),
+            username: "px".into(),
+            password: "NEW_PROXY_PW".into(),
+        });
+        bad_jump.jump_hosts = vec![JumpHostInput {
+            config: jsh_core::JumpHostConfig {
+                host: "placeholder".into(),
+                ..Default::default()
+            },
+            profile_ref: Some("999999".into()),
+        }];
+        let err = update_profile_impl(&app, &dto2.id, bad_jump)
+            .err()
+            .expect("无效跳板引用必须失败");
+        assert!(err.contains("跳板机引用的 SSH 连接不存在"), "err={err}");
+        assert_eq!(
+            store
+                .credential(&CredentialRef::new(px_ref))
+                .unwrap()
+                .secret,
+            Secret::Password("OLD_PROXY_PW".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_ssh_password_connection_to_agent_writes_agent_credential() {
+        let (app, store, dir) = jump_test_state();
+        let dto =
+            create_profile_impl(&app, edit_conn("agent-switch", "1.2.3.4", "22", "pw", 1)).unwrap();
+        let pid = ProfileId(dto.id.parse().unwrap());
+        let stored = store.profile(pid).unwrap();
+        assert_eq!(
+            store.credential(&stored.credential_ref).unwrap().secret,
+            Secret::Password("pw".into())
+        );
+        let mut edit = edit_conn("agent-switch", "1.2.3.4", "22", "", 3);
+        edit.auth_method = 3;
+        let updated = update_profile_impl(&app, &dto.id, edit).unwrap();
+        assert_eq!(updated.auth_method, "agent");
+        let stored = store.profile(pid).unwrap();
+        assert_eq!(
+            store.credential(&stored.credential_ref).unwrap().secret,
+            Secret::Agent
+        );
+        assert_eq!(
+            stored.options.auth_preference.first(),
+            Some(&AuthMethod::Agent)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn connect_missing_profile_is_an_error_not_local_shell() {
+        let (app, _store, dir) = jump_test_state();
+        let err = connect_impl(&app, "999999").await.unwrap_err();
+        assert!(err.contains("连接不存在"), "err={err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_export_works_with_passphrase_while_locked() {
+        use jsh_core::CredentialStore as _;
+        let vault = jsh_store::Vault::in_memory().unwrap();
+        let pass = "correct-horse-battery";
+        vault.initialize(pass).unwrap();
+        let r = CredentialRef::new("jokershell:test:vault:export-locked");
+        vault
+            .put(
+                &r,
+                &Credential {
+                    username: "alice".into(),
+                    secret: Secret::Password("export-secret".into()),
+                },
+            )
+            .unwrap();
+        vault.lock().unwrap();
+        assert!(!vault.is_unlocked());
+        let json = vault_export_impl(&vault, pass).unwrap();
+        assert!(json.contains("export-secret"), "{json}");
+        assert!(!vault.is_unlocked(), "导出不得改变锁定状态");
+        assert!(vault_export_impl(&vault, "wrong-passphrase").is_err());
+    }
+
+    #[test]
+    fn register_sftp_transfer_registers_before_waiting() {
+        let (app, _store, dir) = jump_test_state();
+        let task = jsh_core::TransferTask::new(
+            jsh_core::TransferDirection::Upload,
+            jsh_core::SessionId(1),
+            "/remote/a.tar.gz".to_string(),
+            std::path::PathBuf::from("/tmp/a.tar.gz"),
+            10,
+        );
+        let id = task.id;
+        let _rx = register_and_start_sftp_task(&app, task).unwrap();
+        let rec = app
+            .runtime
+            .transfers()
+            .get(id)
+            .expect("压缩/普通 SFTP 传输都必须先登记到统一传输中心");
+        assert_eq!(rec.protocol, "sftp");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reveal_mcp_token_with_passphrase_works_while_vault_locked() {
+        use jsh_core::CredentialStore as _;
+        let (mut app, _store, dir) = jump_test_state();
+        let pass = "correct-horse-battery";
+        let vault = jsh_store::Vault::in_memory().unwrap();
+        vault.initialize(pass).unwrap();
+        let key = CredentialRef::new(crate::mcp_http::MCP_HTTP_TOKEN_REF);
+        vault
+            .put(
+                &key,
+                &Credential {
+                    username: "mcp-http".into(),
+                    secret: Secret::Password("jsh_mcp_locked_token".into()),
+                },
+            )
+            .unwrap();
+        vault.lock().unwrap();
+        assert!(!vault.is_unlocked());
+        app.vault = Some(Arc::new(vault));
+        assert_eq!(
+            app.mcp_http.reveal_token(&app, Some(pass)).unwrap(),
+            "jsh_mcp_locked_token"
+        );
+        assert!(app
+            .mcp_http
+            .reveal_token(&app, Some("wrong-passphrase"))
+            .is_err());
+        assert!(app.mcp_http.reveal_token(&app, None).is_err());
+        assert!(
+            !app.vault.as_ref().unwrap().is_unlocked(),
+            "查看 Token 不得解锁保险库"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detached_session_info_preserves_tab_id_and_smb_wmi() {
+        let info = DetachedSessionInfo {
+            sid: 7,
+            profile_id: "3".into(),
+            proto: "SMB".into(),
+            name: "win".into(),
+            user: "admin".into(),
+            addr: "10.0.0.2:445".into(),
+            os_kind: Some("windows".into()),
+            tab_id: Some(42),
+            smb_wmi: Some(true),
+        };
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["tabId"], 42);
+        assert_eq!(json["smbWmi"], true);
+        let back: DetachedSessionInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(back.tab_id, Some(42));
+        assert_eq!(back.smb_wmi, Some(true));
+        // 旧后端缺少新字段时仍可反序列化。
+        let old: DetachedSessionInfo = serde_json::from_value(serde_json::json!({
+            "sid": 1, "profileId": "1", "proto": "SSH", "name": "h",
+            "user": "u", "addr": "a"
+        }))
+        .unwrap();
+        assert_eq!(old.tab_id, None);
+        assert_eq!(old.smb_wmi, None);
     }
 }

@@ -40,6 +40,8 @@ pub struct AuditLogger {
     inputs: Mutex<HashMap<SessionId, String>>,
     /// sid → 该会话写过的日志文件（用于会话结束时按 sid 精确清理）。
     files: Mutex<HashMap<SessionId, HashSet<PathBuf>>>,
+    /// 已注销/关闭的会话：迟到的终端输出不得在清理后重新写回审计日志。
+    closed: Mutex<HashSet<SessionId>>,
     /// 串行化 append 与 purge，避免清理与并发写入互相覆盖导致丢行。
     io_lock: Mutex<()>,
 }
@@ -54,8 +56,16 @@ impl AuditLogger {
             cleanup_sessions: Mutex::new(HashMap::new()),
             inputs: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
+            closed: Mutex::new(HashSet::new()),
             io_lock: Mutex::new(()),
         }
+    }
+
+    fn is_closed(&self, sid: SessionId) -> bool {
+        self.closed
+            .lock()
+            .map(|s| s.contains(&sid))
+            .unwrap_or(false)
     }
 
     pub fn dir(&self) -> &Path {
@@ -89,14 +99,24 @@ impl AuditLogger {
         } else {
             (hostname, ip)
         };
+        self.closed.lock().unwrap().remove(&sid);
         self.sessions.lock().unwrap().insert(sid, identity);
     }
 
     pub fn unregister_session(&self, sid: SessionId) {
         self.sessions.lock().unwrap().remove(&sid);
         self.inputs.lock().unwrap().remove(&sid);
-        // 清理开关关闭时无需再为该会话保留文件索引（开启时 bridge 已在注销前 purge）。
+        // 清理开关关闭时无需再为该会话保留文件索引（开启时调用方已在注销前 purge）。
         self.files.lock().unwrap().remove(&sid);
+        self.closed.lock().unwrap().insert(sid);
+    }
+
+    /// 统一的会话结束收尾：先落盘强制退出留痕，再按设置清理普通审计行，
+    /// 最后注销会话并标记关闭（阻挡迟到的日志写入）。重复调用幂等。
+    pub fn finish_session(&self, sid: SessionId) {
+        self.log_cleanup_session_logout(sid);
+        self.purge_session_if_enabled(sid);
+        self.unregister_session(sid);
     }
 
     fn stamp() -> String {
@@ -244,7 +264,7 @@ impl AuditLogger {
 
     /// 记录一次上传/下载。direction 为 "UPLOAD" / "DOWNLOAD"。
     pub fn log_transfer(&self, sid: SessionId, direction: &str, local: &str, remote: &str) {
-        if !self.flags.lock().unwrap().transfer {
+        if self.is_closed(sid) || !self.flags.lock().unwrap().transfer {
             return;
         }
         let (host, ip) = self.who(sid);
@@ -262,7 +282,7 @@ impl AuditLogger {
 
     /// 累积终端输入；遇到回车/换行时把整行记为一次命令。
     pub fn log_input(&self, sid: SessionId, data: &[u8]) {
-        if !self.flags.lock().unwrap().command {
+        if self.is_closed(sid) || !self.flags.lock().unwrap().command {
             return;
         }
         // 先去整段 ANSI 序列：只丢 ESC 会让方向键残留 "[A"，污染命令审计。
@@ -307,6 +327,9 @@ impl AuditLogger {
     /// deconfliction 对账的刚需，不受 per-kind 清理开关影响，仅受全局审计开关约束。
     /// 全局清理（purge_session）仍按既有口径覆盖它：那属于操作员显式的本机清理动作。
     pub fn log_server_change(&self, sid: SessionId, action: &str, detail: &str) {
+        if self.is_closed(sid) {
+            return;
+        }
         let (host, ip) = self.who(sid);
         let line = format!(
             "{} | {} | {} | SERVER-CHANGE | {} | {}",
@@ -323,6 +346,10 @@ impl AuditLogger {
     /// - 不受全局审计开关（LoggingSettings.enabled）与隐私模式脱敏影响；
     /// - 以 `| mandatory` 结尾且不登记到可清理索引，不会被会话结束清理移除。
     pub fn log_cleanup_session_login(&self, sid: SessionId, hostname: &str, addr: &str) {
+        // 运行时在连接前预登记、事件桥在 SessionReady 又调用一次：只记录一次。
+        if self.cleanup_sessions.lock().unwrap().contains_key(&sid) {
+            return;
+        }
         let login_time = Self::stamp();
         let real_ip = host_from_endpoint(addr);
         self.cleanup_sessions.lock().unwrap().insert(
@@ -378,7 +405,7 @@ impl AuditLogger {
 
     /// 记录终端回显（去除 ANSI 转义序列）。
     pub fn log_output(&self, sid: SessionId, bytes: &[u8]) {
-        if !self.flags.lock().unwrap().command {
+        if self.is_closed(sid) || !self.flags.lock().unwrap().command {
             return;
         }
         let text = strip_ansi(&String::from_utf8_lossy(bytes));
@@ -680,21 +707,100 @@ mod tests {
             purge_audit: true,
             ..Default::default()
         });
-        log.register_session(SessionId(42), "prod-web".into(), "10.20.30.40:22".into(), true);
+        log.register_session(
+            SessionId(42),
+            "prod-web".into(),
+            "10.20.30.40:22".into(),
+            true,
+        );
         log.log_cleanup_session_login(SessionId(42), "prod-web", "10.20.30.40:22");
         log.log_server_change(SessionId(42), "auto-cleanup-login", "ok");
         log.log_cleanup_session_logout(SessionId(42));
         log.purge_session_if_enabled(SessionId(42));
         log.unregister_session(SessionId(42));
 
-        let text =
-            std::fs::read_to_string(log.log_dir().join("commands.log")).unwrap_or_default();
-        assert!(text.contains("LOGIN-CLEANUP-AUDIT | LOGIN | 登录时间="), "{text}");
+        let text = std::fs::read_to_string(log.log_dir().join("commands.log")).unwrap_or_default();
+        assert!(
+            text.contains("LOGIN-CLEANUP-AUDIT | LOGIN | 登录时间="),
+            "{text}"
+        );
         assert!(text.contains("登录IP=10.20.30.40"), "{text}");
-        assert!(text.contains("LOGIN-CLEANUP-AUDIT | LOGOUT | 登录时间="), "{text}");
+        assert!(
+            text.contains("LOGIN-CLEANUP-AUDIT | LOGOUT | 登录时间="),
+            "{text}"
+        );
         assert!(text.contains("退出时间="), "{text}");
         // 普通 SERVER-CHANGE 行会被 purge 掉，而 mandatory 行必须保留。
         assert!(!text.contains("SERVER-CHANGE"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_login_audit_is_idempotent_across_runtime_and_bridge() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "jsh-audit-login-idem-{}-{stamp}",
+            std::process::id()
+        ));
+        let log = AuditLogger::new(dir.clone());
+        log.configure(&LoggingSettings {
+            enabled: false,
+            transfer_log: false,
+            command_log: false,
+        });
+        let sid = SessionId(88);
+        log.register_session(sid, "host".into(), "10.1.2.3:22".into(), false);
+        log.log_cleanup_session_login(sid, "host", "10.1.2.3:22");
+        // 事件桥 SessionReady 再调用一次不得重复写 LOGIN 行。
+        log.log_cleanup_session_login(sid, "host", "10.1.2.3:22");
+        let text = std::fs::read_to_string(log.log_dir().join("commands.log")).unwrap_or_default();
+        assert_eq!(
+            text.matches("LOGIN-CLEANUP-AUDIT | LOGIN |").count(),
+            1,
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_session_purges_and_blocks_late_output() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("jsh-audit-finish-{}-{stamp}", std::process::id()));
+        let log = AuditLogger::new(dir.clone());
+        log.configure(&LoggingSettings {
+            enabled: true,
+            transfer_log: true,
+            command_log: true,
+        });
+        log.configure_cleanup(&CleanupSettings {
+            enabled: true,
+            purge_audit: true,
+            ..Default::default()
+        });
+        let sid = SessionId(77);
+        log.register_session(sid, "prod".into(), "10.0.0.7:22".into(), false);
+        log.log_output(sid, b"echo BEFORE_CLOSE");
+        log.finish_session(sid);
+        // 关闭后的迟到输出不得重新创建日志文件/写入行。
+        log.log_output(sid, b"echo LATE_OUTPUT");
+        let path = log.log_dir().join("commands.log");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(!text.contains("BEFORE_CLOSE"), "{text}");
+        assert!(!text.contains("LATE_OUTPUT"), "迟到输出不得写回：{text}");
+        assert!(!path.exists(), "清空后的日志文件应被删除");
+
+        // 同一 sid 重连注册后必须解除 closed 状态，可以继续审计。
+        log.register_session(sid, "prod".into(), "10.0.0.7:22".into(), false);
+        log.log_output(sid, b"echo RECONNECTED");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(text.contains("RECONNECTED"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -28,6 +28,11 @@ pub trait ProfileRepository: Send + Sync {
     fn get(&self, id: ProfileId) -> Option<ConnectionProfile>;
     fn list(&self) -> Vec<ConnectionProfile>;
     fn delete(&self, id: ProfileId) -> Result<()>;
+    /// 为新建连接分配持久化唯一 id。SQLite 实现跨进程原子递增；
+    /// 默认实现供纯内存仓储使用进程内计数器。
+    fn allocate_profile_id(&self) -> Result<ProfileId> {
+        Ok(ProfileId::next())
+    }
 }
 
 pub trait ConfigRepository: Send + Sync {
@@ -66,6 +71,10 @@ impl AppStore {
 
     pub fn upsert_profile(&self, p: &ConnectionProfile) -> Result<()> {
         self.profiles.upsert(p)
+    }
+    /// 通过底层仓储原子分配新连接 id，避免 GUI 与 MCP 多进程共享数据库时撞 id。
+    pub fn allocate_profile_id(&self) -> Result<ProfileId> {
+        self.profiles.allocate_profile_id()
     }
     pub fn profile(&self, id: ProfileId) -> Option<ConnectionProfile> {
         self.profiles.get(id)

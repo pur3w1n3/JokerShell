@@ -346,7 +346,7 @@ pub fn auto_cleanup_command(elevated: bool) -> String {
 /// 1) 优先使用目标机上的 `python3` 原生二进制就地清零 384B utmp/wtmp/btmp 记录（不依赖 od/awk/dd，支持 `/run/utmp` 与 `/var/run/utmp`）；
 /// 2) 无 `python3` 时尝试 `utmpdump` 过滤重写；
 /// 3) 两者皆无时回退重试 `od + awk + dd`（覆盖 `/var/run/utmp` 路径与登录竞态）；
-/// 最后同样执行 `lastlog`、`auth.log`/`secure` 与 `who`/`last` 事实验证，绝不假成功。
+///    最后同样执行 `lastlog`、`auth.log`/`secure` 与 `who`/`last` 事实验证，绝不假成功。
 pub fn auto_cleanup_fallback_command(elevated: bool) -> String {
     let elev = elevate(elevated);
     let py_seg = format!(
@@ -669,14 +669,23 @@ mod tests {
             ("cleanup_capability", cleanup_capability_command()),
             ("disable_lastlog_root", disable_lastlog_command(false)),
             ("disable_lastlog_sudo", disable_lastlog_command(true)),
-            ("audit_exclude_root", audit_exclude_self_command(1000, false)),
+            (
+                "audit_exclude_root",
+                audit_exclude_self_command(1000, false),
+            ),
             ("audit_exclude_sudo", audit_exclude_self_command(1000, true)),
             ("restore_root", restore_command(false)),
             ("restore_sudo", restore_command(true)),
             ("auto_cleanup_root", auto_cleanup_command(false)),
             ("auto_cleanup_sudo", auto_cleanup_command(true)),
-            ("auto_cleanup_fallback_root", auto_cleanup_fallback_command(false)),
-            ("auto_cleanup_fallback_sudo", auto_cleanup_fallback_command(true)),
+            (
+                "auto_cleanup_fallback_root",
+                auto_cleanup_fallback_command(false),
+            ),
+            (
+                "auto_cleanup_fallback_sudo",
+                auto_cleanup_fallback_command(true),
+            ),
         ];
 
         // 若本机存在 bash（Linux/macOS/WSL/Git Bash），用真实的 `bash -n` 逐条做语法校验。

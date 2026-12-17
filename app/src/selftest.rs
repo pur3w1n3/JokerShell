@@ -754,7 +754,7 @@ pub async fn run(state: AppState, data_dir: PathBuf) -> i32 {
             .map_err(|e| e.to_string())?;
 
         // 锁定后所有读写必须失败，且错误口令不能解锁。
-        vault.lock();
+        vault.lock().unwrap();
         if vault.get(&key).is_ok() || vault.unlock("definitely-wrong").is_ok() {
             return Err("锁定状态或错误口令校验失效".to_string());
         }
@@ -782,7 +782,7 @@ pub async fn run(state: AppState, data_dir: PathBuf) -> i32 {
         vault
             .change_passphrase(pass, new_pass)
             .map_err(|e| e.to_string())?;
-        vault.lock();
+        vault.lock().unwrap();
         if vault.unlock(pass).is_ok() {
             return Err("修改后旧口令仍可解锁".to_string());
         }

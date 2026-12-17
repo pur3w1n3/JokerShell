@@ -622,6 +622,7 @@ impl SessionRecorder {
 
 /// 清洗终端输出中的 ANSI/VT 控制序列（CSI / OSC / ESC）与不可打印控制符，
 /// 使 `.log` 会话录像可直接用文本编辑器清晰阅读，不再出现二进制头与乱码。
+#[allow(clippy::while_let_on_iterator)] // OSC 分支需在迭代中 peek 并消费转义符
 fn strip_ansi_for_recording(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
@@ -723,7 +724,7 @@ pub struct AppRuntime {
     verifier: Arc<KnownHostsStore>,
     sessions: Arc<SessionManager>,
     runtimes: DashMap<SessionId, SessionRuntime>,
-    active: Mutex<Option<SessionId>>,
+    active: Arc<Mutex<Option<SessionId>>>,
     shell: String,
     /// 显式的 --local 强制本地模式（不再承担“启动时是否已有 SSH profile”的静态判断）。
     local_only: bool,
@@ -785,6 +786,17 @@ fn rdp_restricted_admin_target(
     }))
 }
 
+/// 异步清理活动会话标记（RDP 异步终止/reap 等绕过 close_session 的路径共用）。
+async fn clear_active_if_match_async(
+    active: &tokio::sync::Mutex<Option<SessionId>>,
+    sid: SessionId,
+) {
+    let mut guard = active.lock().await;
+    if *guard == Some(sid) {
+        *guard = None;
+    }
+}
+
 impl AppRuntime {
     #[allow(clippy::too_many_arguments)] // 构造器参数（bus/store/verifier/sessions/shell/local_only/data_dir/audit）
     pub fn new(
@@ -820,7 +832,7 @@ impl AppRuntime {
             verifier,
             sessions,
             runtimes: DashMap::new(),
-            active: Mutex::new(None),
+            active: Arc::new(Mutex::new(None)),
             shell,
             local_only,
             transfer_queues: DashMap::new(),
@@ -1824,16 +1836,18 @@ impl AppRuntime {
         reuse: Option<SessionId>,
     ) -> jsh_core::Result<SessionId> {
         // 解析 profile 与凭证（标题用于自动补建标签）。
-        let profile = self.store.as_ref().and_then(|s| s.profile(profile_id));
-        let title = profile
+        // 不存在的 profile 必须明确报错，不能把 None 当作本地 shell 静默降级。
+        let mut profile = self
+            .store
             .as_ref()
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "本地终端".to_string());
-        let kind = match profile.as_ref().map(|p| p.protocol) {
-            Some(jsh_core::Protocol::Rdp) => jsh_core::TabKind::RdpView,
-            Some(jsh_core::Protocol::Vnc) => jsh_core::TabKind::VncView,
-            Some(jsh_core::Protocol::Ssh) => jsh_core::TabKind::Terminal,
-            Some(jsh_core::Protocol::Ftp) => jsh_core::TabKind::FileManager,
+            .and_then(|s| s.profile(profile_id))
+            .ok_or_else(|| jsh_core::DomainError::user(format!("连接不存在: {profile_id}")))?;
+        let title = profile.name.clone();
+        let kind = match profile.protocol {
+            jsh_core::Protocol::Rdp => jsh_core::TabKind::RdpView,
+            jsh_core::Protocol::Vnc => jsh_core::TabKind::VncView,
+            jsh_core::Protocol::Ssh => jsh_core::TabKind::Terminal,
+            jsh_core::Protocol::Ftp => jsh_core::TabKind::FileManager,
             _ => jsh_core::TabKind::Terminal,
         };
         // 自动确保标签存在（GUI/MCP/smoke 发来的都是临时 TabId）——
@@ -1841,6 +1855,23 @@ impl AppRuntime {
         let sid = self
             .sessions
             .begin_connect_with_tab_and_session(profile_id, tab_id, reuse, title, kind)?;
+        // 提前注册审计会话：RDP 受限管理员修改 / SSH 登录自动清理等服务端副作用
+        // 在 SessionReady 之前就会写 commands.log，必须已有正确的主机与 IP 归属。
+        let audit_addr = if profile.host.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            profile.endpoint()
+        };
+        self.audit.register_session(
+            sid,
+            profile.name.clone(),
+            audit_addr.clone(),
+            profile.options.privacy_mode,
+        );
+        if profile.options.login_cleanup {
+            self.audit
+                .log_cleanup_session_login(sid, &profile.name, &audit_addr);
+        }
         // 让前端能看见“连接中”状态（重连时标签保持可见）。
         self.bus.publish(Event::SessionStateChanged {
             session_id: sid,
@@ -1855,17 +1886,13 @@ impl AppRuntime {
             // SSH → 动态判断：profile 配了 host+port 就走真实 SSH，否则才降级本地演示。
             // 不能用启动时算一次的 self.local_only 判断 SSH，否则运行中新建 SSH profile
             // 后立即连接仍会被降级成本机 shell（E2E 实测 bug）。
-            let protocol = profile
-                .as_ref()
-                .map(|p| p.protocol)
-                .unwrap_or(Protocol::Local);
+            let protocol = profile.protocol;
             // SSH 是否降级为本地 shell：显式 --local，或该 profile 未配置 host/port
             // （演示 / 空 host 场景，smoke 走的就是 Local profile / 空 host）。
-            let ssh_falls_back_local = match profile.as_ref() {
-                Some(p) if p.protocol == Protocol::Ssh => {
-                    self.local_only || p.host.is_empty() || p.port == 0
-                }
-                _ => false,
+            let ssh_falls_back_local = if profile.protocol == Protocol::Ssh {
+                self.local_only || profile.host.is_empty() || profile.port == 0
+            } else {
+                false
             };
             let use_local = match protocol {
                 Protocol::Local => true,
@@ -1878,7 +1905,6 @@ impl AppRuntime {
             if use_local {
                 self.start_local(sid).await?;
             } else {
-                let mut profile = profile.expect("profile 必然存在（否则走本地）");
                 match profile.protocol {
                     Protocol::Ssh => {
                         // 仅在内存副本上把代理密码引用换成真实密码；不回写落库 profile。
@@ -1947,6 +1973,7 @@ impl AppRuntime {
             // close_session 会停止 pump、取消传输、移除 runtimes、推进状态机并
             // 发布 Disconnected；一步到位，避免半成品会话污染后续快照。
             self.close_session(sid).await;
+            self.audit.finish_session(sid);
             return Err(e);
         }
         Ok(sid)
@@ -1956,13 +1983,7 @@ impl AppRuntime {
     /// 填入用于本次连接的 profile 内存副本。非引用（历史明文数据）原样保留；
     /// 引用但 keyring 缺失时清空密码而非把引用字符串当密码发出。
     /// 落库 profile 不受影响。
-    fn hydrate_proxy_password(
-        &self,
-        profile: &mut jsh_core::ConnectionProfile,
-    ) -> jsh_core::Result<()> {
-        let Some(proxy) = profile.options.proxy.as_mut() else {
-            return Ok(());
-        };
+    fn hydrate_one_proxy(&self, proxy: &mut jsh_core::ProxyConfig) -> jsh_core::Result<()> {
         let Some(password) = proxy.password.as_deref() else {
             return Ok(());
         };
@@ -1981,6 +2002,21 @@ impl AppRuntime {
             Secret::Password(pw) => Some(pw),
             _ => None,
         };
+        Ok(())
+    }
+
+    fn hydrate_proxy_password(
+        &self,
+        profile: &mut jsh_core::ConnectionProfile,
+    ) -> jsh_core::Result<()> {
+        if let Some(proxy) = profile.options.proxy.as_mut() {
+            self.hydrate_one_proxy(proxy)?;
+        }
+        for jh in &mut profile.options.jump_hosts {
+            if let Some(proxy) = jh.proxy.as_mut() {
+                self.hydrate_one_proxy(proxy)?;
+            }
+        }
         Ok(())
     }
 
@@ -2628,6 +2664,7 @@ impl AppRuntime {
         // 会话终止时必须同步关闭状态机与运行时条目：否则 UI 仍显示「已连接」、
         // 画面停在最后一帧，用户继续点击只会被静默丢弃（表现为「点不动」）。
         let sessions_client = self.sessions.clone();
+        let active_client = self.active.clone();
         // RDP 客户端任务（内部 spawn_blocking）。
         tokio::spawn(async move {
             if let Err(e) = jsh_rdp::client::run_client(params).await {
@@ -2635,6 +2672,7 @@ impl AppRuntime {
                 // 标记死亡：周期 reap 会移除运行时条目并释放录像句柄。
                 alive_for_client.store(false, Ordering::Relaxed);
                 let _ = sessions_client.close(sid);
+                clear_active_if_match_async(&active_client, sid).await;
                 bus_client.publish(Event::SessionStateChanged {
                     session_id: sid,
                     state: jsh_core::SessionState::Disconnected,
@@ -2648,6 +2686,7 @@ impl AppRuntime {
         // 事件转发任务：RdpEvent → FrameUpdated / Info。
         let bus_relay = self.bus.clone();
         let sessions_relay = self.sessions.clone();
+        let active_relay = self.active.clone();
         tokio::spawn(async move {
             // 诊断（JSH_RDP_LATENCY）：帧从 RDP 产生到 relay 收到的队列等待与吞吐，
             // 按 1 秒窗口聚合；at_ms 由 jsh-rdp 在产出帧时打上。
@@ -2751,6 +2790,7 @@ impl AppRuntime {
                         // 关键：通知前端会话已断开（标签状态、冻结画面、输入禁用都靠它）。
                         // 不发布的话界面会一直停在「已连接」，用户点击只会被丢弃。
                         let _ = sessions_relay.close(sid);
+                        clear_active_if_match_async(&active_relay, sid).await;
                         alive_for_relay.store(false, Ordering::Relaxed);
                         bus_relay.publish(Event::SessionStateChanged {
                             session_id: sid,
@@ -3216,24 +3256,26 @@ impl AppRuntime {
             .find(|s| s.id == session_id);
         let (profile_id, tab_id) = match existing {
             Some(s) => {
+                // profile 已被删除时不能关闭旧会话再静默降级成本地 shell。
+                let Some(p) = self.store.as_ref().and_then(|st| st.profile(s.profile_id)) else {
+                    return Err(jsh_core::DomainError::user("连接不存在，无法重连"));
+                };
                 // FTP/SMB 会话不经 OpenSession 重开（由命令层直接建会话），
                 // 先拒绝再关闭，避免把活着的文件会话误杀。
-                if let Some(p) = self.store.as_ref().and_then(|st| st.profile(s.profile_id)) {
-                    if matches!(
-                        p.protocol,
-                        jsh_core::Protocol::Ftp | jsh_core::Protocol::Smb
-                    ) {
-                        return Err(jsh_core::DomainError::user(
-                            "该文件协议暂不支持原地重连，请从连接管理重新连接",
-                        ));
-                    }
-                    // 串口会话同理：重开必须重新打开串口设备，
-                    // 绝不能退化成 Protocol::Local 的本地 shell。
-                    if p.options.extra.contains_key("serial_port") {
-                        return Err(jsh_core::DomainError::user(
-                            "串口会话不支持原地重连，请关闭标签后从连接列表重新连接",
-                        ));
-                    }
+                if matches!(
+                    p.protocol,
+                    jsh_core::Protocol::Ftp | jsh_core::Protocol::Smb
+                ) {
+                    return Err(jsh_core::DomainError::user(
+                        "该文件协议暂不支持原地重连，请从连接管理重新连接",
+                    ));
+                }
+                // 串口会话同理：重开必须重新打开串口设备，
+                // 绝不能退化成 Protocol::Local 的本地 shell。
+                if p.options.extra.contains_key("serial_port") {
+                    return Err(jsh_core::DomainError::user(
+                        "串口会话不支持原地重连，请关闭标签后从连接列表重新连接",
+                    ));
                 }
                 self.close_session(session_id).await;
                 (s.profile_id, s.tab_id)
@@ -3265,6 +3307,7 @@ impl AppRuntime {
                 self.close_session(sid).await;
             } else if self.runtimes.remove(&sid).is_some() {
                 self.recorder.finish(sid);
+                clear_active_if_match_async(&self.active, sid).await;
             }
         }
     }
@@ -3641,15 +3684,15 @@ pub(crate) async fn run_login_auto_cleanup(
     }
     // 非 root 恒走 sudo -n（NOPASSWD 是否可用由执行自证，失败时验证计数如实报告）。
     let elevated = sshmod::parse_cleanup_capability(&cap_out);
-    let detail = match execute_auto_cleanup_with_fallback(&ssh_handle, elevated, CLEAN_TIMEOUT).await
-    {
-        Some(Ok(d)) => format!("成功：{d}"),
-        Some(Err(reason)) => format!("未完全生效：{reason}"),
-        None => {
-            tracing::debug!("auto-cleanup-login 执行超时/失败（sid={sid:?}）");
-            return;
-        }
-    };
+    let detail =
+        match execute_auto_cleanup_with_fallback(&ssh_handle, elevated, CLEAN_TIMEOUT).await {
+            Some(Ok(d)) => format!("成功：{d}"),
+            Some(Err(reason)) => format!("未完全生效：{reason}"),
+            None => {
+                tracing::debug!("auto-cleanup-login 执行超时/失败（sid={sid:?}）");
+                return;
+            }
+        };
     audit.log_server_change(sid, "auto-cleanup-login", &detail);
     let toast = if detail.starts_with("成功") {
         format!("服务端自动清理：{detail}")
@@ -4261,6 +4304,151 @@ mod tests {
             }
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn open_session_missing_profile_returns_error_not_local_shell() {
+        let dir = std::env::temp_dir().join(format!(
+            "jsh_rt_missing_{}_{}",
+            std::process::id(),
+            jsh_core::ProfileId::next().get()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sqlite = Arc::new(SqliteStore::open(dir.join("test.db")).unwrap());
+        let store = Arc::new(AppStore::new(
+            sqlite.clone(),
+            sqlite,
+            Arc::new(InMemoryCredentialStore::default()),
+        ));
+        let runtime = AppRuntime::new(
+            Arc::new(EventBus::new(16)),
+            Some(store),
+            Arc::new(KnownHostsStore::open(dir.join("known_hosts")).unwrap()),
+            Arc::new(SessionManager::new()),
+            "cmd.exe".into(),
+            true,
+            dir.clone(),
+            Arc::new(crate::audit::AuditLogger::new(dir.join("logs"))),
+        );
+        let err = runtime
+            .open_session(jsh_core::ProfileId(999_999), jsh_core::TabId::next())
+            .await
+            .expect_err("缺失 profile 必须报错");
+        assert!(err.to_string().contains("连接不存在"), "{err}");
+        assert!(!runtime
+            .sessions
+            .sessions()
+            .iter()
+            .any(|s| s.profile_id == jsh_core::ProfileId(999_999)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_active_if_match_async_clears_only_matching_session() {
+        let active = Arc::new(tokio::sync::Mutex::new(Some(SessionId(5))));
+        clear_active_if_match_async(&active, SessionId(6)).await;
+        assert_eq!(*active.lock().await, Some(SessionId(5)));
+        clear_active_if_match_async(&active, SessionId(5)).await;
+        assert_eq!(*active.lock().await, None);
+    }
+
+    #[tokio::test]
+    async fn reconnect_rejects_deleted_profile_without_local_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "jsh_rt_reconnect_missing_{}_{}",
+            std::process::id(),
+            jsh_core::ProfileId::next().get()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sqlite = Arc::new(SqliteStore::open(dir.join("test.db")).unwrap());
+        let store = Arc::new(AppStore::new(
+            sqlite.clone(),
+            sqlite,
+            Arc::new(InMemoryCredentialStore::default()),
+        ));
+        let profile = ConnectionProfile::new("gone", Protocol::Local, "localhost", 0);
+        store.upsert_profile(&profile).unwrap();
+        let sessions = Arc::new(SessionManager::new());
+        let tab = sessions.add_tab(jsh_core::Tab::new(jsh_core::TabKind::Terminal, "gone"));
+        let sid = sessions
+            .begin_connect_with_tab(profile.id, tab, "gone", jsh_core::TabKind::Terminal)
+            .unwrap();
+        store.delete_profile(profile.id).unwrap();
+        let runtime = AppRuntime::new(
+            Arc::new(EventBus::new(16)),
+            Some(store),
+            Arc::new(KnownHostsStore::open(dir.join("known_hosts")).unwrap()),
+            sessions,
+            "cmd.exe".into(),
+            true,
+            dir.clone(),
+            Arc::new(crate::audit::AuditLogger::new(dir.join("logs"))),
+        );
+        let err = runtime
+            .reconnect_in_place(sid, profile.id, tab)
+            .await
+            .expect_err("profile 已删除时重连必须拒绝");
+        assert!(err.to_string().contains("连接不存在"), "{err}");
+        assert!(runtime.runtimes.is_empty(), "不得降级启动本地 shell");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn open_session_registers_audit_identity_before_side_effects() {
+        let dir = std::env::temp_dir().join(format!(
+            "jsh_rt_audit_{}_{}",
+            std::process::id(),
+            jsh_core::ProfileId::next().get()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sqlite = Arc::new(SqliteStore::open(dir.join("test.db")).unwrap());
+        let store = Arc::new(AppStore::new(
+            sqlite.clone(),
+            sqlite,
+            Arc::new(InMemoryCredentialStore::default()),
+        ));
+        let mut profile = ConnectionProfile::new("audit-local", Protocol::Local, "127.0.0.1", 0);
+        profile.options.login_cleanup = true;
+        store
+            .put_credential(
+                &profile.credential_ref,
+                &Credential {
+                    username: "local".into(),
+                    secret: Secret::Password(String::new()),
+                },
+            )
+            .unwrap();
+        store.upsert_profile(&profile).unwrap();
+        let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+        let audit = Arc::new(crate::audit::AuditLogger::new(dir.join("logs")));
+        let runtime = AppRuntime::new(
+            Arc::new(EventBus::new(64)),
+            Some(store),
+            Arc::new(KnownHostsStore::open(dir.join("known_hosts")).unwrap()),
+            Arc::new(SessionManager::new()),
+            shell.into(),
+            true,
+            dir.clone(),
+            audit.clone(),
+        );
+        let sid = runtime
+            .open_session(profile.id, TabId::next())
+            .await
+            .expect("本地会话应建立");
+        // 不经过事件桥/ SessionReady，直接写服务端动作：必须已有正确主机归属。
+        audit.log_server_change(sid, "test-action", "ok");
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let hour = chrono::Local::now().format("%H").to_string();
+        let log_path = dir.join("logs").join(day).join(hour).join("commands.log");
+        let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            text.contains("audit-local | 127.0.0.1 | SERVER-CHANGE"),
+            "{text}"
+        );
+        assert!(text.contains("LOGIN-CLEANUP-AUDIT | LOGIN |"), "{text}");
+        runtime.close_session(sid).await;
+        audit.finish_session(sid);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -256,11 +256,23 @@ pub fn spawn_event_bridge(
                             // 必须与 AppRuntime::close_session 里清空的 self.active 保持一致：
                             // 否则 ai_prompt 会继续用已关闭会话的 profile 构造上下文。
                             clear_active_if_match(&active_sid, session_id);
+                            // 先处理该会话尚未刷出的终端输出，再做结束清理：否则待刷出
+                            // 缓冲会在 purge/unregister 之后重新写回日志，且归属退化为 local。
+                            if let Some(data) = pending_out.remove(&session_id) {
+                                if !data.is_empty() {
+                                    audit.log_output(session_id, &data);
+                                    let encoded =
+                                        base64::engine::general_purpose::STANDARD.encode(&data);
+                                    app.emit(
+                                        "term:out",
+                                        serde_json::json!({ "sid": session_id.get(), "data": encoded }),
+                                    )
+                                    .ok();
+                                }
+                            }
                             // 会话结束清理（仅本机）：先落盘「登录即清」强制退出留痕，
                             // 再按当前设置清理该会话的普通审计行，最后注销会话映射。
-                            audit.log_cleanup_session_logout(session_id);
-                            audit.purge_session_if_enabled(session_id);
-                            audit.unregister_session(session_id);
+                            audit.finish_session(session_id);
                             app.emit("session:closed", serde_json::json!({ "sid": session_id.get() }))
                                 .ok();
                         }

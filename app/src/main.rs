@@ -452,6 +452,9 @@ fn main() {
     if let Some(s) = &store {
         if s.profiles().is_empty() {
             let mut p = ConnectionProfile::new("Local Shell", Protocol::Local, "localhost", 0);
+            if let Ok(id) = s.allocate_profile_id() {
+                p.id = id;
+            }
             p.credential_ref = CredentialRef::new("jokershell:local");
             let _ = s.upsert_profile(&p);
             let _ = s.put_credential(

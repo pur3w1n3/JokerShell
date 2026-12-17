@@ -8,6 +8,7 @@
 //! 修改主口令只需用新 KEK 重新包裹 DK，不必重加密全部凭证。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -41,6 +42,9 @@ pub struct Vault {
     dk_file: Option<PathBuf>,
     /// 初始化互斥：防止并发 initialize 交错导致 DB 与内存 DK 不一致。
     init_lock: Mutex<()>,
+    /// 锁定代次：`lock()` 递增；懒加载读取 DK 文件前记录代次，写回内存前若代次
+    /// 已变化则放弃恢复，避免锁返回后并发线程又把 DK 写回内存。
+    lock_epoch: AtomicU64,
 }
 
 impl Vault {
@@ -96,6 +100,7 @@ impl Vault {
             dk: RwLock::new(None),
             dk_file: None,
             init_lock: Mutex::new(()),
+            lock_epoch: AtomicU64::new(0),
         })
     }
 
@@ -401,12 +406,18 @@ impl Vault {
     /// 若启用了 DK 懒加载，同时清除本地 `vault.key`，否则下一次凭证读写会自动
     /// 重新加载 DK，"锁定"就形同虚设。清除后需用户显式输入主口令重新解锁
     /// （解锁会重新生成本地 DK 文件）。未配置 `dk_file` 的实例只清内存 DK。
-    pub fn lock(&self) {
-        *self.dk.write() = None;
+    pub fn lock(&self) -> Result<()> {
+        // 持有写锁期间递增代次、清内存 DK 并删除本地 DK，防止并发懒加载在锁定
+        // 过程中把刚读到的 DK 写回内存。
+        let mut guard = self.dk.write();
+        self.lock_epoch.fetch_add(1, Ordering::SeqCst);
+        *guard = None;
         if let Some(dk_file) = &self.dk_file {
             let dir = dk_file.parent().unwrap_or_else(|| Path::new("."));
-            crate::local_key::clear_dk(dir);
+            crate::local_key::clear_dk(dir)?;
         }
+        drop(guard);
+        Ok(())
     }
 
     /// 修改主口令：验证旧口令后用新 KEK 重新包裹 DK，不重加密凭证。
@@ -443,8 +454,8 @@ impl Vault {
         Ok(())
     }
 
-    /// 校验主口令是否正确（不解锁、不修改状态），用于导出等敏感操作前的身份验证。
-    pub fn verify_passphrase(&self, passphrase: &str) -> Result<()> {
+    /// 用主口令派生并解出 DK（只返回临时密钥，不修改内存解锁状态、不写磁盘）。
+    fn derive_dk_from_passphrase(&self, passphrase: &str) -> Result<Zeroizing<[u8; 32]>> {
         let salt_hex = self
             .meta("salt")?
             .ok_or_else(|| DomainError::user("凭证保险库尚未初始化"))?;
@@ -452,8 +463,84 @@ impl Vault {
             .meta("wrapped_dk")?
             .ok_or_else(|| DomainError::user("凭证保险库元数据不完整"))?;
         let kek = Self::derive_kek(passphrase, &Self::unhex(&salt_hex)?)?;
-        let _ = Self::unseal(&kek, &Self::unhex(&wrapped_hex)?, WRAPPED_DK_AAD)?;
+        let dk_bytes = Zeroizing::new(Self::unseal(
+            &kek,
+            &Self::unhex(&wrapped_hex)?,
+            WRAPPED_DK_AAD,
+        )?);
+        let arr: &[u8; 32] = dk_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| DomainError::storage("保险库数据密钥长度错误"))?;
+        Ok(Zeroizing::new(*arr))
+    }
+
+    /// 校验主口令是否正确（不解锁、不修改状态），用于导出等敏感操作前的身份验证。
+    pub fn verify_passphrase(&self, passphrase: &str) -> Result<()> {
+        let _ = self.derive_dk_from_passphrase(passphrase)?;
         Ok(())
+    }
+
+    fn get_with_key(&self, key: &CredentialRef, dk: &SecretKey) -> Result<Credential> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::storage(format!("保险库锁被污染: {e}")))?;
+        let mut stmt = conn
+            .prepare("SELECT payload FROM vault_credentials WHERE cred_ref = ?1")
+            .map_err(|e| DomainError::storage(format!("查询凭证失败: {e}")))?;
+        let blob: Vec<u8> = match stmt.query_row(params![key.as_str()], |row| row.get(0)) {
+            Ok(v) => v,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Err(DomainError::user("未找到凭证"))
+            }
+            Err(e) => return Err(DomainError::storage(format!("查询凭证失败: {e}"))),
+        };
+        drop(stmt);
+        drop(conn);
+        let plain = Zeroizing::new(Self::unseal(dk, &blob, key.as_str().as_bytes())?);
+        serde_json::from_slice(&plain)
+            .map_err(|e| DomainError::storage(format!("解析凭证失败: {e}")))
+    }
+
+    /// 用主口令临时解出 DK 并读取单条凭证：即使保险库处于锁定态且本地无
+    /// `vault.key`（如 Linux 上 lock 后、禁用自动解锁），正确口令也能完成本次操作。
+    pub fn get_with_passphrase(&self, key: &CredentialRef, passphrase: &str) -> Result<Credential> {
+        let dk = self.derive_dk_from_passphrase(passphrase)?;
+        self.get_with_key(key, &dk)
+    }
+
+    /// 用主口令临时解出 DK 并读取全部凭证（导出专用），不改变锁定状态。
+    pub fn export_all_with_passphrase(
+        &self,
+        passphrase: &str,
+    ) -> Result<Vec<(CredentialRef, Credential)>> {
+        let dk = self.derive_dk_from_passphrase(passphrase)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::storage(format!("保险库锁被污染: {e}")))?;
+        let refs: Vec<CredentialRef> = {
+            let mut stmt = conn
+                .prepare("SELECT cred_ref FROM vault_credentials")
+                .map_err(|e| DomainError::storage(format!("列举凭证失败: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| DomainError::storage(format!("列举凭证失败: {e}")))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let s = row.map_err(|e| DomainError::storage(format!("解析凭证引用失败: {e}")))?;
+                out.push(CredentialRef::new(s));
+            }
+            out
+        };
+        drop(conn);
+        let mut items = Vec::with_capacity(refs.len());
+        for r in refs {
+            let c = self.get_with_key(&r, &dk)?;
+            items.push((r, c));
+        }
+        Ok(items)
     }
 
     /// 取出当前 DK，用于交给 OS 凭据库保存以便下次自动解锁。
@@ -483,6 +570,26 @@ impl Vault {
         Ok(())
     }
 
+    /// 懒加载专用：仅当调用方读取 DK 文件前后锁定代次未变化时才恢复 DK。
+    /// 若期间发生过 `lock()`，放弃恢复并返回 false，防止锁定返回后 DK 又被写回内存。
+    fn restore_key_at_epoch(&self, key: [u8; 32], epoch: u64) -> Result<bool> {
+        if !self.is_initialized() {
+            return Err(DomainError::user("凭证保险库尚未初始化"));
+        }
+        let dk = Zeroizing::new(key);
+        if !self.dk_matches(&dk)? {
+            return Err(DomainError::auth(
+                "自动解锁密钥与凭证保险库不匹配，请使用主口令解锁",
+            ));
+        }
+        let mut guard = self.dk.write();
+        if self.lock_epoch.load(Ordering::SeqCst) != epoch {
+            return Ok(false);
+        }
+        *guard = Some(Arc::new(dk));
+        Ok(true)
+    }
+
     /// 持有读锁守卫贯穿整个凭证操作，使 `lock()` 会等待在途操作结束，
     /// 保证「锁定后不再返回明文」，也避免 DK 被 Arc 延长生命周期。
     /// 内存中没有 DK 时，若配置了本地 `vault.key`，按需自动加载并校验 DK：
@@ -499,13 +606,21 @@ impl Vault {
 
         if let Some(dk_file) = &self.dk_file {
             let dir = dk_file.parent().unwrap_or_else(|| Path::new("."));
+            let epoch = self.lock_epoch.load(Ordering::SeqCst);
             if let Some(key) = crate::local_key::load_dk(dir) {
-                // restore_key 内部用 canary 校验 DK 是否与本数据库配套，防止陈旧密钥混入。
-                // DK 文件缺失/损坏/不匹配都属于异常，仍按"未解锁"上报，由主口令兜底。
-                if self.restore_key(key).is_err() {
-                    return Err(DomainError::auth(
-                        "凭证保险库未解锁，请先在设置中输入主口令",
-                    ));
+                // restore 内部用 canary 校验配套，并在写回前校验锁定代次，避免与 lock() 竞态。
+                match self.restore_key_at_epoch(key, epoch) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(DomainError::auth(
+                            "凭证保险库未解锁，请先在设置中输入主口令",
+                        ))
+                    }
+                    Err(_) => {
+                        return Err(DomainError::auth(
+                            "凭证保险库未解锁，请先在设置中输入主口令",
+                        ))
+                    }
                 }
                 // 重新获取读锁并贯穿本次凭证操作；若期间被 lock()，这里会返回锁定态。
                 let guard = self.dk.read();
@@ -526,26 +641,7 @@ impl CredentialStore for Vault {
         let dk = dk_guard
             .as_ref()
             .ok_or_else(|| DomainError::auth("凭证保险库未解锁"))?;
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| DomainError::storage(format!("保险库锁被污染: {e}")))?;
-        let mut stmt = conn
-            .prepare("SELECT payload FROM vault_credentials WHERE cred_ref = ?1")
-            .map_err(|e| DomainError::storage(format!("查询凭证失败: {e}")))?;
-        let blob: Vec<u8> = match stmt.query_row(params![key.as_str()], |row| row.get(0)) {
-            Ok(v) => v,
-            // 只有「确实没有这一行」才是未找到；IO/损坏/锁等错误必须如实上报。
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                return Err(DomainError::user("未找到凭证"))
-            }
-            Err(e) => return Err(DomainError::storage(format!("查询凭证失败: {e}"))),
-        };
-        drop(stmt);
-        drop(conn);
-        let plain = Zeroizing::new(Self::unseal(dk, &blob, key.as_str().as_bytes())?);
-        serde_json::from_slice(&plain)
-            .map_err(|e| DomainError::storage(format!("解析凭证失败: {e}")))
+        self.get_with_key(key, dk)
     }
 
     fn put(&self, key: &CredentialRef, value: &Credential) -> Result<()> {
@@ -635,7 +731,7 @@ mod tests {
             .unwrap();
 
         // 锁定后读写必须失败（不能静默用旧密钥）。
-        vault.lock();
+        vault.lock().unwrap();
         assert!(!vault.is_unlocked());
         assert!(vault.get(&key).is_err());
         assert!(vault.unlock("wrong-passphrase").is_err());
@@ -725,7 +821,7 @@ mod tests {
             .change_passphrase("wrong", "new-passphrase-ok")
             .is_err());
         vault.change_passphrase(PASS, "new-passphrase-ok").unwrap();
-        vault.lock();
+        vault.lock().unwrap();
         assert!(vault.unlock(PASS).is_err());
         vault.unlock("new-passphrase-ok").unwrap();
         assert_eq!(
@@ -833,7 +929,7 @@ mod tests {
         assert!(!vault.is_unlocked());
 
         // 文件内容损坏（非 hex）同样不能解锁。Windows 上 vault.key 是只读文件，先清除再重写。
-        crate::local_key::clear_dk(dir.path());
+        crate::local_key::clear_dk(dir.path()).unwrap();
         std::fs::write(&dk_file, b"not-a-dk").unwrap();
         assert!(!vault.is_ready());
         assert!(vault.get(&key).is_err());
@@ -864,7 +960,7 @@ mod tests {
             .unwrap();
         assert!(vault.is_ready());
 
-        vault.lock();
+        vault.lock().unwrap();
         assert!(!vault.is_unlocked());
         assert!(!vault.is_ready());
         assert!(vault.get(&key).is_err());
@@ -873,6 +969,54 @@ mod tests {
         crate::local_key::save_dk(dir.path(), &good).unwrap();
         assert!(vault.is_ready());
         assert_eq!(vault.get(&key).unwrap().username, "grace");
+    }
+
+    #[test]
+    fn lock_epoch_blocks_stale_lazy_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("race.db");
+        let dk_file = dir.path().join("vault.key");
+        let vault = Vault::open_with_dk_file(&db, &dk_file).unwrap();
+        vault.initialize(PASS).unwrap();
+        let key = *vault.export_key().unwrap();
+        crate::local_key::save_dk(dir.path(), &key).unwrap();
+        let stale_epoch = vault.lock_epoch.load(Ordering::SeqCst);
+        vault.lock().unwrap();
+        // 模拟懒加载线程在 lock() 之前读到 DK、lock() 返回后才写回内存。
+        assert!(!vault.restore_key_at_epoch(key, stale_epoch).unwrap());
+        assert!(!vault.is_unlocked());
+        // 当前代次仍可正常恢复（用户显式解锁路径）。
+        let epoch = vault.lock_epoch.load(Ordering::SeqCst);
+        assert!(vault.restore_key_at_epoch(key, epoch).unwrap());
+        assert!(vault.is_unlocked());
+    }
+
+    #[test]
+    fn passphrase_operation_works_after_lock_without_dk_file() {
+        let vault = Vault::in_memory().unwrap();
+        vault.initialize(PASS).unwrap();
+        let key = CredentialRef::new("jokershell:test:vault:pass-op");
+        vault
+            .put(
+                &key,
+                &Credential {
+                    username: "lock".into(),
+                    secret: Secret::Password("secret".into()),
+                },
+            )
+            .unwrap();
+        vault.lock().unwrap();
+        assert!(!vault.is_unlocked());
+        // 锁定且无 vault.key：普通读取失败，但携带正确主口令的导出/查看必须成功。
+        assert!(vault.get(&key).is_err());
+        assert_eq!(
+            vault.get_with_passphrase(&key, PASS).unwrap().username,
+            "lock"
+        );
+        let all = vault.export_all_with_passphrase(PASS).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, key);
+        assert!(!vault.is_unlocked(), "临时口令操作不得改变锁定状态");
     }
 
     #[test]
@@ -894,7 +1038,7 @@ mod tests {
         vault.initialize(PASS).unwrap();
         let good = *vault.export_key().unwrap();
         let key = CredentialRef::new("jokershell:test:vault:restore");
-        vault.lock();
+        vault.lock().unwrap();
 
         // 陈旧的/伪造的自动解锁密钥必须被拒绝，且不能进入"已解锁"状态。
         assert!(vault.restore_key([0u8; 32]).is_err());
@@ -937,12 +1081,12 @@ mod tests {
             )
             .unwrap();
         }
-        vault.lock();
+        vault.lock().unwrap();
         // 旧库无 canary 时自动解锁应拒绝，降级为主口令。
         assert!(vault.restore_key(good).is_err());
         vault.unlock(PASS).unwrap();
         assert!(vault.dk_matches(&Zeroizing::new(good)).unwrap());
-        vault.lock();
+        vault.lock().unwrap();
         vault.restore_key(good).unwrap();
         assert!(vault.is_unlocked());
     }

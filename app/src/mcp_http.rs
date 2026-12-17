@@ -8,6 +8,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use jsh_core::{Credential, CredentialRef, Secret};
 use jsh_mcp::server::JshMcpServer;
@@ -29,6 +30,12 @@ pub const MCP_HTTP_TOKEN_REF: &str = "jokershell:mcp-http-token";
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// HTTP 请求头行数上限。
 const MAX_HEADER_LINES: usize = 128;
+/// HTTP 请求头总字节上限 / 单行上限。
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+/// 请求头读取总超时 / 请求体读取超时。
+const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 返回给前端设置页的实时状态快照（绝不包含明文 Token）。
 #[derive(Debug, Clone, Serialize)]
@@ -340,9 +347,22 @@ impl McpHttpManager {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "请输入凭证保险库主口令以查看历史 Auth Token".to_string())?;
-            vault
-                .verify_passphrase(pass)
-                .map_err(|_| "主口令不正确，无法查看历史 Auth Token".to_string())?;
+            let key = CredentialRef::new(MCP_HTTP_TOKEN_REF);
+            // 直接以主口令临时解密读取 Token：锁定且无 vault.key 时也能正确查看，
+            // 不需要调用方预先 unlock，也不改变全局锁定状态。
+            let cred = vault.get_with_passphrase(&key, pass).map_err(|e| match e {
+                jsh_core::DomainError::AuthError { .. } => {
+                    "主口令不正确，无法查看历史 Auth Token".to_string()
+                }
+                jsh_core::DomainError::UserError { message } if message.contains("未找到凭证") => {
+                    "尚未生成 MCP Auth Token（请先开启内置 MCP HTTP 服务）".to_string()
+                }
+                other => format!("读取 MCP Auth Token 失败: {other}"),
+            })?;
+            return match cred.secret {
+                Secret::Password(s) if !s.trim().is_empty() => Ok(s),
+                _ => Err("尚未生成 MCP Auth Token（请先开启内置 MCP HTTP 服务）".to_string()),
+            };
         }
         load_stored_token(state)
             .ok_or_else(|| "尚未生成 MCP Auth Token（请先开启内置 MCP HTTP 服务）".to_string())
@@ -383,41 +403,115 @@ impl McpHttpManager {
 
 // ─── 轻量 HTTP/1.1 MCP Streamable HTTP 处理器 ──────────────────────────────
 
-async fn handle_http_conn(
-    stream: TcpStream,
-    live_server: Arc<RwLock<Option<Arc<JshMcpServer>>>>,
-    live_token: Arc<RwLock<String>>,
-) {
-    let mut reader = BufReader::new(stream);
-    let mut req_line = String::new();
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        reader.read_line(&mut req_line),
-    )
-    .await
-    {
-        Ok(Ok(0)) | Err(_) => return,
-        Ok(Err(_)) => return,
-        Ok(Ok(_)) => {}
-    }
+#[derive(Debug)]
+struct HttpHead {
+    method: String,
+    path: String,
+    content_length: usize,
+    auth_header: Option<String>,
+    expect_continue: bool,
+}
 
-    let mut parts = req_line.trim().split_whitespace();
-    let method = parts.next().unwrap_or("");
+#[derive(Debug, PartialEq, Eq)]
+enum HttpHeadError {
+    Eof,
+    Timeout,
+    TooLarge(&'static str),
+    BadRequest(&'static str),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HttpBodyError {
+    Eof,
+    Timeout,
+}
+
+/// 按字节上限读取一行（不一次性无界分配）；返回 None 表示流已在行首结束。
+async fn read_line_limited(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+) -> Result<Option<String>, HttpHeadError> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|_| HttpHeadError::TooLarge("请求头读取失败"))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(HttpHeadError::TooLarge("请求头行过长"));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            return Err(HttpHeadError::TooLarge("请求头行过长"));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+fn remaining_until(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+}
+
+async fn read_line_timed(
+    reader: &mut BufReader<TcpStream>,
+    limit: usize,
+    deadline: Instant,
+) -> Result<String, HttpHeadError> {
+    let remaining = remaining_until(deadline).ok_or(HttpHeadError::Timeout)?;
+    match tokio::time::timeout(remaining, read_line_limited(reader, limit)).await {
+        Err(_) => Err(HttpHeadError::Timeout),
+        Ok(Err(e)) => Err(e),
+        Ok(Ok(Some(line))) => Ok(line),
+        Ok(Ok(None)) => Err(HttpHeadError::Eof),
+    }
+}
+
+async fn read_http_head_with(
+    reader: &mut BufReader<TcpStream>,
+    timeout: Duration,
+    max_header_bytes: usize,
+    max_header_line: usize,
+) -> Result<HttpHead, HttpHeadError> {
+    let deadline = Instant::now() + timeout;
+    let req_line = read_line_timed(reader, max_header_line, deadline).await?;
+    if req_line.len() > max_header_bytes {
+        return Err(HttpHeadError::TooLarge("请求头超过大小上限"));
+    }
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
     let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or("/").to_string();
 
     let mut content_length: usize = 0;
     let mut auth_header: Option<String> = None;
     let mut expect_continue = false;
-
+    let mut header_bytes = req_line.len();
+    let mut saw_end = false;
     for _ in 0..MAX_HEADER_LINES {
-        let mut line = String::new();
-        match reader.read_line(&mut line).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+        let line = read_line_timed(reader, max_header_line, deadline).await?;
+        header_bytes = header_bytes.saturating_add(line.len());
+        if header_bytes > max_header_bytes {
+            return Err(HttpHeadError::TooLarge("请求头超过大小上限"));
         }
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
+            saw_end = true;
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
@@ -425,7 +519,9 @@ async fn handle_http_conn(
             let val = v.trim();
             match key.as_str() {
                 "content-length" => {
-                    content_length = val.parse().unwrap_or(0);
+                    content_length = val
+                        .parse()
+                        .map_err(|_| HttpHeadError::BadRequest("无效的 Content-Length"))?;
                 }
                 "authorization" => {
                     auth_header = Some(val.to_string());
@@ -437,30 +533,146 @@ async fn handle_http_conn(
             }
         }
     }
+    if !saw_end {
+        return Err(HttpHeadError::TooLarge("请求头行数过多"));
+    }
+    Ok(HttpHead {
+        method,
+        path,
+        content_length,
+        auth_header,
+        expect_continue,
+    })
+}
 
-    if content_length > MAX_BODY_BYTES {
-        let _ = write_http_response(
+async fn read_http_body_with(
+    reader: &mut BufReader<TcpStream>,
+    content_length: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, HttpBodyError> {
+    if content_length == 0 {
+        return Ok(Vec::new());
+    }
+    let mut body = vec![0u8; content_length];
+    match tokio::time::timeout(timeout, reader.read_exact(&mut body)).await {
+        Ok(Ok(_)) => Ok(body),
+        Ok(Err(_)) => Err(HttpBodyError::Eof),
+        Err(_) => Err(HttpBodyError::Timeout),
+    }
+}
+
+async fn send_http_error(stream: &mut TcpStream, status: &str, message: &str) {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "error": { "code": -32600, "message": message }
+    })
+    .to_string();
+    let _ = write_http_response(stream, status, "application/json", &body, &[]).await;
+}
+
+async fn handle_http_conn(
+    stream: TcpStream,
+    live_server: Arc<RwLock<Option<Arc<JshMcpServer>>>>,
+    live_token: Arc<RwLock<String>>,
+) {
+    handle_http_conn_with_timeouts(
+        stream,
+        live_server,
+        live_token,
+        HEADER_TIMEOUT,
+        BODY_TIMEOUT,
+    )
+    .await;
+}
+
+async fn handle_http_conn_with_timeouts(
+    stream: TcpStream,
+    live_server: Arc<RwLock<Option<Arc<JshMcpServer>>>>,
+    live_token: Arc<RwLock<String>>,
+    header_timeout: Duration,
+    body_timeout: Duration,
+) {
+    let mut reader = BufReader::new(stream);
+    let head = match read_http_head_with(
+        &mut reader,
+        header_timeout,
+        MAX_HEADER_BYTES,
+        MAX_HEADER_LINE_BYTES,
+    )
+    .await
+    {
+        Ok(head) => head,
+        Err(HttpHeadError::Eof) => return,
+        Err(HttpHeadError::Timeout) => {
+            send_http_error(
+                reader.get_mut(),
+                "408 Request Timeout",
+                "Request header timeout",
+            )
+            .await;
+            return;
+        }
+        Err(HttpHeadError::TooLarge(msg)) => {
+            send_http_error(reader.get_mut(), "431 Request Header Fields Too Large", msg).await;
+            return;
+        }
+        Err(HttpHeadError::BadRequest(msg)) => {
+            send_http_error(reader.get_mut(), "400 Bad Request", msg).await;
+            return;
+        }
+    };
+
+    if head.content_length > MAX_BODY_BYTES {
+        send_http_error(
             reader.get_mut(),
             "413 Payload Too Large",
-            "application/json",
-            r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Request body too large"}}"#,
-            &[],
+            "Request body too large",
         )
         .await;
         return;
     }
 
-    if expect_continue {
-        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+    if head.expect_continue {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n"),
+        )
+        .await;
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut body).await.is_err() {
-        return;
-    }
+    let body = match read_http_body_with(&mut reader, head.content_length, body_timeout).await {
+        Ok(body) => body,
+        Err(HttpBodyError::Timeout) => {
+            send_http_error(
+                reader.get_mut(),
+                "408 Request Timeout",
+                "Request body timeout",
+            )
+            .await;
+            return;
+        }
+        Err(HttpBodyError::Eof) => {
+            send_http_error(
+                reader.get_mut(),
+                "400 Bad Request",
+                "Incomplete request body",
+            )
+            .await;
+            return;
+        }
+    };
 
     let stream = reader.into_inner();
-    dispatch_http(stream, method, path, auth_header.as_deref(), &body, live_server, live_token).await;
+    dispatch_http(
+        stream,
+        &head.method,
+        &head.path,
+        head.auth_header.as_deref(),
+        &body,
+        live_server,
+        live_token,
+    )
+    .await;
 }
 
 async fn dispatch_http(
@@ -486,7 +698,14 @@ async fn dispatch_http(
             "version": env!("CARGO_PKG_VERSION"),
         })
         .to_string();
-        let _ = write_http_response(&mut stream, "200 OK", "application/json; charset=utf-8", &payload, &[]).await;
+        let _ = write_http_response(
+            &mut stream,
+            "200 OK",
+            "application/json; charset=utf-8",
+            &payload,
+            &[],
+        )
+        .await;
         return;
     }
 
@@ -590,7 +809,9 @@ async fn dispatch_http(
                 }
             }
             if responses.is_empty() {
-                let _ = write_http_response(&mut stream, "202 Accepted", "application/json", "", &[]).await;
+                let _ =
+                    write_http_response(&mut stream, "202 Accepted", "application/json", "", &[])
+                        .await;
             } else {
                 let payload = serde_json::to_string(&Value::Array(responses)).unwrap_or_default();
                 let _ = write_http_response(
@@ -617,7 +838,9 @@ async fn dispatch_http(
             }
             None => {
                 // 通知（notifications/initialized 等无 id 请求）按规范返回 202 Accepted。
-                let _ = write_http_response(&mut stream, "202 Accepted", "application/json", "", &[]).await;
+                let _ =
+                    write_http_response(&mut stream, "202 Accepted", "application/json", "", &[])
+                        .await;
             }
         },
     }
@@ -661,7 +884,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Backend for DummyBackend {
-        async fn call_tool(&self, tool: &str, _args: &Value, _ctx: &CallContext) -> JshResult<Value> {
+        async fn call_tool(
+            &self,
+            tool: &str,
+            _args: &Value,
+            _ctx: &CallContext,
+        ) -> JshResult<Value> {
             Ok(json!({ "tool": tool, "ok": true }))
         }
     }
@@ -734,5 +962,141 @@ mod tests {
         assert!(body["result"]["tools"].as_array().unwrap().len() >= 30);
 
         let _ = handle.await;
+    }
+
+    async fn read_all_with_timeout(stream: &mut TcpStream) -> String {
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut out)).await;
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn http_head_reader_enforces_timeout_and_line_limit() {
+        // 1) 慢速/断流请求头必须在总超时后返回 Timeout。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(b"POST /mcp HTTP/1.1\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(server_stream);
+        let err = read_http_head_with(
+            &mut reader,
+            Duration::from_millis(120),
+            MAX_HEADER_BYTES,
+            MAX_HEADER_LINE_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, HttpHeadError::Timeout);
+        let _ = client.await;
+
+        // 2) 超长单行（无换行）在达到上限时立即拒绝，不能无界累积。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let _ = c.write_all(b"GET / HTTP/1.1\r\nX-Big: ").await;
+            let _ = c.write_all(&vec![b'a'; 4096]).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(server_stream);
+        let err = read_http_head_with(&mut reader, Duration::from_secs(1), MAX_HEADER_BYTES, 256)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HttpHeadError::TooLarge(_)), "{err:?}");
+        let _ = client.await;
+
+        // 3) Content-Length 非数字必须返回 400 而不是静默当 0。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(b"POST /mcp HTTP/1.1\r\nContent-Length: nope\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(server_stream);
+        let err = read_http_head_with(
+            &mut reader,
+            Duration::from_secs(1),
+            MAX_HEADER_BYTES,
+            MAX_HEADER_LINE_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, HttpHeadError::BadRequest("无效的 Content-Length"));
+        let _ = client.await;
+    }
+
+    #[tokio::test]
+    async fn http_body_reader_times_out_on_incomplete_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(b"123").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(server_stream);
+        let err = read_http_body_with(&mut reader, 10, Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert_eq!(err, HttpBodyError::Timeout);
+        let _ = client.await;
+    }
+
+    #[tokio::test]
+    async fn http_conn_returns_431_for_oversize_header_and_408_for_body_timeout() {
+        // 431：超长请求头行。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::new(RwLock::new(Some(Arc::new(JshMcpServer::new(Arc::new(
+            DummyBackend,
+        ))))));
+        let tok = Arc::new(RwLock::new("jsh_mcp_test_secret_token".to_string()));
+        let srv2 = srv.clone();
+        let tok2 = tok.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_http_conn(stream, srv2, tok2).await;
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut big = Vec::from(&b"POST /mcp HTTP/1.1\r\nX-Big: "[..]);
+        big.extend_from_slice(&vec![b'a'; MAX_HEADER_LINE_BYTES + 1024]);
+        big.extend_from_slice(b"\r\n\r\n");
+        let _ = client.write_all(&big).await;
+        let resp = read_all_with_timeout(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 431 "), "{resp}");
+        let _ = server.await;
+
+        // 408：声明请求体但迟迟不发送，短超时下应返回 408。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_http_conn_with_timeouts(
+                stream,
+                srv,
+                tok,
+                Duration::from_millis(500),
+                Duration::from_millis(120),
+            )
+            .await;
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"POST /mcp HTTP/1.1\r\nContent-Length: 10\r\n\r\n")
+            .await
+            .unwrap();
+        let resp = read_all_with_timeout(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 408 "), "{resp}");
+        let _ = server.await;
     }
 }

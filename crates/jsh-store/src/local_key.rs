@@ -135,9 +135,32 @@ pub fn load_dk(dir: &Path) -> Option<[u8; 32]> {
     unhex(raw.trim())
 }
 
-/// 清除本地 DK（下次启动需重新输入主口令）。失败时静默忽略：删除是尽力而为的清理。
-pub fn clear_dk(dir: &Path) {
-    let _ = fs::remove_file(dk_path(dir));
+/// 清除本地 DK（下次启动需重新输入主口令）。
+///
+/// Windows 上 `save_dk` 会给 `vault.key` 设置只读属性，直接 `remove_file` 会失败；
+/// 先清只读属性再删除。文件本来就不存在视为成功；其它删除失败必须上报，
+/// 否则 `vault_lock` 会误报锁定成功而磁盘上仍保留可自动解锁的 DK。
+pub fn clear_dk(dir: &Path) -> Result<()> {
+    let path = dk_path(dir);
+    if !path.exists() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&path, perms);
+            }
+        }
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(DomainError::storage(format!("清除本地 DK 文件失败: {e}"))),
+    }
 }
 
 #[cfg(test)]
@@ -162,8 +185,11 @@ mod tests {
             hex(&key2)
         );
 
-        clear_dk(dir.path());
+        // Windows 上 save_dk 会把文件设为只读；clear_dk 必须先清属性再删除。
+        clear_dk(dir.path()).unwrap();
         assert!(load_dk(dir.path()).is_none());
+        // 再次清除（文件不存在）必须幂等成功。
+        clear_dk(dir.path()).unwrap();
 
         // 目录尚未创建时也应能保存（创建目录），随后正常回读。
         let nested = dir.path().join("nested");

@@ -376,13 +376,25 @@ fn canonical_host(host: &str, port: u16) -> String {
 }
 
 /// 校验时可能被 OpenSSH 记录采用的主机名形态。
+///
+/// OpenSSH 语义：裸主机名只代表 22 端口；非 22 端口必须带 `[host]:port`。
+/// 不能把裸 `host` 放进非 22 端口候选，否则 22 端口的信任记录会误命中
+/// 同主机的其它端口并触发“主机密钥变更”拒绝。
 fn host_candidates(host: &str, port: u16) -> Vec<String> {
-    vec![
-        host.to_string(),
-        format!("[{host}]:{port}"),
-        // 旧版自造格式的残留（若外部手工写入了未迁移的 `host:port` 行）。
-        format!("{host}:{port}"),
-    ]
+    if port == 22 {
+        vec![
+            host.to_string(),
+            format!("[{host}]:22"),
+            // 旧版自造格式的残留（若外部手工写入了未迁移的 `host:port` 行）。
+            format!("{host}:22"),
+        ]
+    } else {
+        vec![
+            format!("[{host}]:{port}"),
+            // 仅为兼容旧版自造格式的 `host:port` 行；绝不能混入裸 host。
+            format!("{host}:{port}"),
+        ]
+    }
 }
 
 /// 把旧版 `host:port` 键迁移为 OpenSSH 主机模式。
@@ -932,6 +944,24 @@ mod tests {
     }
 
     // ─── known_hosts 导入 ───
+
+    #[test]
+    fn port22_trust_does_not_match_other_ports() {
+        let store = KnownHostsStore::in_memory();
+        assert!(store.verify("example.com", 22, "SHA256:key22").unwrap());
+        // 同一主机的 2222 端口是独立信任条目：应 TOFU 自己的密钥而不是误报变更。
+        assert!(store.verify("example.com", 2222, "SHA256:key2222").unwrap());
+        assert_eq!(
+            store.fingerprint("example.com", 2222).as_deref(),
+            Some("SHA256:key2222")
+        );
+        // 2222 端口再次用不同指纹连接必须拒绝。
+        assert!(!store
+            .verify("example.com", 2222, "SHA256:other2222")
+            .unwrap());
+        // 22 端口原记录不受影响。
+        assert!(store.verify("example.com", 22, "SHA256:key22").unwrap());
+    }
 
     #[test]
     fn import_parses_standard_hashed_port_and_counts_bad_lines() {

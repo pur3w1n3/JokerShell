@@ -2,7 +2,7 @@
 //! 只存连接配置/偏好等非敏感数据；凭证只存引用，绝不落盘（见 docs/00 §4）。
 
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use jsh_core::{ConnectionProfile, DisplayConfig, DomainError, ProfileId, Result};
 
@@ -64,6 +64,7 @@ impl SqliteStore {
             conn: Mutex::new(conn),
         };
         store.migrate()?;
+        store.ensure_profile_id_sequence()?;
         // 进程内 ID 计数器从 1 开始：先与库内最大值对齐，否则重启后
         // 新建连接会复用旧 id 并覆盖已有连接（upsert 的 ON CONFLICT 分支）。
         store.advance_profile_id_counter()?;
@@ -95,7 +96,28 @@ impl SqliteStore {
             conn: Mutex::new(conn),
         };
         store.migrate()?;
+        store.ensure_profile_id_sequence()?;
         Ok(store)
+    }
+
+    /// 建立跨进程连接 id 序列（不 bump schema 版本，旧版本程序可忽略该表）。
+    /// 初始值取库内 MAX(id)+1；之后每次分配在 IMMEDIATE 事务中原子递增。
+    fn ensure_profile_id_sequence(&self) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS profile_id_seq (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 next_id INTEGER NOT NULL
+             );",
+        )
+        .map_err(|e| DomainError::storage(format!("创建连接 ID 序列表失败: {e}")))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO profile_id_seq (id, next_id)
+             VALUES (1, COALESCE((SELECT MAX(id) FROM profiles), 0) + 1)",
+            [],
+        )
+        .map_err(|e| DomainError::storage(format!("初始化连接 ID 序列失败: {e}")))?;
+        Ok(())
     }
 
     fn migrate(&self) -> Result<()> {
@@ -220,6 +242,33 @@ impl ProfileRepository for SqliteStore {
         .map_err(|e| DomainError::storage(format!("删除连接配置失败: {e}")))?;
         Ok(())
     }
+
+    fn allocate_profile_id(&self) -> Result<ProfileId> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| DomainError::storage(format!("开启连接 ID 分配事务失败: {e}")))?;
+        let max: i64 = tx
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM profiles", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| DomainError::storage(format!("读取连接最大 ID 失败: {e}")))?;
+        let seq: i64 = tx
+            .query_row("SELECT next_id FROM profile_id_seq WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| DomainError::storage(format!("读取连接 ID 序列失败: {e}")))?;
+        let next = seq.max(max.saturating_add(1)).max(1);
+        tx.execute(
+            "INSERT INTO profile_id_seq (id, next_id) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET next_id = excluded.next_id",
+            params![next.saturating_add(1)],
+        )
+        .map_err(|e| DomainError::storage(format!("更新连接 ID 序列失败: {e}")))?;
+        tx.commit()
+            .map_err(|e| DomainError::storage(format!("提交连接 ID 分配失败: {e}")))?;
+        Ok(ProfileId(next as u64))
+    }
 }
 
 const DISPLAY_KEY: &str = "display";
@@ -319,6 +368,27 @@ mod tests {
         store.upsert(&fresh).unwrap();
         assert!(store.get(ProfileId(OLD_ID)).is_some(), "旧连接被新连接覆盖");
         assert_eq!(store.list().len(), 2);
+    }
+
+    #[test]
+    fn allocate_profile_id_is_unique_across_concurrent_store_instances() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("multi.db");
+        let a = SqliteStore::open(&db).unwrap();
+        let b = SqliteStore::open(&db).unwrap();
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let id_a = a.allocate_profile_id().unwrap();
+            let id_b = b.allocate_profile_id().unwrap();
+            assert!(ids.insert(id_a), "duplicate id {id_a:?}");
+            assert!(ids.insert(id_b), "duplicate id {id_b:?}");
+        }
+        // 已存在更大 id 时序列自动跳过，不会重用旧 id 覆盖数据。
+        let mut high = ConnectionProfile::new("high", Protocol::Ssh, "h", 22);
+        high.id = ProfileId(10_000);
+        a.upsert(&high).unwrap();
+        let next = b.allocate_profile_id().unwrap();
+        assert!(next.get() > 10_000, "next={next:?}");
     }
 
     #[test]
