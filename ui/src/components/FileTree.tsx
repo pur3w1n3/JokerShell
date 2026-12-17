@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { FileTypeIcon } from "../lib/fileIcon";
 import { resolveTreeTarget } from "../lib/filePath";
+import { isCurrentTreeLoad } from "../lib/fileTreeLoad";
 import { api, onEvent } from "../lib/bridge";
 import type { FileItem } from "../App";
 
@@ -187,6 +188,10 @@ export default function FileTree({
   sidRef.current = sid;
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const rootPathRef = useRef(rootPath);
+  rootPathRef.current = rootPath;
+  // 会话/协议/根路径切换时递增：旧 loadChildren 的异步结果据此丢弃。
+  const treeGenerationRef = useRef(0);
   const onNodeCountRef = useRef(onNodeCount);
   onNodeCountRef.current = onNodeCount;
   const onNoticeRef = useRef(onNotice);
@@ -359,6 +364,19 @@ export default function FileTree({
       if (!force && childrenRef.current.has(key)) return;
       if (loadingRef.current.has(key)) return;
       const m = modeRef.current;
+      const capturedContext = {
+        generation: treeGenerationRef.current,
+        sid: sidRef.current,
+        mode: m,
+        rootPath: rootPathRef.current,
+      };
+      const stillCurrent = () =>
+        isCurrentTreeLoad(capturedContext, {
+          generation: treeGenerationRef.current,
+          sid: sidRef.current,
+          mode: modeRef.current,
+          rootPath: rootPathRef.current,
+        });
 
       if (m === "sftp") {
         childrenRef.current.delete(key);
@@ -378,6 +396,7 @@ export default function FileTree({
             key === rootPath
               ? await api.listLocalDrives()
               : await api.readLocalDir(fullPath);
+          if (!stillCurrent()) return;
           nodes = items.slice(0, MAX_CHILDREN).map((e) => {
             const native = (e as FileItem & { path?: string }).path;
             const fp = native || `${fullPath.replace(/[\\/]$/, "")}\\${e.name}`;
@@ -394,6 +413,7 @@ export default function FileTree({
           });
         } else if (m === "smb") {
           const listing = await api.smbListDir(sidRef.current, fullPath);
+          if (!stillCurrent()) return;
           const effectiveParent = key === rootPath ? "" : fullPath;
           nodes = listing.entries.slice(0, MAX_CHILDREN).map((e) => ({
             key: e.path || joinPosix(effectiveParent, e.name),
@@ -407,6 +427,7 @@ export default function FileTree({
           }));
         } else {
           const listing = await api.ftpListDir(sidRef.current, fullPath);
+          if (!stillCurrent()) return;
           if (key === rootPath) rootCwdRef.current = listing.cwd;
           const effectiveParent =
             key === rootPath
@@ -438,6 +459,7 @@ export default function FileTree({
           }
         }
       } catch (e) {
+        if (!stillCurrent()) return;
         setErrorFor(key, String(e));
         const label = m === "ftp" ? "FTP" : m === "smb" ? "SMB" : "本地";
         onNoticeRef.current(`${label} 列目录失败：${String(e)}`);
@@ -448,6 +470,7 @@ export default function FileTree({
 
   // 会话 / 模式切换：清空缓存并重新加载根节点。
   useEffect(() => {
+    treeGenerationRef.current += 1;
     childrenRef.current = new Map();
     loadingRef.current = new Set();
     errorsRef.current = new Map();

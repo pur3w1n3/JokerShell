@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CornerDownLeft } from "lucide-react";
 import { BrandIcon } from "../lib/brandIcon";
+import { isImeComposing } from "../lib/ime";
 
 /** 命令面板中的一条可执行命令。 */
 export interface PaletteCommand {
@@ -155,7 +156,7 @@ export default function CommandPalette({
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
                 setIndex((i) => Math.max(i - 1, 0));
-              } else if (e.key === "Enter") {
+              } else if (e.key === "Enter" && !isImeComposing(e)) {
                 e.preventDefault();
                 const cmd = filtered[index];
                 if (cmd) run(cmd);

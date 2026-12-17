@@ -35,7 +35,16 @@ import {
   isEditableTarget,
   isTerminalLikeTarget,
   focusVisibleTerminal,
+  resolveCtrlFRoute,
 } from "./lib/shortcuts";
+import {
+  mergeSessionFromSnapshot,
+  normalizeDetachedSeed,
+  sessionFromSnapshot,
+  toDetachedSessionInfo,
+  type SessionSnapshotItem,
+} from "./lib/detachedSession";
+import { reconcileSessionsOnResync } from "./lib/sessionReconcile";
 import { applyAccent } from "./lib/accents";
 import { applyBackground } from "./lib/backgrounds";
 import { applyUiScale } from "./lib/uiScale";
@@ -91,16 +100,7 @@ function readDetachedSeed(): SessionInfo | null {
     const obj = JSON.parse(new TextDecoder().decode(bytes)) as Partial<SessionInfo> & {
       sid?: number;
     };
-    if (typeof obj?.sid !== "number") return null;
-    return {
-      sid: obj.sid,
-      profileId: obj.profileId ?? "",
-      proto: obj.proto ?? "",
-      name: obj.name ?? `会话 ${obj.sid}`,
-      user: obj.user ?? "",
-      addr: obj.addr ?? "",
-      osKind: obj.osKind,
-    };
+    return normalizeDetachedSeed(obj);
   } catch {
     return null;
   }
@@ -587,15 +587,7 @@ export default function App() {
       cancelAutoReconnect(sid);
       preservedDisconnectedRef.current.delete(sid);
       void api
-        .detachSession({
-          sid: s.sid,
-          profileId: s.profileId,
-          proto: s.proto,
-          name: s.name,
-          user: s.user,
-          addr: s.addr,
-          osKind: s.osKind,
-        })
+        .detachSession(toDetachedSessionInfo(s))
         .then(() => {
           detachedSidsRef.current.add(sid);
           removeSession(sid);
@@ -619,15 +611,7 @@ export default function App() {
       if (!isTauri) return;
       const s = sessions.find((x) => x.sid === sid);
       if (!s) return;
-      const info = {
-        sid: s.sid,
-        profileId: s.profileId,
-        proto: s.proto,
-        name: s.name,
-        user: s.user,
-        addr: s.addr,
-        osKind: s.osKind,
-      };
+      const info = toDetachedSessionInfo(s);
       try {
         const { getAllWindows, getCurrentWindow } = await import("@tauri-apps/api/window");
         const cur = getCurrentWindow();
@@ -730,32 +714,31 @@ export default function App() {
         // 给予宽限，避免刚点“新建”就被 resync 抹掉。
         const now = Date.now();
         // 撤销窗口内的标签、正在关闭的标签、已拆到独立窗口的会话都不能被
-        // 重同步加回来（否则撤销期内会复活、拆分窗口会双开同一 PTY）。
-        const hidden = (sid: number) =>
-          closingRef.current.has(sid) ||
-          closedTabsRef.current.some((x) => x.sid === sid) ||
-          detachedSidsRef.current.has(sid);
-        const visible = list.filter((s) => !hidden(s.sid));
-        setSessions((cur) => {
-          const inSnapshot = new Set(visible.map((s) => s.sid));
-          const freshLocal = cur.filter(
-            (s) =>
-              !inSnapshot.has(s.sid) &&
-              !hidden(s.sid) &&
-              // 重连中的标签在快照里可能暂时不存在（旧会话已关、新会话未就绪），
-              // 不能因此被重同步抹掉。
-              (reconnectingRef.current.has(s.sid) ||
-                (sessionAddedAtRef.current.get(s.sid) ?? 0) > now - 1000),
-          );
-          return [...visible, ...freshLocal];
-        });
-        setActiveSid((a) =>
-          a != null && reconnectingRef.current.has(a)
-            ? a
-            : a != null && visible.some((s) => s.sid === a)
-              ? a
-              : (visible[0]?.sid ?? a),
+        // 重同步加回来（否则撤销期内会复活、拆分窗口会双开同一 PTY）；
+        // 意外断联保留的标签（preservedDisconnectedRef）也不能被 resync 抹掉。
+        const hidden = new Set<number>();
+        for (const sid of closingRef.current.keys()) hidden.add(sid);
+        for (const item of closedTabsRef.current) hidden.add(item.sid);
+        for (const sid of detachedSidsRef.current) hidden.add(sid);
+        const result = reconcileSessionsOnResync(
+          sessionsRef.current,
+          list,
+          activeSidRef.current,
+          {
+            now,
+            hidden,
+            reconnecting: reconnectingRef.current,
+            preservedDisconnected: preservedDisconnectedRef.current,
+            addedAt: sessionAddedAtRef.current,
+          },
         );
+        setSessions(result.sessions);
+        setActiveSid((a) => {
+          if (a != null && reconnectingRef.current.has(a)) return a;
+          if (a != null && preservedDisconnectedRef.current.has(a)) return a;
+          if (a != null && result.sessions.some((s) => s.sid === a)) return a;
+          return result.sessions[0]?.sid ?? a;
+        });
       })
       .catch(() => {});
   }, [refreshProfiles, refreshVault, loadSettings]);
@@ -920,19 +903,7 @@ export default function App() {
       // SessionReady / Disconnected 造成幽灵标签或漏标签。
       await reg(
         "session:snapshot",
-        (p: {
-          sessions?: Array<{
-            sid: number;
-            tabId?: number;
-            active?: boolean;
-            proto?: string;
-            profileId?: string;
-            name?: string;
-            user?: string;
-            addr?: string;
-            osKind?: string;
-          }>;
-        }) => {
+        (p: { sessions?: SessionSnapshotItem[] }) => {
           if (detached) return;
           const list = p?.sessions;
           if (!Array.isArray(list)) return;
@@ -948,16 +919,9 @@ export default function App() {
               )
               .map((s) => {
                 const snap = list.find((x) => x.sid === s.sid);
-                // 快照是 ready 丢失/重放时的兜底：只在本地仍是未知占位时补齐，
-                // 不用快照的空值覆盖已经确定的协议与地址。
-                return !s.proto && snap?.proto
-                  ? {
-                      ...s,
-                      proto: snap.proto,
-                      addr: snap.addr ?? s.addr,
-                      name: snap.name ?? s.name,
-                    }
-                  : s;
+                // 快照是 ready 丢失/重放时的兜底：只补本地缺失字段，
+                // 不用快照空值覆盖已确定信息，并保留 tabId/smbWmi。
+                return mergeSessionFromSnapshot(s, snap);
               });
             for (const s of list) {
               // 已撤销关闭 / 重连中 / 正在关闭 / 已拆出的会话不因快照重复加回。
@@ -966,18 +930,7 @@ export default function App() {
               if (detachedSidsRef.current.has(s.sid)) continue;
               if (!cur.some((c) => c.sid === s.sid)) {
                 sessionAddedAtRef.current.set(s.sid, Date.now());
-                kept.push({
-                  sid: s.sid,
-                  tabId: s.tabId,
-                  profileId: s.profileId ?? "",
-                  // 协议未知时用空串占位：绝不硬编码 LOCAL，否则不支持监控的
-                  // 协议会被误判为 LOCAL 而错误展开监控面板。
-                  proto: s.proto ?? "",
-                  name: s.name ?? `会话 ${s.sid}`,
-                  user: s.user ?? "",
-                  addr: s.addr ?? "",
-                  osKind: s.osKind,
-                });
+                kept.push(sessionFromSnapshot(s));
               }
             }
             return kept;
@@ -1485,9 +1438,7 @@ export default function App() {
       .catch((e) => pushToast("error", `打开本地终端失败：${String(e)}`));
   }, [pushToast]);
 
-  const clearActiveAiText = useCallback(() => {
-    const sid = activeSidRef.current;
-    if (sid == null) return;
+  const clearAiTextForSid = useCallback((sid: number) => {
     // 记录当前已见的最大 requestId：下一轮请求的 id 必然更大，
     // 旧请求的迟到 token 因此不会再覆盖空白的新一轮。
     let latest = 0;
@@ -1531,35 +1482,22 @@ export default function App() {
         !e.altKey &&
         e.key.toLowerCase() === "f"
       ) {
-        const targetEl = e.target as HTMLElement | null;
-        if (targetEl?.closest("[data-file-panel='true']")) {
-          e.preventDefault();
+        const route = resolveCtrlFRoute(e.target, {
+          view,
+          overlayOpen: paletteOpen || settingsOpen || shortcutsOpen,
+          activeSid: activeSidRef.current,
+          activeSession:
+            sessionsRef.current.find((s) => s.sid === activeSidRef.current) ?? null,
+        });
+        if (route === "passthrough") return;
+        e.preventDefault();
+        if (route === "file-search") {
           e.stopPropagation();
           window.dispatchEvent(new CustomEvent("jsh:file-search"));
-          return;
-        }
-        const terminal = isTerminalLikeTarget(e.target);
-        if (!terminal) {
-          e.preventDefault();
-          if (
-            !paletteOpen &&
-            !settingsOpen &&
-            !shortcutsOpen &&
-            view === "workspace" &&
-            activeSidRef.current != null
-          ) {
-            const curSess = sessionsRef.current.find((s) => s.sid === activeSidRef.current);
-            const pureFileSess =
-              curSess &&
-              (curSess.proto === "FTP" || (curSess.proto === "SMB" && !curSess.smbWmi));
-            if (pureFileSess) {
-              window.dispatchEvent(new CustomEvent("jsh:file-search"));
-            } else {
-              window.dispatchEvent(
-                new CustomEvent("jsh:term-search", { detail: { sid: activeSidRef.current } }),
-              );
-            }
-          }
+        } else if (route === "term-search") {
+          window.dispatchEvent(
+            new CustomEvent("jsh:term-search", { detail: { sid: activeSidRef.current } }),
+          );
         }
         return;
       }
@@ -1862,6 +1800,9 @@ export default function App() {
           sftpKind={sftpKinds[activeSid ?? -1] ?? 0}
           fileEntries={fileEntries[activeSid ?? -1] ?? []}
           fileStatus={fileStatus}
+          cwdBySid={cwdBySid}
+          sftpKinds={sftpKinds}
+          fileEntriesBySid={fileEntries}
           transferText={transferText}
           transferTasks={Array.from(transferTasks.values())}
           onTransferAction={handleTransferAction}
@@ -1885,10 +1826,8 @@ export default function App() {
               })
               .catch(() => {});
           }}
-          onAiTextReset={clearActiveAiText}
-          onAiStarted={() => {
-            const sid = activeSidRef.current;
-            if (sid == null) return;
+          onAiTextReset={clearAiTextForSid}
+          onAiStarted={(sid) => {
             setAiBusy((cur) => (cur[sid] ? cur : { ...cur, [sid]: true }));
           }}
           onOpenSettings={() => openSettings("appearance")}

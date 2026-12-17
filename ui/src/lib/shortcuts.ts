@@ -53,6 +53,53 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   return !!el.closest("input, textarea, select, [contenteditable='true']");
 }
 
+export type CtrlFRoute = "passthrough" | "file-search" | "term-search" | "suppress";
+
+export interface CtrlFRouteOptions {
+  view: "connections" | "workspace";
+  /** 命令面板 / 设置 / 快捷键总览打开时只屏蔽原生查找，不派发内置搜索。 */
+  overlayOpen?: boolean;
+  activeSid?: number | null;
+  activeSession?: { proto?: string; smbWmi?: boolean } | null;
+}
+
+export function isModalOrEditorTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el || typeof el.closest !== "function") return false;
+  return !!el.closest(
+    "[data-file-editor='true'], [data-modal='true'], [role='dialog'], [aria-modal='true']",
+  );
+}
+
+/**
+ * Ctrl+F 全局捕获路由：编辑器/模态内放行给 FileEditor 自己处理；
+ * 文件面板 → 文件查找；终端/图形画布 → 放行给 xterm/画布；其余工作区按协议路由。
+ */
+export function resolveCtrlFRoute(
+  target: EventTarget | null,
+  opts: CtrlFRouteOptions,
+): CtrlFRoute {
+  const el = target as HTMLElement | null;
+  const closest = (selector: string) =>
+    !!el && typeof el.closest === "function" && !!el.closest(selector);
+  // 内置文件编辑器自己处理 Ctrl+F（查找面板），全局捕获必须放行。
+  if (closest("[data-file-editor='true']")) return "passthrough";
+  // 其它模态框内只屏蔽 WebView 原生查找，不把事件路由到被遮挡的工作区。
+  if (closest("[data-modal='true'], [role='dialog'], [aria-modal='true']")) {
+    return "suppress";
+  }
+  if (closest("[data-file-panel='true']")) {
+    return "file-search";
+  }
+  if (isTerminalLikeTarget(target)) return "passthrough";
+  if (opts.overlayOpen || opts.view !== "workspace" || opts.activeSid == null) {
+    return "suppress";
+  }
+  const sess = opts.activeSession;
+  const pureFile = !!sess && (sess.proto === "FTP" || (sess.proto === "SMB" && !sess.smbWmi));
+  return pureFile ? "file-search" : "term-search";
+}
+
 export type EditableShortcutId =
   | "command-palette"
   | "quit-app"
@@ -64,6 +111,173 @@ export type EditableShortcutId =
 
 const CUSTOM_SHORTCUTS_KEY = "jsh.shortcuts.custom.v1";
 
+export const EDITABLE_SHORTCUT_IDS: EditableShortcutId[] = [
+  "command-palette",
+  "quit-app",
+  "shortcuts-help",
+  "new-terminal",
+  "close-tab",
+  "undo-close",
+  "split-pane",
+];
+
+export const SHORTCUT_ACTION_LABELS: Record<EditableShortcutId, string> = {
+  "command-palette": "打开命令面板",
+  "quit-app": "退出应用",
+  "shortcuts-help": "快捷键总览",
+  "new-terminal": "新建本地终端",
+  "close-tab": "关闭当前标签",
+  "undo-close": "撤销关闭标签",
+  "split-pane": "水平拆分当前窗格",
+};
+
+const DEFAULT_EDITABLE_COMBOS: Record<EditableShortcutId, string[]> = {
+  "command-palette": ["Ctrl+K", "Ctrl+Shift+K"],
+  "quit-app": ["Ctrl+Shift+Q"],
+  "shortcuts-help": ["Ctrl+Shift+/"],
+  "new-terminal": ["Ctrl+T"],
+  "close-tab": ["Ctrl+W", "Ctrl+Shift+W"],
+  "undo-close": ["Ctrl+Shift+T"],
+  "split-pane": ["Ctrl+Shift+D"],
+};
+
+const FIXED_SHORTCUT_COMBOS: { combo: string; label: string }[] = [
+  { combo: "Ctrl+Tab", label: "下一个标签" },
+  { combo: "Ctrl+Shift+Tab", label: "上一个标签" },
+  ...Array.from({ length: 9 }, (_, i) => ({
+    combo: `Ctrl+${i + 1}`,
+    label: `跳到第 ${i + 1} 个标签`,
+  })),
+  { combo: "Alt+ArrowLeft", label: "窗格焦点向左移动" },
+  { combo: "Alt+ArrowRight", label: "窗格焦点向右移动" },
+  { combo: "Alt+ArrowUp", label: "窗格焦点向上移动" },
+  { combo: "Alt+ArrowDown", label: "窗格焦点向下移动" },
+  { combo: "Ctrl+F", label: "终端内搜索" },
+  { combo: "Alt+F4", label: "退出应用（系统窗口关闭）" },
+];
+
+/** 把组合键文本规范化为统一修饰键顺序 / 大小写，便于冲突比较。 */
+export function normalizeShortcutCombo(combo: string): string {
+  let rest = combo.trim();
+  const mods: string[] = [];
+  const prefixes: [string, string][] = [
+    ["control", "Ctrl"],
+    ["ctrl", "Ctrl"],
+    ["shift", "Shift"],
+    ["alt", "Alt"],
+    ["meta", "Meta"],
+    ["cmd", "Meta"],
+    ["command", "Meta"],
+  ];
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [prefix, label] of prefixes) {
+      if (rest.toLowerCase().startsWith(`${prefix}+`)) {
+        if (!mods.includes(label)) mods.push(label);
+        rest = rest.slice(prefix.length + 1);
+        changed = true;
+        break;
+      }
+    }
+  }
+  const ordered = ["Ctrl", "Shift", "Alt", "Meta"].filter((m) => mods.includes(m));
+  let key = rest;
+  if (key.length === 1) key = key.toUpperCase();
+  return [...ordered, key].join("+");
+}
+
+export function sameShortcutCombo(a: string, b: string): boolean {
+  const na = normalizeShortcutCombo(a).toLowerCase();
+  const nb = normalizeShortcutCombo(b).toLowerCase();
+  return !!na && na === nb;
+}
+
+export type ShortcutConflictSource = "builtin" | "custom" | "fixed";
+
+export interface ShortcutConflict {
+  source: ShortcutConflictSource;
+  /** 冲突的内置/自定义动作（fixed 类型无对应可编辑 action）。 */
+  actionId?: EditableShortcutId;
+  label: string;
+  combo: string;
+}
+
+/**
+ * 检查把 actionId 绑定为 combo 是否与其它内置快捷键或其它动作的自定义快捷键冲突。
+ * 同一动作自身的默认键/已有自定义键不算冲突（允许显式覆盖）。
+ */
+export function findShortcutConflict(
+  actionId: EditableShortcutId,
+  combo: string,
+  custom: Partial<Record<EditableShortcutId, string>>,
+): ShortcutConflict | null {
+  const normalized = normalizeShortcutCombo(combo);
+  if (!normalized) return null;
+  for (const id of EDITABLE_SHORTCUT_IDS) {
+    if (id === actionId) continue;
+    const bound = custom[id];
+    if (bound && sameShortcutCombo(bound, normalized)) {
+      return {
+        source: "custom",
+        actionId: id,
+        label: SHORTCUT_ACTION_LABELS[id],
+        combo: normalizeShortcutCombo(bound),
+      };
+    }
+  }
+  for (const id of EDITABLE_SHORTCUT_IDS) {
+    if (id === actionId) continue;
+    if (DEFAULT_EDITABLE_COMBOS[id].some((c) => sameShortcutCombo(c, normalized))) {
+      return {
+        source: "builtin",
+        actionId: id,
+        label: SHORTCUT_ACTION_LABELS[id],
+        combo: normalized,
+      };
+    }
+  }
+  const fixed = FIXED_SHORTCUT_COMBOS.find((f) =>
+    sameShortcutCombo(f.combo, normalized),
+  );
+  if (fixed) {
+    return {
+      source: "fixed",
+      label: fixed.label,
+      combo: normalized,
+    };
+  }
+  return null;
+}
+
+export function shortcutConflictMessage(conflict: ShortcutConflict): string {
+  if (conflict.source === "custom") {
+    return `快捷键 ${conflict.combo} 已被「${conflict.label}」自定义占用`;
+  }
+  if (conflict.source === "builtin") {
+    return `快捷键 ${conflict.combo} 与「${conflict.label}」内置快捷键冲突`;
+  }
+  return `快捷键 ${conflict.combo} 与${conflict.label}冲突`;
+}
+
+/** 清洗持久化的自定义快捷键：丢弃非法 action、冲突内置键或重复绑定。 */
+export function sanitizeCustomShortcuts(
+  map: unknown,
+): Partial<Record<EditableShortcutId, string>> {
+  if (!map || typeof map !== "object") return {};
+  const source = map as Record<string, unknown>;
+  const out: Partial<Record<EditableShortcutId, string>> = {};
+  for (const id of EDITABLE_SHORTCUT_IDS) {
+    const raw = source[id];
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const combo = normalizeShortcutCombo(raw);
+    if (!combo) continue;
+    if (findShortcutConflict(id, combo, out)) continue;
+    out[id] = combo;
+  }
+  return out;
+}
+
 /** 读取用户自定义的快捷键映射（actionId → "Ctrl+Shift+X"）。 */
 export function loadCustomShortcuts(): Partial<Record<EditableShortcutId, string>> {
   if (typeof window === "undefined") return {};
@@ -71,7 +285,7 @@ export function loadCustomShortcuts(): Partial<Record<EditableShortcutId, string
     const raw = window.localStorage.getItem(CUSTOM_SHORTCUTS_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : {};
+    return sanitizeCustomShortcuts(parsed);
   } catch {
     return {};
   }
@@ -82,7 +296,10 @@ export function saveCustomShortcuts(
 ): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(CUSTOM_SHORTCUTS_KEY, JSON.stringify(map));
+    window.localStorage.setItem(
+      CUSTOM_SHORTCUTS_KEY,
+      JSON.stringify(sanitizeCustomShortcuts(map)),
+    );
   } catch {
     // 忽略存储配额错误
   }

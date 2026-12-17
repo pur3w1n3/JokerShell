@@ -1,6 +1,7 @@
 import { useRef, useState, type KeyboardEvent } from "react";
 import { AlertTriangle, ShieldCheck } from "lucide-react";
 import { api } from "../lib/bridge";
+import { isImeComposing } from "../lib/ime";
 import Mascot from "../lib/mascot";
 
 type Toast = (kind: "error" | "info", text: string) => void;
@@ -124,7 +125,7 @@ export default function VaultSetupDialog({
               value={pass}
               onChange={(e) => setPass(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void submit();
+                if (e.key === "Enter" && !isImeComposing(e)) void submit();
               }}
             />
           </label>
@@ -140,7 +141,7 @@ export default function VaultSetupDialog({
               value={confirm}
               onChange={(e) => setConfirm(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void submit();
+                if (e.key === "Enter" && !isImeComposing(e)) void submit();
               }}
             />
           </label>

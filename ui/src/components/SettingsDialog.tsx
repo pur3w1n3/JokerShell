@@ -53,12 +53,15 @@ import {
 } from "../lib/termThemes";
 import {
   SHORTCUT_CATALOG,
+  findShortcutConflict,
   formatKeyCombo,
   loadCustomShortcuts,
   resetCustomShortcuts,
   saveCustomShortcuts,
+  shortcutConflictMessage,
   type EditableShortcutId,
 } from "../lib/shortcuts";
+import { isImeComposing } from "../lib/ime";
 import { applyUiScale, clampUiScale } from "../lib/uiScale";
 import { applyUiFontSize, clampUiFontSize } from "../lib/uiFont";
 import {
@@ -75,7 +78,12 @@ import {
   isLightBackground,
   accentForBackground,
 } from "../lib/backgrounds";
-import { settingsEqual, shouldAdoptExternalSettings } from "../lib/settingsSync";
+import {
+  mcpHttpFormFromSettings,
+  mcpHttpSettingsFromForm,
+  settingsEqual,
+  shouldAdoptExternalSettings,
+} from "../lib/settingsSync";
 import Mascot from "../lib/mascot";
 import { UpdatePanel } from "./UpdatePanel";
 import { BrandIcon } from "../lib/brandIcon";
@@ -800,13 +808,13 @@ export default function SettingsDialog({
     uiDensity,
     mcpAllowedTags,
     mcpAllowedHosts,
-    mcpHttp: {
+    mcpHttp: mcpHttpSettingsFromForm({
       enabled: mcpHttpEnabled,
-      host: mcpHttpHost.trim() || "127.0.0.1",
-      port: Math.min(65535, Math.max(1024, Number(mcpHttpPort) || 18923)),
+      host: mcpHttpHost,
+      port: mcpHttpPort,
       grantLevel: allowLevel,
       allowLocalFs: mcpHttpAllowLocalFs,
-    },
+    }),
   });
 
   const providerType: AiProviderType =
@@ -1075,6 +1083,14 @@ export default function SettingsDialog({
     setUiDensity(normalizeUiDensity(next.uiDensity));
     setMcpAllowedTags(next.mcpAllowedTags ?? []);
     setMcpAllowedHosts(next.mcpAllowedHosts ?? []);
+    // MCP HTTP 表单的 5 个状态必须一起同步，否则外部更新后 currentSettings()
+    // 与基线不一致，会误报未保存并反向覆盖另一窗口保存的配置。
+    const http = mcpHttpFormFromSettings(next);
+    setMcpHttpEnabled(http.enabled);
+    setMcpHttpHost(http.host);
+    setMcpHttpPort(http.port);
+    setAllowLevel(http.grantLevel);
+    setMcpHttpAllowLocalFs(http.allowLocalFs);
     if (next.graphics) {
       const g = next.graphics;
       setGraphics((cur) => ({
@@ -1229,6 +1245,11 @@ export default function SettingsDialog({
         }
         const combo = formatKeyCombo(e);
         if (combo) {
+          const conflict = findShortcutConflict(recordingShortcut, combo, customShortcuts);
+          if (conflict) {
+            onToast("error", shortcutConflictMessage(conflict));
+            return;
+          }
           const next = { ...customShortcuts, [recordingShortcut]: combo };
           setCustomShortcuts(next);
           saveCustomShortcuts(next);
@@ -2656,7 +2677,7 @@ export default function SettingsDialog({
                             value={mcpRevealPass}
                             onChange={(e) => setMcpRevealPass(e.target.value)}
                             onKeyDown={(e) => {
-                              if (e.key === "Enter" && mcpRevealPass) void revealMcpToken();
+                              if (e.key === "Enter" && !isImeComposing(e) && mcpRevealPass) void revealMcpToken();
                             }}
                             placeholder="请输入主口令…"
                             className={`${inputCls} h-7 min-w-0 flex-1`}
@@ -2823,7 +2844,7 @@ export default function SettingsDialog({
                             value={mcpHostInput}
                             onChange={(e) => setMcpHostInput(e.target.value)}
                             onKeyDown={(e) => {
-                              if (e.key === "Enter") {
+                              if (e.key === "Enter" && !isImeComposing(e)) {
                                 e.preventDefault();
                                 addMcpHostsFromInput();
                               }
@@ -4238,7 +4259,7 @@ export default function SettingsDialog({
                         value={vaultPass}
                         onChange={(e) => setVaultPass(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter" && vaultPass) {
+                          if (e.key === "Enter" && !isImeComposing(e) && vaultPass) {
                             void runVault(
                               () => api.vaultUnlock(vaultPass),
                               "主口令校验通过，凭证按需解密已恢复",

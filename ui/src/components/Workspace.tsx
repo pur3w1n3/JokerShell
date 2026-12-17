@@ -93,6 +93,8 @@ import {
   fromPaneTemplate,
   loadPaneTemplate,
   savePaneTemplate,
+  resolveLeafTabState,
+  resolveLeafFileContext,
   type PaneNode,
   type PaneDirection,
 } from "./SplitView";
@@ -155,6 +157,28 @@ import {
   type TransferAction,
   type TransferTaskView,
 } from "../lib/transfer";
+import { isImeComposing } from "../lib/ime";
+import {
+  beginDirLoad,
+  clearedFilePanelTransientState,
+  isCurrentDirLoad,
+  isFilePanelTargetCurrent,
+} from "../lib/filePanel";
+import {
+  completeVncPaste,
+  handleVncPasteKeyUp,
+  startVncPaste,
+  type VncPastePending,
+} from "../lib/vncPaste";
+import {
+  aiDraftFor,
+  appendAiImages,
+  beginAiSend,
+  finishAiSend,
+  patchAiDraft,
+  type AiDraftMap,
+  type AiDraftState,
+} from "../lib/aiDrafts";
 
 export type RightPanel = "monitor" | "ai" | "forward" | "transfers";
 
@@ -187,6 +211,10 @@ interface WorkspaceProps {
   sftpKind: number;
   fileEntries: FileItem[];
   fileStatus: string;
+  /** 按会话索引的文件面板数据：分屏文件叶子不能复用活动会话的数据。 */
+  cwdBySid?: Record<number, string>;
+  sftpKinds?: Record<number, number>;
+  fileEntriesBySid?: Record<number, FileItem[]>;
   transferText: string;
   /** 统一传输中心任务（含历史），由 App 的事件流维护。 */
   transferTasks: TransferTaskView[];
@@ -198,12 +226,12 @@ interface WorkspaceProps {
   aiItems: AiTimelineItem[];
   /** 当前会话是否有在途 AI 请求（显示停止按钮）。 */
   aiBusy: boolean;
-  /** 有新的 AI 请求入队：立即置忙碌，慢请求也能被停止。 */
-  onAiStarted?: () => void;
+  /** 有新的 AI 请求入队：立即置忙碌，慢请求也能被停止（按发起会话 sid）。 */
+  onAiStarted?: (sid: number) => void;
   authReport: string;
   terminalSettings: AppSettings["terminal"];
   onSilenceMultilinePaste?: () => void;
-  onAiTextReset: () => void;
+  onAiTextReset: (sid: number) => void;
   onOpenSettings: () => void;
   onBackToConnections: () => void;
   /** 会话级错误（重连失败等）：在标签与会话头部内联展示。 */
@@ -248,6 +276,9 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
     sftpKind,
     fileEntries,
     fileStatus,
+    cwdBySid,
+    sftpKinds,
+    fileEntriesBySid,
     transferText,
     transferTasks,
     onTransferAction,
@@ -372,6 +403,14 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
   const [activePanes, setActivePanes] = useState<Record<number, string | null>>({});
   const [filePaths, setFilePaths] = useState<Record<number, string>>({});
   const [fileViews, setFileViews] = useState<Record<number, "flat" | "tree">>({});
+  // AI 草稿 / 图片 / sending 按 sid 隔离，切换标签或异步完成都不会串台。
+  const [aiDrafts, setAiDrafts] = useState<AiDraftMap>({});
+  const updateAiDraft = useCallback(
+    (sid: number, updater: (draft: AiDraftState) => AiDraftState) => {
+      setAiDrafts((cur) => patchAiDraft(cur, sid, updater));
+    },
+    [],
+  );
   // 等待输入：只由终端 OSC 133 prompt 标记（133;B）驱动，没有信号不臆测。
   const [waitingInput, setWaitingInput] = useState<Record<number, boolean>>({});
   const onPromptState = useCallback((sid: number, waiting: boolean) => {
@@ -739,7 +778,11 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
     [activeSid],
   );
 
-  const renderLeaf = (sid: number | null, paneId: string) => {
+  const renderLeaf = (
+    sid: number | null,
+    paneId: string,
+    ownerTabSid: number,
+  ) => {
     if (sid == null) return null;
     // 每个窗格只挂载自己映射的会话：所有标签的窗格树都常驻（见下方渲染），
     // 隐藏标签里的终端实例因此不会因切标签被卸载，缓冲/回滚得以保留。
@@ -751,21 +794,34 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
           const isFtp = s.proto === "FTP";
           const isSmbFileOnlyLeaf = s.proto === "SMB" && !s.smbWmi;
           const isFileOnlyLeaf = isFtp || isSmbFileOnlyLeaf;
-          const isActive = s.sid === sid;
-          // 标签是否当前可见：同一标签内的所有分屏窗格都应显示，
-          // 只有 activePaneId 那个获得焦点。
-          const tabVisible = s.sid === activeSid;
+          // 可见/焦点由叶子所属标签决定，而不是叶子映射会话的 sid。
+          const { tabVisible, active } = resolveLeafTabState(
+            ownerTabSid,
+            activeSid,
+            paneId,
+            activePaneId,
+          );
+          const leafFile = resolveLeafFileContext(s.sid, {
+            activeSid,
+            cwd,
+            sftpKind,
+            fileEntries,
+            cwdBySid,
+            sftpKinds,
+            fileEntriesBySid,
+          });
+          const leafPath = filePaths[s.sid] ?? "";
+          const leafView = fileViews[s.sid] ?? "tree";
           return (
             <div
               key={s.sid}
               className="flex min-h-0 flex-1 flex-col"
-              style={{ display: isActive ? "flex" : "none" }}
             >
               {gfx ? (
                 <GraphicsView
                   sid={s.sid}
                   proto={s.proto}
-                  active={tabVisible && paneId === activePaneId}
+                  active={active}
                   onToast={onToast}
                   detached={detached}
                 />
@@ -774,16 +830,22 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                   <div className="flex min-h-0 w-full max-w-5xl flex-1 flex-col overflow-hidden rounded-xl border border-line/80 bg-panel/60 shadow-sm">
                     <FilePanel
                       sid={s.sid}
-                      cwd={cwd}
-                      sftpKind={sftpKind}
-                      entries={fileEntries}
+                      cwd={leafFile.cwd}
+                      sftpKind={leafFile.sftpKind}
+                      entries={leafFile.fileEntries}
                       status={fileStatus}
-                      path={filePaths[s.sid] ?? ""}
+                      path={leafPath}
                       onPathChange={(next) =>
-                        setFilePaths((cur) => ({ ...cur, [s.sid]: next }))
+                        setFilePaths((cur) =>
+                          cur[s.sid] === next ? cur : { ...cur, [s.sid]: next },
+                        )
                       }
-                      fileView={fileView}
-                      onFileViewChange={setActiveFileView}
+                      fileView={leafView}
+                      onFileViewChange={(view) =>
+                        setFileViews((cur) =>
+                          cur[s.sid] === view ? cur : { ...cur, [s.sid]: view },
+                        )
+                      }
                       onToast={onToast}
                       onRemoteDownload={handleRemoteDrop}
                       mode={isFtp ? "ftp" : "smb"}
@@ -796,7 +858,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                 <TerminalView
                   sid={s.sid}
                   visible={tabVisible}
-                  active={tabVisible && paneId === activePaneId}
+                  active={active}
                   proto={s.proto}
                   fontSize={terminalSettings.fontSize}
                   scrollback={terminalSettings.scrollback}
@@ -1544,7 +1606,9 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                           }))
                         }
                         onAssignSession={assignSession}
-                        renderLeaf={renderLeaf}
+                        renderLeaf={(leafSid, paneId) =>
+                          renderLeaf(leafSid, paneId, s.sid)
+                        }
                       />
                     </div>
                   );
@@ -1595,6 +1659,8 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                   onAiStarted={onAiStarted}
                   onReset={onAiTextReset}
                   sid={activeSid}
+                  draft={aiDraftFor(aiDrafts, activeSid)}
+                  updateDraft={updateAiDraft}
                   onToast={onToast}
                   tone={themeLight ? "light" : "dark"}
                 />
@@ -2500,7 +2566,7 @@ function TerminalView({
             placeholder="搜索终端内容…"
             onChange={(e) => setSearchText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && searchText) {
+              if (e.key === "Enter" && !isImeComposing(e) && searchText) {
                 e.shiftKey
                   ? searchRef.current?.findPrevious(searchText)
                   : searchRef.current?.findNext(searchText);
@@ -2892,6 +2958,9 @@ function GraphicsView({
 
   // Ctrl+V 异步同步期间的按键状态：防止用户松手过快导致 KeyUp 先于 KeyDown 到达远端。
   const pendingPasteRef = useRef<{ vReleased: boolean; ctrlReleased: boolean } | null>(null);
+  // VNC Ctrl+V 同样需要异步等待本机剪贴板，使用独立状态机协调 Ctrl/V 配对。
+  const pendingVncPasteRef = useRef<VncPastePending | null>(null);
+  const suppressVKeyUpRef = useRef(false);
 
   // 远端 → 本机最近收到的文件/目录（用于右上角原生拖出按钮与窗口外拖自动接续）。
   const [remoteReceivedFiles, setRemoteReceivedFiles] = useState<{
@@ -3097,12 +3166,26 @@ function GraphicsView({
   );
 
   const releaseModifiers = useCallback(() => {
+    // 失焦/切换焦点时取消未完成的 VNC 粘贴：远端未收到 V，Ctrl 由下方统一释放。
+    pendingVncPasteRef.current = null;
+    suppressVKeyUpRef.current = false;
     for (const physical of Array.from(downMods.current)) {
       const c = MOD_CODES[physical];
       if (c) sendKey(isVnc ? c.vnc : c.rdp, false, 0, !isVnc && !!c.extended);
     }
     downMods.current.clear();
   }, [isVnc, sendKey]);
+
+  /** 只释放 VNC Ctrl 修饰键（异步粘贴完成时补发配对 Ctrl KeyUp）。 */
+  const releaseControlModifiers = useCallback(() => {
+    for (const physical of Array.from(downMods.current)) {
+      const c = MOD_CODES[physical];
+      if (c && c.vnc === 0xffe3) {
+        sendKey(c.vnc, false, 0, false);
+        downMods.current.delete(physical);
+      }
+    }
+  }, [sendKey]);
 
   /** 统一的帧落屏：旧 JSON 与二进制 Channel 两条路径共用一套上屏与诊断。 */
   const drawFrame = useCallback(
@@ -3487,13 +3570,30 @@ function GraphicsView({
     const isVncPaste =
       isVnc && (e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "v" || e.key === "V");
     if (isVncPaste) {
+      // 重复按键在等待期间忽略；Ctrl 已由 syncModifiers 发送 KeyDown。
+      const started = startVncPaste(pendingVncPasteRef.current);
+      if (!started.started) return;
+      const pasteState = started.pending;
+      pendingVncPasteRef.current = pasteState;
       void readLocalClipboardText()
         .then((text) => {
+          if (pendingVncPasteRef.current !== pasteState) return;
           if (text) send({ Clipboard: text });
         })
         .catch(() => {})
         .finally(() => {
-          if (code != null) sendKey(code, true, mask, false);
+          if (pendingVncPasteRef.current !== pasteState) return;
+          pendingVncPasteRef.current = null;
+          if (code == null) {
+            if (pasteState.ctrlReleased) releaseControlModifiers();
+            return;
+          }
+          const done = completeVncPaste(pasteState, code, mask);
+          for (const ev of done.events) {
+            sendKey(ev.code, ev.down, ev.modifiers, false);
+          }
+          if (done.releaseCtrl) releaseControlModifiers();
+          if (done.suppressVKeyUp) suppressVKeyUpRef.current = true;
         });
       return;
     }
@@ -3504,6 +3604,18 @@ function GraphicsView({
 
   const onKeyUp = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     e.preventDefault();
+    if (suppressVKeyUpRef.current && (e.key === "v" || e.key === "V")) {
+      suppressVKeyUpRef.current = false;
+      return;
+    }
+    const pendingVnc = pendingVncPasteRef.current;
+    if (pendingVnc) {
+      const decision = handleVncPasteKeyUp(pendingVnc, e.key, e.code);
+      if (decision.swallow) {
+        pendingVncPasteRef.current = decision.pending;
+        return;
+      }
+    }
     const pending = pendingPasteRef.current;
     if (pending) {
       if (e.key === "v" || e.key === "V") {
@@ -3855,6 +3967,13 @@ function FilePanel({
   const isSmb = mode === "smb";
   // SUDO 提权只对 SSH+SFTP 会话有意义；LOCAL / FTP / SMB 不显示 sudo 入口。
   const isSftp = mode === "sftp";
+  // 异步回调/确认操作校验当前 sid：切换会话后旧弹框不能拿新 sid 作用旧路径。
+  const sidRef = useRef(sid);
+  sidRef.current = sid;
+  const onPathChangeRef = useRef(onPathChange);
+  onPathChangeRef.current = onPathChange;
+  const dirLoadSeqRef = useRef(0);
+  const dirLoadRef = useRef<ReturnType<typeof beginDirLoad> | null>(null);
   // 行内进度：按文件名匹配当前任务（仅提示，完整信息在右侧传输面板）。
   const activeTaskFor = (name: string) =>
     transferTasks.find(
@@ -3870,6 +3989,7 @@ function FilePanel({
   const [editor, setEditor] = useState<EditorTarget | null>(null);
   const [notice, setNotice] = useState("");
   const [ctx, setCtx] = useState<{
+    sid: number;
     x: number;
     y: number;
     entry?: FileItem;
@@ -3883,11 +4003,14 @@ function FilePanel({
   const [mkdirName, setMkdirName] = useState("");
   // 打开弹框时立即捕获目标目录：右键菜单关闭后 ctx 会被清空。
   const [mkdirDir, setMkdirDir] = useState("");
+  const [mkdirSid, setMkdirSid] = useState(sid);
   const [newFileOpen, setNewFileOpen] = useState(false);
   const [newFileName, setNewFileName] = useState("");
   const [newFileDir, setNewFileDir] = useState("");
+  const [newFileSid, setNewFileSid] = useState(sid);
   const [newFileError, setNewFileError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<{
+    sid: number;
     path: string;
     name: string;
     isDir: boolean;
@@ -3909,7 +4032,11 @@ function FilePanel({
   // SFTP sudo 提权密码弹框（结果由 sftp:state 事件更新胶囊 / 状态栏）。
   const [sudoOpen, setSudoOpen] = useState(false);
   // 文件重命名弹框（替代原生 window.prompt）。
-  const [renameEntry, setRenameEntry] = useState<{ from: string; oldName: string } | null>(null);
+  const [renameEntry, setRenameEntry] = useState<{
+    sid: number;
+    from: string;
+    oldName: string;
+  } | null>(null);
   // 拖拽视觉反馈：容器高亮 + 正在拖出的行。
   const [dropActive, setDropActive] = useState(false);
   const [dragName, setDragName] = useState<string | null>(null);
@@ -4079,15 +4206,20 @@ function FilePanel({
   const withName = (full: string, name: string) => replaceEntryName(full, name);
 
   const loadLocal = useCallback(async (dir: string) => {
+    const req = beginDirLoad(dirLoadSeqRef.current, sid, mode, dir);
+    dirLoadSeqRef.current = req.seq;
+    dirLoadRef.current = req;
     try {
       const items = dir === DRIVES_PATH
         ? await api.listLocalDrives()
         : await api.readLocalDir(dir);
+      if (!isCurrentDirLoad(req, dirLoadRef.current)) return;
       setLocalEntries(items);
     } catch {
+      if (!isCurrentDirLoad(req, dirLoadRef.current)) return;
       setLocalEntries([]);
     }
-  }, []);
+  }, [sid, mode]);
 
   // 单次提示共用一个 timer：连续提示不能让旧的 timeout 提前清空新提示；
   // 卸载时也要清除，避免对已卸载组件 setState。
@@ -4136,14 +4268,20 @@ function FilePanel({
   );
 
   const submitMkdir = () => {
+    if (!isFilePanelTargetCurrent(mkdirSid, sid)) {
+      setMkdirOpen(false);
+      return;
+    }
     const name = mkdirName.trim();
     const invalid = validateEntryName(name);
     if (invalid) {
       showNotice(invalid);
       return;
     }
+    const opSid = sid;
     void runBusy("新建目录", async () => {
       await doMkdir(joinPath(mkdirDir, name));
+      if (sidRef.current !== opSid) return;
       setMkdirOpen(false);
       refresh();
     });
@@ -4152,12 +4290,17 @@ function FilePanel({
   /** 新建空文件：SFTP/SMB 走 write_remote_file，FTP 走 ftp_write_file，本地走 write_local_file。 */
   const submitNewFile = async () => {
     if (busyRef.current) return;
+    if (!isFilePanelTargetCurrent(newFileSid, sid)) {
+      setNewFileOpen(false);
+      return;
+    }
     const name = newFileName.trim();
     const invalid = validateEntryName(name);
     if (invalid) {
       setNewFileError(invalid);
       return;
     }
+    const opSid = sid;
     const target = joinPath(newFileDir, name);
     busyRef.current = true;
     setBusy(true);
@@ -4166,10 +4309,12 @@ function FilePanel({
       if (isLocal) await api.writeLocalFile(target, "");
       else if (isFtp) await api.ftpWriteFile(sid, target, "");
       else await api.writeRemoteFile(sid, target, "");
+      if (sidRef.current !== opSid) return;
       setNewFileOpen(false);
       refresh();
       onToast("info", `已新建文件：${name}`);
     } catch (e) {
+      if (sidRef.current !== opSid) return;
       setNewFileError(String(e));
       onToast("error", `新建文件失败：${String(e)}`);
     } finally {
@@ -4180,20 +4325,27 @@ function FilePanel({
 
   /** 删除确认后的真实动作；目录在 SFTP/FTP 后端递归删除。 */
   const submitDelete = async () => {
-    if (!deleteTarget || busyRef.current) return;
+    const target = deleteTarget;
+    if (!target || !isFilePanelTargetCurrent(target.sid, sid) || busyRef.current) {
+      if (target && !isFilePanelTargetCurrent(target.sid, sid)) setDeleteTarget(null);
+      return;
+    }
+    const opSid = sid;
     busyRef.current = true;
     setBusy(true);
     setDeleteError("");
     try {
-      const result = await doRemove(deleteTarget.path, deleteTarget.isDir);
+      const result = await doRemove(target.path, target.isDir);
+      if (sidRef.current !== opSid) return;
       setDeleteTarget(null);
       refresh();
       const detail =
         result && typeof result === "object" && "files" in result
           ? `（${result.files} 个文件 / ${result.directories} 个目录）`
           : "";
-      onToast("info", `已删除：${deleteTarget.name}${detail}`);
+      onToast("info", `已删除：${target.name}${detail}`);
     } catch (e) {
+      if (sidRef.current !== opSid) return;
       setDeleteError(String(e));
       onToast("error", `删除失败：${String(e)}`);
     } finally {
@@ -4204,31 +4356,77 @@ function FilePanel({
 
   // FTP：命令直接返回列目录结果，并回写真实当前目录。
   const loadFtp = useCallback(async (dir: string) => {
+    const req = beginDirLoad(dirLoadSeqRef.current, sid, mode, dir);
+    dirLoadSeqRef.current = req.seq;
+    dirLoadRef.current = req;
     try {
       const listing = await api.ftpListDir(sid, dir);
+      if (!isCurrentDirLoad(req, dirLoadRef.current)) return;
       setFtpEntries(
         listing.entries.map((e) => ({ name: e.name, isDir: e.isDir, size: e.size })),
       );
-      onPathChange(listing.cwd);
+      onPathChangeRef.current(listing.cwd);
     } catch (e) {
+      if (!isCurrentDirLoad(req, dirLoadRef.current)) return;
       setFtpEntries([]);
       showNotice(`FTP 列目录失败：${String(e)}`);
     }
-  }, [sid, onPathChange, showNotice]);
+  }, [sid, mode, showNotice]);
 
   // SMB：与 FTP 相同，命令直接返回共享内条目；路径始终是共享根相对路径。
   const loadSmb = useCallback(async (dir: string) => {
+    const req = beginDirLoad(dirLoadSeqRef.current, sid, mode, dir);
+    dirLoadSeqRef.current = req.seq;
+    dirLoadRef.current = req;
     try {
       const listing = await api.smbListDir(sid, dir);
+      if (!isCurrentDirLoad(req, dirLoadRef.current)) return;
       setSmbEntries(
         listing.entries.map((e) => ({ name: e.name, isDir: e.isDir, size: e.size })),
       );
-      onPathChange(listing.path);
+      onPathChangeRef.current(listing.path);
     } catch (e) {
+      if (!isCurrentDirLoad(req, dirLoadRef.current)) return;
       setSmbEntries([]);
       showNotice(`SMB 列目录失败：${String(e)}`);
     }
-  }, [sid, onPathChange, showNotice]);
+  }, [sid, mode, showNotice]);
+
+  // 切换会话 / 文件协议 / 视图时：先递增请求序号使在途响应失效，并清空旧会话
+  // 残留的弹框/菜单/编辑器状态（避免确认操作拿新 sid 作用旧路径）。
+  useEffect(() => {
+    dirLoadSeqRef.current += 1;
+    dirLoadRef.current = null;
+    const reset = clearedFilePanelTransientState();
+    setCtx(reset.ctx);
+    setEditor(reset.editor);
+    setMkdirOpen(reset.mkdirOpen);
+    setMkdirDir(reset.mkdirDir);
+    setMkdirSid(sid);
+    setNewFileOpen(reset.newFileOpen);
+    setNewFileDir(reset.newFileDir);
+    setNewFileError(reset.newFileError);
+    setNewFileSid(sid);
+    setDeleteTarget(reset.deleteTarget);
+    setDeleteError(reset.deleteError);
+    setRenameEntry(reset.renameEntry);
+    setPropsTarget(reset.propsTarget);
+    setSudoOpen(reset.sudoOpen);
+    setRamConfirm(reset.ramConfirm);
+    setDropActive(reset.dropActive);
+    setDragName(reset.dragName);
+    setLocalEntries([]);
+    setFtpEntries([]);
+    setSmbEntries([]);
+    setFilterQuery("");
+    setSelectedFlatName(null);
+    setSelectedTreeItem(null);
+    setPathEditing(false);
+    // 会话 / 模式 / 视图切换时先以面板路径兜底；目录树加载根节点后会立即上报真实 cwd。
+    setTreeTargetDir(path);
+    // path 有意不作为依赖：只在切换上下文时同步，避免平铺导航覆盖树的选中目标。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sid, mode, fileView]);
 
   // 本地：路径变化即加载（含“此电脑”）。sid 也作为依赖：两个本地会话之间
   // 切换时 path 可能同为 DRIVES_PATH，仍需重新列目录填充刚才重置的列表。
@@ -4246,21 +4444,6 @@ function FilePanel({
     // path 有意不作为依赖：导航处理器已经显式发起加载，这里只负责切会话时恢复。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sid, isLocal, isFtp, isSmb, fileView, loadFtp, loadSmb]);
-
-  // 切换会话 / 文件协议时清空列表（路径本身按会话保存在 Workspace，不重置）。
-  useEffect(() => {
-    setLocalEntries([]);
-    setFtpEntries([]);
-    setSmbEntries([]);
-    setFilterQuery("");
-    setSelectedFlatName(null);
-    setSelectedTreeItem(null);
-    setPathEditing(false);
-    // 会话 / 模式 / 视图切换时先以面板路径兜底；目录树加载根节点后会立即上报真实 cwd。
-    setTreeTargetDir(path);
-    // path 有意不作为依赖：只在切换上下文时同步，避免平铺导航覆盖树的选中目标。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sid, mode, fileView]);
 
   // 从目录树切回平铺：远程协议已由上面的 fileView effect 加载，这里仅补充本地视图。
   const prevFileViewRef = useRef(fileView);
@@ -4724,7 +4907,7 @@ function FilePanel({
 
   const menuItems: ContextMenuEntry[] = (() => {
     const items: ContextMenuEntry[] = [];
-    if (!ctx) return items;
+    if (!ctx || ctx.sid !== sid) return items;
     const targetPath = ctx.targetPath;
     const targetDir = ctx.targetIsDir ? ctx.targetPath : ctx.parentDir;
     const entry = ctx.entry;
@@ -4817,6 +5000,7 @@ function FilePanel({
       onClick: () => {
         setMkdirName("");
         setMkdirDir(targetDir);
+        setMkdirSid(sid);
         setMkdirOpen(true);
       },
     });
@@ -4828,6 +5012,7 @@ function FilePanel({
       onClick: () => {
         setNewFileName("");
         setNewFileDir(targetDir);
+        setNewFileSid(sid);
         setNewFileError("");
         setNewFileOpen(true);
       },
@@ -4932,7 +5117,7 @@ function FilePanel({
         icon: <Pencil className="size-3.5" />,
         hint: "F2",
         disabled: busy,
-        onClick: () => setRenameEntry({ from: targetPath, oldName: entry.name }),
+        onClick: () => setRenameEntry({ sid, from: targetPath, oldName: entry.name }),
       });
       const ftpDir = isFtp && entry.isDir;
       items.push({
@@ -4944,6 +5129,7 @@ function FilePanel({
         onClick: () => {
           setDeleteError("");
           setDeleteTarget({
+            sid,
             path: targetPath,
             name: entry.name,
             isDir: entry.isDir,
@@ -5109,11 +5295,12 @@ function FilePanel({
     }
     if (ev.key === "F2" && !busy) {
       ev.preventDefault();
-      setRenameEntry({ from: activeItem.path, oldName: activeItem.name });
+      setRenameEntry({ sid, from: activeItem.path, oldName: activeItem.name });
     } else if (ev.key === "Delete" && !busy) {
       ev.preventDefault();
       setDeleteError("");
       setDeleteTarget({
+        sid,
         path: activeItem.path,
         name: activeItem.name,
         isDir: activeItem.isDir,
@@ -5143,6 +5330,7 @@ function FilePanel({
         if ((ev.target as HTMLElement).closest("[data-file-row], [data-file-tree]")) return;
         ev.preventDefault();
         setCtx({
+          sid,
           x: ev.clientX,
           y: ev.clientY,
           targetPath: path,
@@ -5223,6 +5411,7 @@ function FilePanel({
           onClick={() => {
             setMkdirName("");
             setMkdirDir(toolbarDir());
+            setMkdirSid(sid);
             setMkdirOpen(true);
           }}
         >
@@ -5236,6 +5425,7 @@ function FilePanel({
           onClick={() => {
             setNewFileName("");
             setNewFileDir(toolbarDir());
+            setNewFileSid(sid);
             setNewFileError("");
             setNewFileOpen(true);
           }}
@@ -5435,7 +5625,7 @@ function FilePanel({
                 onChange={(ev) => setPathDraft(ev.target.value)}
                 onBlur={() => setPathEditing(false)}
                 onKeyDown={(ev) => {
-                  if (ev.key === "Enter") {
+                  if (ev.key === "Enter" && !isImeComposing(ev)) {
                     ev.preventDefault();
                     commitEditPath();
                   } else if (ev.key === "Escape") {
@@ -5630,6 +5820,7 @@ function FilePanel({
               ev.stopPropagation();
               setSelectedFlatName(e.name);
               setCtx({
+                sid,
                 x: ev.clientX,
                 y: ev.clientY,
                 entry: e,
@@ -5828,6 +6019,7 @@ function FilePanel({
             const parentDir = node?.parentPath ?? parentPath;
             if (!node) setTreeTargetDir(parentPath);
             setCtx({
+              sid,
               x: ev.clientX,
               y: ev.clientY,
               entry: node
@@ -5892,7 +6084,7 @@ function FilePanel({
           </span>
         )}
       </div>
-      {ctx && (
+      {ctx && ctx.sid === sid && (
         <ContextMenu
           x={ctx.x}
           y={ctx.y}
@@ -6038,7 +6230,7 @@ function FilePanel({
           </div>
         </div>
       )}
-      {mkdirOpen && (
+      {mkdirOpen && isFilePanelTargetCurrent(mkdirSid, sid) && (
         <div className="fixed inset-0 z-[70] grid place-items-center jsh-overlay">
           <div className="animate-jsh-pop w-80 rounded-2xl border border-linehi/60 bg-panel/95 p-4 shadow-2xl backdrop-blur">
             <div className="pb-1 text-sm font-semibold">新建目录</div>
@@ -6052,7 +6244,7 @@ function FilePanel({
               value={mkdirName}
               onChange={(e) => setMkdirName(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") submitMkdir();
+                if (e.key === "Enter" && !isImeComposing(e)) submitMkdir();
                 if (e.key === "Escape") setMkdirOpen(false);
               }}
             />
@@ -6067,7 +6259,7 @@ function FilePanel({
           </div>
         </div>
       )}
-      {newFileOpen && (
+      {newFileOpen && isFilePanelTargetCurrent(newFileSid, sid) && (
         <div className="fixed inset-0 z-[70] grid place-items-center jsh-overlay">
           <div className="animate-jsh-pop w-80 rounded-2xl border border-linehi/60 bg-panel/95 p-4 shadow-2xl backdrop-blur">
             <div className="pb-1 text-sm font-semibold">新建文件</div>
@@ -6084,7 +6276,7 @@ function FilePanel({
                 setNewFileError("");
               }}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void submitNewFile();
+                if (e.key === "Enter" && !isImeComposing(e)) void submitNewFile();
                 if (e.key === "Escape" && !busy) setNewFileOpen(false);
               }}
             />
@@ -6111,7 +6303,7 @@ function FilePanel({
           </div>
         </div>
       )}
-      {deleteTarget && (
+      {deleteTarget && isFilePanelTargetCurrent(deleteTarget.sid, sid) && (
         <div className="fixed inset-0 z-[70] grid place-items-center jsh-overlay">
           <div className="animate-jsh-pop w-[min(420px,calc(100vw-24px))] rounded-2xl border border-linehi/60 bg-panel/95 p-4 shadow-2xl backdrop-blur">
             <div className="pb-2 text-sm font-semibold text-danger">
@@ -6153,7 +6345,7 @@ function FilePanel({
           </div>
         </div>
       )}
-      {renameEntry && (
+      {renameEntry && isFilePanelTargetCurrent(renameEntry.sid, sid) && (
         <PromptDialog
           open
           title="重命名"
@@ -6162,12 +6354,20 @@ function FilePanel({
           confirmText="重命名"
           onCancel={() => setRenameEntry(null)}
           onConfirm={async (raw) => {
+            const target = renameEntry;
+            if (!isFilePanelTargetCurrent(target.sid, sid)) {
+              setRenameEntry(null);
+              return;
+            }
+            const opSid = sid;
             const to = raw.trim();
-            if (to && to !== renameEntry.oldName) {
+            if (to && to !== target.oldName) {
               try {
-                await doRename(renameEntry.from, withName(renameEntry.from, to));
+                await doRename(target.from, withName(target.from, to));
+                if (sidRef.current !== opSid) return;
                 refresh();
               } catch (e) {
+                if (sidRef.current !== opSid) return;
                 onToast("error", `重命名失败：${String(e)}`);
                 throw e; // PromptDialog 自身也会捕获并在弹窗内显示错误
               }
@@ -6199,7 +6399,7 @@ function FilePanel({
           }}
         />
       )}
-      {editor && (
+      {editor && editor.sid === sid && (
         <FileEditor
           target={editor}
           onClose={() => setEditor(null)}
@@ -6655,21 +6855,25 @@ function AiCard({
   onAiStarted,
   onReset,
   sid,
+  draft,
+  updateDraft,
   onToast,
   tone,
 }: {
   aiItems: AiTimelineItem[];
   aiBusy: boolean;
-  onAiStarted?: () => void;
-  onReset: () => void;
+  onAiStarted?: (sid: number) => void;
+  onReset: (sid: number) => void;
   sid: number;
+  draft: AiDraftState;
+  updateDraft: (sid: number, updater: (draft: AiDraftState) => AiDraftState) => void;
   onToast: (kind: "error" | "info", text: string) => void;
   /** 品牌吉祥物 tone：浅色背景用 light 版本。 */
   tone: "dark" | "light";
 }) {
-  const [input, setInput] = useState("");
-  const [sending, setSending] = useState(false);
-  const [images, setImages] = useState<{ mimeType: string; base64: string; name: string }[]>([]);
+  const input = draft.input;
+  const images = draft.images;
+  const sending = draft.sending;
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // 等待用户确认的工具调用：输入框禁用，避免同一轮里再发新问题。
@@ -6680,6 +6884,7 @@ function AiCard({
   }, [aiItems]);
 
   const addImageFiles = (files: FileList | File[]) => {
+    const originSid = sid;
     const list = Array.from(files).filter((f) => f.type.startsWith("image/"));
     if (list.length === 0) return;
     const MAX_BYTES = 4 * 1024 * 1024;
@@ -6695,12 +6900,12 @@ function AiCard({
         if (comma < 0) return;
         const base64 = result.slice(comma + 1);
         const mimeType = file.type || "image/png";
-        setImages((cur) => {
-          if (cur.length >= 4) {
-            onToast("info", "单次最多附加 4 张图片");
-            return cur;
-          }
-          return [...cur, { mimeType, base64, name: file.name || "截图.png" }];
+        updateDraft(originSid, (cur) => {
+          const res = appendAiImages(cur, [
+            { mimeType, base64, name: file.name || "截图.png" },
+          ]);
+          if (res.rejected > 0) onToast("info", "单次最多附加 4 张图片");
+          return res.draft;
         });
       };
       reader.readAsDataURL(file);
@@ -6708,23 +6913,23 @@ function AiCard({
   };
 
   const send = async (overrideText?: string) => {
+    const originSid = sid;
     const text = (overrideText ?? input).trim();
     if ((!text && images.length === 0) || sending || hasPending || aiBusy) return;
     const promptText = text || "请分析附带的图片内容并给出建议。";
     const attached = images.map(({ mimeType, base64 }) => ({ mimeType, base64 }));
-    setSending(true);
+    updateDraft(originSid, (cur) => beginAiSend(cur));
     try {
-      await api.aiPrompt(promptText, sid, attached);
+      await api.aiPrompt(promptText, originSid, attached);
       // 入队成功后才清空：失败时保留草稿与图片，用户可直接重试。
-      onReset();
-      setInput("");
-      setImages([]);
+      // 只清理发起会话的草稿/时间线/忙碌态，切换标签后不会误伤新会话。
+      updateDraft(originSid, (cur) => finishAiSend(cur, true));
+      onReset(originSid);
       // 请求已入队：先置忙碌，供应商响应慢时也能停止。
-      onAiStarted?.();
+      onAiStarted?.(originSid);
     } catch (e) {
+      updateDraft(originSid, (cur) => finishAiSend(cur, false));
       onToast("error", `AI 请求失败：${String(e)}`);
-    } finally {
-      setSending(false);
     }
   };
 
@@ -6753,7 +6958,7 @@ function AiCard({
         {aiItems.length > 0 && !aiBusy && (
           <button
             title="清空当前对话"
-            onClick={onReset}
+            onClick={() => onReset(sid)}
             className="rounded px-1.5 py-0.5 text-2xs text-txt3 hover:bg-raised hover:text-txt1"
           >
             清空
@@ -6823,7 +7028,12 @@ function AiCard({
               <button
                 type="button"
                 title="移除图片"
-                onClick={() => setImages((cur) => cur.filter((_, i) => i !== idx))}
+                onClick={() =>
+                  updateDraft(sid, (cur) => ({
+                    ...cur,
+                    images: cur.images.filter((_, i) => i !== idx),
+                  }))
+                }
                 className="grid size-4 place-items-center rounded-full bg-raised text-txt3 hover:bg-danger/20 hover:text-danger"
               >
                 <X className="size-2.5" />
@@ -6866,7 +7076,12 @@ function AiCard({
           }
           value={input}
           disabled={sending || hasPending || aiBusy}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => {
+            const value = e.target.value;
+            updateDraft(sid, (cur) =>
+              cur.input === value ? cur : { ...cur, input: value },
+            );
+          }}
           onPaste={(e) => {
             const items = e.clipboardData?.items;
             if (!items) return;
@@ -6882,7 +7097,12 @@ function AiCard({
               addImageFiles(pastedFiles);
             }
           }}
-          onKeyDown={(e) => e.key === "Enter" && void send()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !isImeComposing(e)) {
+              e.preventDefault();
+              void send();
+            }
+          }}
         />
         {(aiBusy || sending) && (
           <button

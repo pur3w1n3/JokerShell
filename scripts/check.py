@@ -73,6 +73,12 @@ def main():
         sys.exit(1)
     run("9a. frontend install", [npm, "--prefix", str(ROOT / "ui"), "install", "--no-audit", "--no-fund"])
     run("9b. frontend build", [npm, "--prefix", str(ROOT / "ui"), "run", "build"])
+    node = shutil.which("node")
+    if node is None:
+        print("node not found; ensure Node.js is on PATH")
+        sys.exit(1)
+    ui_tests = sorted(str(p) for p in (ROOT / "ui" / "tests").glob("*.test.ts"))
+    run("9c. frontend tests", [node, "--test", *ui_tests])
 
     print("=== 10. e2e self-check ===", flush=True)
     subprocess.run(["cargo", "build", "-p", "app"], cwd=ROOT, check=True)

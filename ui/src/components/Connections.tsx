@@ -34,6 +34,12 @@ import { BrandIcon } from "../lib/brandIcon";
 import SettingsButton from "./SettingsButton";
 import TopBar from "./TopBar";
 import PromptDialog, { type PromptRequest } from "./PromptDialog";
+import {
+  flattenVisibleConnections,
+  nextFocusConnectionId,
+  resolveCreateGroup,
+  resolveGroupSelAfterCreate,
+} from "../lib/connectionsUi";
 import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
 import {
   api,
@@ -47,6 +53,7 @@ import {
   type SerialConfig,
   type AgentIdentity,
 } from "../lib/bridge";
+import { buildGroupChoices } from "../lib/groupPicker";
 import { protoIconMeta } from "../lib/protoIcon";
 import { OsIcon } from "../lib/osIcon";
 import AppLogo from "../lib/appLogo";
@@ -130,8 +137,9 @@ export default function ConnectionsPage({
     setEditing(null);
     // 协议筛选 1..7 与表单 kind 0..6 一一对应；「全部」用默认 SSH。
     setCreateKind(protoTab > 0 ? protoTab - 1 : 0);
-    // 从分组右键「在此分组新建连接」时预填分组。
-    setCreateGroup(group ?? null);
+    // 未显式指定分组时沿用当前选中的自定义分组（如选中新分组后点「新建连接」），
+    // 否则保存后连接不在当前分组视图中，看起来像“消失”了。
+    setCreateGroup(resolveCreateGroup(group, groupSel));
     setShowDialog(true);
   };
   const openEdit = (p: Profile) => {
@@ -511,16 +519,16 @@ export default function ConnectionsPage({
     }
   };
 
-  /** 卡片「设置分组」：列出已有分组（可输序号），留空清除分组。 */
+  /** 卡片「设置分组」：点选已有分组，或输入新分组名；留空清除分组。 */
   const handleSetGroup = (p: Profile) => {
-    const list = customGroups.map((g, i) => `${i + 1}. ${g}`).join("\n");
-    const hint = list ? `已有分组：\n${list}\n\n` : "";
     setPromptCfg({
       title: "设置分组",
-      message: `${hint}输入序号或分组名，留空则该连接不分分组。`,
+      message: "选择已有分组，或在下方输入新分组名；留空则清除该连接的分组标记。",
+      choices: buildGroupChoices(customGroups, p.group, "不分组（清除分组）"),
+      choicesLabel: "选择已有分组",
       label: `「${p.name}」的分组`,
       defaultValue: p.group ?? "",
-      placeholder: "序号或分组名（留空清除）",
+      placeholder: "输入新分组名（留空清除）",
       confirmText: "保存",
       allowEmpty: true,
       emptyHint: "留空则清除该连接的分组标记",
@@ -646,14 +654,18 @@ export default function ConnectionsPage({
 
   /** 输入分组名的弹框（移动到分组 / 复制到分组页的兜底入口）。 */
   const promptGroup = (p: Profile, mode: "move" | "copy") => {
-    const list = customGroups.map((g, i) => `${i + 1}. ${g}`).join("\n");
-    const hint = list ? `已有分组：\n${list}\n\n` : "";
     setPromptCfg({
       title: mode === "move" ? "移动到分组" : "复制到分组",
-      message: `${hint}输入序号或分组名；留空表示不分组。`,
+      message: "选择已有分组，或在下方输入新分组名；留空表示不分组。",
+      choices: buildGroupChoices(
+        customGroups,
+        p.group,
+        mode === "move" ? "不分组（清除分组）" : "不分组（副本不分组）",
+      ),
+      choicesLabel: "选择已有分组",
       label: `「${p.name}」的目标分组`,
       defaultValue: p.group ?? "",
-      placeholder: "序号或分组名（留空清除）",
+      placeholder: "输入新分组名（留空不分组）",
       confirmText: mode === "move" ? "移动" : "复制",
       allowEmpty: true,
       emptyHint:
@@ -667,12 +679,11 @@ export default function ConnectionsPage({
     });
   };
 
-  /** 键盘上下移动：按当前可见顺序聚焦下一行。 */
+  /** 键盘上下移动：按当前可见顺序（分组视图按分区顺序）聚焦下一行。 */
   const moveFocus = (fromId: string, delta: number) => {
-    const ids = filtered.map((p) => p.id);
-    if (ids.length === 0) return;
-    const idx = ids.indexOf(fromId);
-    const next = ids[Math.max(0, Math.min(ids.length - 1, (idx < 0 ? 0 : idx) + delta))];
+    const ordered = flattenVisibleConnections(filtered, grouped, sections);
+    const next = nextFocusConnectionId(ordered.map((p) => p.id), fromId, delta);
+    if (!next) return;
     setFocusId(next);
     requestAnimationFrame(() => {
       document.querySelector<HTMLElement>(`[data-profile-id="${next}"]`)?.focus();
@@ -1270,8 +1281,13 @@ export default function ConnectionsPage({
           initialGroup={createGroup ?? undefined}
           onClose={closeDialog}
           onToast={onToast}
-          onSaved={async () => {
+          onSaved={async (saved) => {
             closeDialog();
+            // 新建后若填写/修改了分组，确保当前分组视图能展示新连接，避免“保存后消失”。
+            if (!editing) {
+              const nextGroupSel = resolveGroupSelAfterCreate(groupSel, saved.group ?? null);
+              if (nextGroupSel !== null) setGroupSel(nextGroupSel);
+            }
             await Promise.all([onRefresh(), loadGroups()]);
           }}
         />
@@ -1281,6 +1297,8 @@ export default function ConnectionsPage({
           open
           title={promptCfg.title}
           message={promptCfg.message}
+          choices={promptCfg.choices}
+          choicesLabel={promptCfg.choicesLabel}
           label={promptCfg.label}
           placeholder={promptCfg.placeholder}
           defaultValue={promptCfg.defaultValue}
@@ -1749,7 +1767,7 @@ function NewConnectionDialog({
   initialGroup,
 }: {
   onClose: () => void;
-  onSaved: () => Promise<void>;
+  onSaved: (saved: Profile) => Promise<void>;
   onToast: Toast;
   /** 传入即进入编辑模式；只含摘要字段，密码/私钥不回传前端。 */
   editing?: Profile;
@@ -2380,7 +2398,7 @@ function NewConnectionDialog({
         if (!groups.includes(g)) writeLocalGroups([...groups, g]);
       }
       onToast("info", `${editing ? "已更新" : "已保存"}连接: ${saved.name}`);
-      await onSaved();
+      await onSaved(saved);
       if (editing) return; // 编辑完成即关闭，不建立新会话
       // 新建：保存并连接。串口走 connect_serial，其余协议（含本地终端）走通用 connect。
       if (kind === 6) {

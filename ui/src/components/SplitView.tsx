@@ -4,128 +4,36 @@
 import { useCallback, useEffect, useRef, type ReactNode } from "react";
 import { Columns2, Rows2, X } from "lucide-react";
 import type { SessionInfo } from "../lib/bridge";
-
-export type PaneDirection = "horizontal" | "vertical";
-
-export type PaneNode =
-  | { kind: "leaf"; id: string; sessionId: number | null }
-  | {
-      kind: "split";
-      id: string;
-      direction: PaneDirection;
-      ratio: number;
-      first: PaneNode;
-      second: PaneNode;
-    };
-
-let paneSeq = 0;
-const nextId = () => `pane-${++paneSeq}`;
-
-export function makeLeaf(sessionId: number | null): PaneNode {
-  return { kind: "leaf", id: nextId(), sessionId };
-}
-
-export function findPane(node: PaneNode, id: string): PaneNode | null {
-  if (node.id === id) return node;
-  if (node.kind === "split") {
-    return findPane(node.first, id) ?? findPane(node.second, id);
-  }
-  return null;
-}
-
-export function firstLeafId(node: PaneNode): string {
-  if (node.kind === "leaf") return node.id;
-  return firstLeafId(node.first);
-}
-
-function allLeaves(node: PaneNode, out: PaneNode[] = []): PaneNode[] {
-  if (node.kind === "leaf") out.push(node);
-  else {
-    allLeaves(node.first, out);
-    allLeaves(node.second, out);
-  }
-  return out;
-}
-
-/** 把某个叶子拆成两个：原叶保留，新叶复制其会话（可随后在头部下拉框改选）。 */
-export function splitLeaf(
-  node: PaneNode,
-  leafId: string,
-  direction: PaneDirection,
-): PaneNode {
-  if (node.kind === "leaf") {
-    if (node.id !== leafId) return node;
-    return {
-      kind: "split",
-      id: nextId(),
-      direction,
-      ratio: 0.5,
-      first: node,
-      second: makeLeaf(node.sessionId),
-    };
-  }
-  if (findPane(node.first, leafId)) {
-    return { ...node, first: splitLeaf(node.first, leafId, direction) };
-  }
-  return { ...node, second: splitLeaf(node.second, leafId, direction) };
-}
-
-/** 关闭叶子：在 split 中用兄弟节点顶替；关掉最后一个叶子时返回 null。 */
-export function closeLeaf(node: PaneNode, leafId: string): PaneNode | null {
-  if (node.kind === "leaf") return node.id === leafId ? null : node;
-  const first = closeLeaf(node.first, leafId);
-  const second = closeLeaf(node.second, leafId);
-  if (first && second) return { ...node, first, second };
-  return first ?? second;
-}
-
-export function setLeafSession(
-  node: PaneNode,
-  leafId: string,
-  sessionId: number | null,
-): PaneNode {
-  if (node.kind === "leaf") {
-    return node.id === leafId ? { ...node, sessionId } : node;
-  }
-  return {
-    ...node,
-    first: setLeafSession(node.first, leafId, sessionId),
-    second: setLeafSession(node.second, leafId, sessionId),
-  };
-}
-
-export function setSplitRatio(
-  node: PaneNode,
-  splitId: string,
-  ratio: number,
-): PaneNode {
-  if (node.kind === "leaf") return node;
-  if (node.id === splitId) return { ...node, ratio };
-  return {
-    ...node,
-    first: setSplitRatio(node.first, splitId, ratio),
-    second: setSplitRatio(node.second, splitId, ratio),
-  };
-}
-
-/** 会话被关闭时，把Pane 置空（保留布局），而不是让悬空的 sid 继续渲染。 */
-export function pruneSessions(node: PaneNode, valid: Set<number>): PaneNode {
-  if (node.kind === "leaf") {
-    return node.sessionId != null && !valid.has(node.sessionId)
-      ? { ...node, sessionId: null }
-      : node;
-  }
-  return {
-    ...node,
-    first: pruneSessions(node.first, valid),
-    second: pruneSessions(node.second, valid),
-  };
-}
-
-export function hasSplit(node: PaneNode): boolean {
-  // 根是叶子时整棵树只可能有一个窗格；根是 split 即存在分屏。
-  return node.kind === "split";
-}
+import {
+  hasSplit,
+  type PaneDirection,
+  type PaneNode,
+} from "../lib/paneTree";
+export {
+  makeLeaf,
+  findPane,
+  firstLeafId,
+  allLeaves,
+  splitLeaf,
+  closeLeaf,
+  setLeafSession,
+  setSplitRatio,
+  pruneSessions,
+  countLeaves,
+  findPaneInDirection,
+  resolveLeafTabState,
+  resolveLeafFileContext,
+  toPaneTemplate,
+  fromPaneTemplate,
+  savePaneTemplate,
+  loadPaneTemplate,
+} from "../lib/paneTree";
+export type {
+  PaneDirection,
+  PaneNode,
+  PaneTemplate,
+  LeafFileContextProps,
+} from "../lib/paneTree";
 
 export function SplitView({
   tree,
@@ -368,163 +276,4 @@ function Divider({
       }`}
     />
   );
-}
-
-// 供 Workspace 判断是否需要显示“重置布局”按钮。
-export function countLeaves(node: PaneNode): number {
-  return allLeaves(node).length;
-}
-
-/**
- * 按几何方向查找相邻窗格：把树按 ratio 展开成归一化矩形，
- * 取该方向上「主轴距离 + 0.5×垂直偏移」最小的叶子中心。
- * 比按叶子顺序取上/下一个更符合视觉位置（嵌套分屏时尤其明显）。
- */
-export function findPaneInDirection(
-  tree: PaneNode,
-  fromId: string,
-  dir: "left" | "right" | "up" | "down",
-): string | null {
-  const centers: { id: string; x: number; y: number }[] = [];
-  const walk = (node: PaneNode, x: number, y: number, w: number, h: number) => {
-    if (node.kind === "leaf") {
-      centers.push({ id: node.id, x: x + w / 2, y: y + h / 2 });
-      return;
-    }
-    if (node.direction === "horizontal") {
-      walk(node.first, x, y, w * node.ratio, h);
-      walk(node.second, x + w * node.ratio, y, w * (1 - node.ratio), h);
-    } else {
-      walk(node.first, x, y, w, h * node.ratio);
-      walk(node.second, x, y + h * node.ratio, w, h * (1 - node.ratio));
-    }
-  };
-  walk(tree, 0, 0, 1, 1);
-  const from = centers.find((c) => c.id === fromId);
-  if (!from) return null;
-  let best: { id: string; score: number } | null = null;
-  for (const c of centers) {
-    if (c.id === fromId) continue;
-    const dx = c.x - from.x;
-    const dy = c.y - from.y;
-    const along =
-      dir === "left" ? -dx : dir === "right" ? dx : dir === "up" ? -dy : dy;
-    if (along <= 0.01) continue; // 不在目标方向
-    const across = dir === "left" || dir === "right" ? Math.abs(dy) : Math.abs(dx);
-    const score = along + across * 0.5;
-    if (!best || score < best.score) best = { id: c.id, score };
-  }
-  return best?.id ?? null;
-}
-
-// ─── 分屏布局持久化模板 ─────────────────────────────────────────────────
-// 后端现有的布局持久化通道（LayoutNode / SetLayout / save_workspace）只记录
-// 运行期 TabId 的叶子结构，TabId 不跨重启，无法表达前端窗格 → 会话的映射。
-// 且会话本身重启后不会自动恢复，所以这里用 localStorage 保存「按连接 profile」
-// 的结构模板：用户再次连接同一 profile 时恢复分屏形状与比例，第一个窗格绑定
-// 新会话，其余窗格留空待手动指派。取舍在最终报告中说明。
-
-/** 只保留结构与比例的窗格模板（不含运行期会话 id / 窗格 id）。 */
-export type PaneTemplate =
-  | { kind: "leaf" }
-  | {
-      kind: "split";
-      direction: PaneDirection;
-      ratio: number;
-      first: PaneTemplate;
-      second: PaneTemplate;
-    };
-
-export function toPaneTemplate(node: PaneNode): PaneTemplate {
-  if (node.kind === "leaf") return { kind: "leaf" };
-  return {
-    kind: "split",
-    direction: node.direction,
-    ratio: node.ratio,
-    first: toPaneTemplate(node.first),
-    second: toPaneTemplate(node.second),
-  };
-}
-
-/** 由模板重建窗格树：第一个叶子绑定 primary，其余叶子留空。 */
-export function fromPaneTemplate(tpl: PaneTemplate, primary: number): PaneNode {
-  let assigned = false;
-  const build = (t: PaneTemplate): PaneNode => {
-    if (t.kind === "leaf") {
-      const sessionId = assigned ? null : primary;
-      assigned = true;
-      return { kind: "leaf", id: nextId(), sessionId };
-    }
-    return {
-      kind: "split",
-      id: nextId(),
-      direction: t.direction,
-      ratio: t.ratio,
-      first: build(t.first),
-      second: build(t.second),
-    };
-  };
-  return build(tpl);
-}
-
-const PANE_LAYOUT_KEY = "jokershell.paneLayout.v1";
-
-function readPaneLayouts(): Record<string, PaneTemplate> {
-  try {
-    if (typeof localStorage === "undefined") return {};
-    const raw = localStorage.getItem(PANE_LAYOUT_KEY);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return {};
-    const byProfile = (parsed as { byProfile?: unknown }).byProfile;
-    if (!byProfile || typeof byProfile !== "object") return {};
-    return byProfile as Record<string, PaneTemplate>;
-  } catch {
-    return {};
-  }
-}
-
-function writePaneLayouts(byProfile: Record<string, PaneTemplate>): void {
-  try {
-    if (typeof localStorage === "undefined") return;
-    localStorage.setItem(
-      PANE_LAYOUT_KEY,
-      JSON.stringify({ version: 1, byProfile }),
-    );
-  } catch {
-    // 隐私模式 / 配额不足时静默降级为仅内存状态。
-  }
-}
-
-export function savePaneTemplate(profileId: string, tree: PaneNode): void {
-  if (!profileId) return;
-  const all = readPaneLayouts();
-  all[profileId] = toPaneTemplate(tree);
-  writePaneLayouts(all);
-}
-
-/** 递归校验模板：拒绝损坏结构 / 非有限比例，比例钳制到 0.05–0.95，最多 8 层防止病态嵌套。 */
-function sanitizePaneTemplate(t: unknown, depth = 0): PaneTemplate | null {
-  if (!t || typeof t !== "object" || depth > 8) return null;
-  const node = t as Record<string, unknown>;
-  if (node.kind === "leaf") return { kind: "leaf" };
-  if (node.kind !== "split") return null;
-  const direction = node.direction;
-  if (direction !== "horizontal" && direction !== "vertical") return null;
-  const ratio = Number(node.ratio);
-  const first = sanitizePaneTemplate(node.first, depth + 1);
-  const second = sanitizePaneTemplate(node.second, depth + 1);
-  if (!first || !second) return null;
-  return {
-    kind: "split",
-    direction,
-    ratio: Number.isFinite(ratio) ? Math.min(0.95, Math.max(0.05, ratio)) : 0.5,
-    first,
-    second,
-  };
-}
-
-export function loadPaneTemplate(profileId: string): PaneTemplate | null {
-  if (!profileId) return null;
-  return sanitizePaneTemplate(readPaneLayouts()[profileId]);
 }

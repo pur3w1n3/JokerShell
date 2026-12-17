@@ -239,6 +239,10 @@ export interface DetachedSessionInfo {
   user: string;
   addr: string;
   osKind?: string;
+  /** 标签 id（拆窗/快照恢复时保留，缺失时兼容旧后端）。 */
+  tabId?: number;
+  /** SMB 是否启用 WMI 终端（拆窗/快照恢复时保留，缺失时兼容旧后端）。 */
+  smbWmi?: boolean;
 }
 
 export interface Metrics {

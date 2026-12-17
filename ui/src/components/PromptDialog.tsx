@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { X } from "lucide-react";
+import { Check, X } from "lucide-react";
+import { isImeComposing } from "../lib/ime";
 
 /**
  * 主题化「文本输入」模态框，替代浏览器原生的 window.prompt。
@@ -21,6 +22,10 @@ export type PromptDialogProps = {
   title: string;
   /** 标题下方的说明文案，支持 \n 换行。 */
   message?: string;
+  /** 可选预设项（单选）；点击会填入输入框，也可继续手动输入自定义值。 */
+  choices?: { label: string; value: string; description?: string }[];
+  /** 预设项列表标题（默认「选择已有项」）。 */
+  choicesLabel?: string;
   /** 输入框上方的字段名。 */
   label?: string;
   placeholder?: string;
@@ -47,6 +52,8 @@ export type PromptRequest = Pick<
   PromptDialogProps,
   | "title"
   | "message"
+  | "choices"
+  | "choicesLabel"
   | "label"
   | "placeholder"
   | "defaultValue"
@@ -62,6 +69,8 @@ export default function PromptDialog({
   open,
   title,
   message,
+  choices,
+  choicesLabel = "选择已有项",
   label,
   placeholder,
   defaultValue = "",
@@ -117,6 +126,7 @@ export default function PromptDialog({
 
   return (
     <div
+      data-modal="true"
       className="fixed inset-0 z-[80] grid place-items-center jsh-overlay"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !locked) onCancel();
@@ -150,6 +160,43 @@ export default function PromptDialog({
             {message}
           </div>
         )}
+        {choices && choices.length > 0 && (
+          <div className="pb-3">
+            <div className="pb-1.5 text-2xs font-semibold text-txt3">
+              {choicesLabel}
+            </div>
+            <div className="max-h-48 space-y-1 overflow-y-auto rounded-xl border border-line/70 bg-input/40 p-1.5">
+              {choices.map((c, idx) => {
+                const active = value === c.value;
+                return (
+                  <button
+                    key={`${c.value}::${idx}`}
+                    type="button"
+                    disabled={locked}
+                    onClick={() => {
+                      setValue(c.value);
+                      if (error) setError("");
+                      inputRef.current?.focus();
+                    }}
+                    className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition disabled:opacity-50 ${
+                      active
+                        ? "bg-accentdim font-semibold text-accent"
+                        : "text-txt2 hover:bg-raised/70 hover:text-txt1"
+                    }`}
+                  >
+                    <span className="min-w-0 flex-1 truncate">{c.label}</span>
+                    {c.description && (
+                      <span className="shrink-0 text-2xs font-normal text-txt3">
+                        {c.description}
+                      </span>
+                    )}
+                    {active && <Check className="size-3.5 shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
         {label && (
           <div className="pb-1.5 text-2xs font-semibold text-txt3">{label}</div>
         )}
@@ -166,7 +213,7 @@ export default function PromptDialog({
             if (error) setError("");
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") {
+            if (e.key === "Enter" && !isImeComposing(e)) {
               e.preventDefault();
               void submit();
             }

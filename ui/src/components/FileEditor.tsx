@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { api, type ArchiveEntry, type FileInspectResult } from "../lib/bridge";
 import { FileTypeIcon } from "../lib/fileIcon";
+import { beginFileEditorLoad, resolveFileEditorView } from "../lib/fileEditorState";
 import {
   beautifyCode,
   canBeautify,
@@ -463,8 +464,14 @@ export default function FileEditor({
   // 加载当前层文件内容
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    setError("");
+    // 切换目标/嵌套条目时立即清空旧 inspect 与内容：加载失败只能显示错误视图，
+    // 不能继续展示上一个文件的内容。
+    const start = beginFileEditorLoad();
+    setInspect(start.inspect);
+    setContent(start.content);
+    setOriginal(start.original);
+    setError(start.error);
+    setLoading(start.loading);
     setStatusNote("");
     setImgZoom(1);
     setImgRotate(0);
@@ -517,6 +524,7 @@ export default function FileEditor({
 
   const editable = Boolean(inspect?.kind === "text" && inspect.editable && nestedPath.length === 0);
   const dirty = editable && content !== original;
+  const viewState = resolveFileEditorView(loading, inspect, error);
 
   const save = async () => {
     if (!editable || busy || !dirty) return;
@@ -766,7 +774,11 @@ export default function FileEditor({
   );
 
   return (
-    <div className="fixed inset-0 z-[80] grid place-items-center jsh-overlay">
+    <div
+      data-file-editor="true"
+      data-modal="true"
+      className="fixed inset-0 z-[80] grid place-items-center jsh-overlay"
+    >
       <div
         className={`animate-jsh-pop jsh-glass-card flex flex-col overflow-hidden border border-linehi/70 bg-panel/95 backdrop-blur-md transition-all ${
           maximized
@@ -1058,14 +1070,14 @@ export default function FileEditor({
         )}
 
         {/* 主内容区 */}
-        {loading ? (
+        {viewState === "loading" ? (
           <div className="grid flex-1 place-items-center text-xs text-txt3">
             <div className="flex items-center gap-2">
               <Loader2 className="size-4 animate-spin text-accent" />
               正在解析文件内容…
             </div>
           </div>
-        ) : !inspect ? (
+        ) : viewState === "error" || !inspect ? (
           <div className="grid flex-1 place-items-center px-6 text-center text-xs text-danger">
             {error || "无法读取文件"}
           </div>
