@@ -240,7 +240,7 @@ pub async fn close_smb(state: &AppState, sid: SessionId) -> Result<(), String> {
     // 关闭可能挂载的 WMI 交互式终端。
     state.runtime.detach_channel_shell(sid);
     let _ = state.runtime.session_manager().close(sid);
-    state.audit.unregister_session(sid);
+    state.audit.finish_session(sid);
     state.bus.publish(Event::SessionStateChanged {
         session_id: sid,
         state: SessionState::Disconnected,
@@ -299,6 +299,60 @@ fn smb_parent_and_name(path: &str) -> Option<(String, String)> {
     Some((parent.to_string(), name.to_string()))
 }
 
+/// 统一失败收尾：登记 transfers 失败终态并返回同一个错误文本。
+fn fail_transfer(
+    registry: &crate::transfers::TransferRegistry,
+    id: TransferId,
+    msg: String,
+) -> String {
+    registry.fail(id, msg.clone());
+    msg
+}
+
+/// 本机编辑读取上限（与 commands::MAX_EDIT_BYTES 保持一致）。
+const EDIT_READ_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
+
+fn smb_too_large_message(len: u64, max_bytes: u64) -> String {
+    format!(
+        "文件过大（{} MB），超过内置查看器上限（{} MB）",
+        len / 1048576,
+        max_bytes / 1048576
+    )
+}
+
+/// 流式接收分块按上限累计，超出立即报错而不继续占用内存。
+fn append_capped_smb(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: u64) -> Result<(), String> {
+    let total = (buf.len() as u64).saturating_add(chunk.len() as u64);
+    if total > max_bytes {
+        return Err(smb_too_large_message(total, max_bytes));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// 流式下载 SMB 文件并在接收循环中限长；超限立即中止并报错。
+async fn read_smb_file_capped(
+    guard: &mut jsh_smb::SmbSession,
+    share: &str,
+    path: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let mut dl = guard
+        .open_download(share, path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let declared = dl.size();
+    if declared > max_bytes {
+        return Err(smb_too_large_message(declared, max_bytes));
+    }
+    let mut buf = Vec::with_capacity(declared.min(1024 * 1024) as usize);
+    while let Some(chunk) = dl.next_chunk().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        append_capped_smb(&mut buf, &chunk, max_bytes)?;
+    }
+    Ok(buf)
+}
+
 /// 读取前用父目录列表做 SIZE 预检（jsh-smb 未暴露 stat API）。
 /// 返回 None 表示无法确定大小；调用方必须拒绝读取，避免 read_file 无界下载。
 async fn smb_file_size_hint(
@@ -349,24 +403,10 @@ pub(crate) async fn smb_read_raw_bytes(
         .await?
         .ok_or_else(|| "无法确定 SMB 文件大小，拒绝读取以防无界下载".to_string())?;
     if size > max_bytes {
-        return Err(format!(
-            "文件过大（{} MB），超过内置查看器上限（{} MB）",
-            size / 1048576,
-            max_bytes / 1048576
-        ));
+        return Err(smb_too_large_message(size, max_bytes));
     }
-    let bytes = guard
-        .read_file(&share, &path)
-        .await
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(format!(
-            "文件过大（{} MB），超过内置查看器上限（{} MB）",
-            bytes.len() as u64 / 1048576,
-            max_bytes / 1048576
-        ));
-    }
-    Ok(bytes)
+    // 预检通过后仍按上限流式接收，覆盖预检与读取之间文件被改大的竞态窗口。
+    read_smb_file_capped(&mut guard, &share, &path, max_bytes).await
 }
 
 pub(crate) async fn smb_read_file_inner(
@@ -385,11 +425,8 @@ pub(crate) async fn smb_read_file_inner(
         .await?
         .ok_or_else(|| "无法确定 SMB 文件大小，拒绝读取以防无界下载".to_string())?;
     check_edit_size(size)?;
-    let bytes = guard
-        .read_file(&share, &path)
-        .await
-        .map_err(|e| e.to_string())?;
-    // 二次校验：覆盖预检与读取之间文件被改大的竞态窗口。
+    // 二次流式限长读取：覆盖预检与读取之间文件被改大的竞态窗口。
+    let bytes = read_smb_file_capped(&mut guard, &share, &path, EDIT_READ_LIMIT_BYTES).await?;
     check_edit_size(bytes.len() as u64)?;
     Ok(decode_file_content(&bytes))
 }
@@ -695,19 +732,22 @@ pub(crate) async fn smb_download_dir_impl(
     let mut done = 0u64;
     let mut stack = vec![(remote_root.clone(), PathBuf::from(&local_dir))];
     while let Some((remote, local)) = stack.pop() {
-        tokio::fs::create_dir_all(&local)
-            .await
-            .map_err(|e| format!("创建本地目录失败（{}）: {e}", local.display()))?;
+        if let Err(e) = tokio::fs::create_dir_all(&local).await {
+            let msg = format!("创建本地目录失败（{}）: {e}", local.display());
+            return Err(fail_transfer(registry.as_ref(), id, msg));
+        }
         let entries = match guard.list_dir(&share, &remote).await {
             Ok(e) => e,
             Err(e) => {
                 let msg = format!("列目录失败（{remote}）: {e}");
-                registry.fail(id, msg.clone());
-                return Err(msg);
+                return Err(fail_transfer(registry.as_ref(), id, msg));
             }
         };
         for e in entries {
-            let child = local.join(local_entry_name(&e.name)?);
+            let child = match local_child_path(&local, &e.name) {
+                Ok(p) => p,
+                Err(msg) => return Err(fail_transfer(registry.as_ref(), id, msg)),
+            };
             if e.is_dir {
                 if e.is_link {
                     // 不跟随目录链接：可能指向共享外或形成环，整棵下载会失控。
@@ -739,8 +779,7 @@ pub(crate) async fn smb_download_dir_impl(
                     }
                     Err(DownloadError::Aborted) => return Err(settle_abort(state, id)),
                     Err(DownloadError::Failed(e)) => {
-                        registry.fail(id, e.clone());
-                        return Err(e);
+                        return Err(fail_transfer(registry.as_ref(), id, e));
                     }
                 }
             }
@@ -855,6 +894,11 @@ fn local_entry_name(name: &str) -> Result<&str, String> {
         }
     }
     Ok(name)
+}
+
+/// 组合本地子路径并执行远端条目名校验；错误由调用方登记失败终态。
+fn local_child_path(local: &Path, name: &str) -> Result<PathBuf, String> {
+    local_entry_name(name).map(|n| local.join(n))
 }
 
 #[tauri::command]
@@ -1010,6 +1054,16 @@ pub(crate) async fn smb_upload_file_impl(
     }
 }
 
+/// 目录上传文件数超限时统一使用明确错误，避免静默丢弃后续文件。
+fn upload_entry_limit_error(max_files: u32) -> String {
+    format!("目录文件数超过上限（最多 {max_files} 个），已中止上传")
+}
+
+/// 目录条目读取错误映射：ReadDir::next_entry 的错误必须返回给调用方，不能当作读到末尾。
+fn map_dir_entry_error(e: std::io::Error) -> String {
+    format!("读取本地目录条目失败: {e}")
+}
+
 /// 目录递归上传：本地目录树逐项建远端目录并写入文件（跳过符号链接，防越界与循环）。
 pub(crate) async fn smb_upload_dir_impl(
     state: &AppState,
@@ -1084,19 +1138,27 @@ pub(crate) async fn smb_upload_dir_impl(
             Ok(r) => r,
             Err(e) => {
                 let msg = format!("读取本地目录失败 {}: {e}", cur_local.display());
-                registry.fail(id, msg.clone());
-                return Err(msg);
+                return Err(fail_transfer(registry.as_ref(), id, msg));
             }
         };
-        while let Ok(Some(entry)) = rd.next_entry().await {
+        loop {
+            let entry = match rd.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(e) => {
+                    let msg = map_dir_entry_error(e);
+                    return Err(fail_transfer(registry.as_ref(), id, msg));
+                }
+            };
             if abort.as_ref().is_some_and(|a| a.is_aborted()) {
                 return Err(settle_abort(state, id));
             }
-            if out.files >= MAX_FILES {
-                break;
-            }
-            let Ok(ft) = entry.file_type().await else {
-                continue;
+            let ft = match entry.file_type().await {
+                Ok(ft) => ft,
+                Err(e) => {
+                    let msg = format!("读取本地目录项类型失败: {e}");
+                    return Err(fail_transfer(registry.as_ref(), id, msg));
+                }
             };
             if ft.is_symlink() {
                 out.skipped += 1;
@@ -1110,18 +1172,20 @@ pub(crate) async fn smb_upload_dir_impl(
             if ft.is_dir() {
                 stack.push((entry.path(), child_remote, depth + 1));
             } else if ft.is_file() {
+                if out.files >= MAX_FILES {
+                    let msg = upload_entry_limit_error(MAX_FILES);
+                    return Err(fail_transfer(registry.as_ref(), id, msg));
+                }
                 let data = match tokio::fs::read(entry.path()).await {
                     Ok(d) => d,
                     Err(e) => {
                         let msg = format!("读取本地文件失败 {}: {e}", entry.path().display());
-                        registry.fail(id, msg.clone());
-                        return Err(msg);
+                        return Err(fail_transfer(registry.as_ref(), id, msg));
                     }
                 };
                 if let Err(e) = guard.write_file(&share, &child_remote, &data).await {
                     let msg = format!("上传 {child_remote} 失败: {e}");
-                    registry.fail(id, msg.clone());
-                    return Err(msg);
+                    return Err(fail_transfer(registry.as_ref(), id, msg));
                 }
                 out.files += 1;
                 out.bytes += data.len() as u64;
@@ -1314,6 +1378,24 @@ fn spawn_wmi_shell(
     });
 }
 
+/// 生成每次 WMI 命令唯一的结束哨兵，避免命令输出与“稳定即完成”误判混淆。
+fn wmi_end_marker() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("__JSH_WMI_END_{}_{}__", std::process::id(), seq)
+}
+
+/// 解析 WMI 输出：只有看到完整结束哨兵行才返回正文，否则视为仍在写入/未完成。
+fn parse_wmi_output(bytes: &[u8], marker: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let crlf = format!("{marker}\r\n");
+    if let Some(pos) = text.rfind(&crlf) {
+        return Some(text[..pos].to_string());
+    }
+    let lf = format!("{marker}\n");
+    text.rfind(&lf).map(|pos| text[..pos].to_string())
+}
+
 /// 通过 DCOM/WMI 执行单条 cmd 命令，并经 SMB 回读并清理临时输出文件。
 async fn run_wmi_command(
     target: &jsh_smb::SmbTarget,
@@ -1359,8 +1441,12 @@ async fn run_wmi_command(
     } else {
         format!("cd /d \"{cwd}\" && ({cmd})")
     };
-    let full_cmd =
-        format!("cmd.exe /Q /c chcp 65001 >nul & ({inner}) > \"{remote_win_path}\" 2>&1");
+    let marker = wmi_end_marker();
+    // 命令结束后追加唯一哨兵行并重定向到输出文件；轮询必须看到该哨兵才算完成，
+    // 不能因输出 440ms 无增长就误判结束（长时间静默的命令会被截断）。
+    let full_cmd = format!(
+        "cmd.exe /Q /c chcp 65001 >nul & (({inner}) & echo {marker}) > \"{remote_win_path}\" 2>&1"
+    );
 
     let hr = jsh_smb::exec_wmi(target, &full_cmd)
         .await
@@ -1372,11 +1458,9 @@ async fn run_wmi_command(
         ));
     }
 
-    // 轮询 SMB 等待输出文件出现并写入完成（最多 12 秒）。
+    // 轮询 SMB 等待输出文件出现结束哨兵（最多 12 秒）。
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
-    let mut last_len: Option<usize> = None;
-    let mut stable_ticks = 0u8;
-    let mut content: Option<Vec<u8>> = None;
+    let mut content: Option<String> = None;
 
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     while tokio::time::Instant::now() < deadline {
@@ -1385,15 +1469,8 @@ async fn run_wmi_command(
             guard.read_file(&read_share, &read_rel).await
         };
         if let Ok(bytes) = read_res {
-            let len = bytes.len();
-            if last_len == Some(len) {
-                stable_ticks += 1;
-            } else {
-                last_len = Some(len);
-                stable_ticks = 0;
-            }
-            content = Some(bytes);
-            if stable_ticks >= 2 {
+            if let Some(text) = parse_wmi_output(&bytes, &marker) {
+                content = Some(text);
                 break;
             }
         }
@@ -1406,12 +1483,12 @@ async fn run_wmi_command(
         let _ = guard.delete_file(&read_share, &read_rel).await;
     }
 
-    let bytes = content.ok_or_else(|| {
+    let text = content.ok_or_else(|| {
         format!(
-            "命令已投递但未在 12 秒内从 {read_share}\\{read_rel} 读到输出（请确认目标已开启 ADMIN$/C$ 管理共享）"
+            "命令已投递但未在 12 秒内从 {read_share}\\{read_rel} 读到结束哨兵（命令可能仍在执行，或目标未开启 ADMIN$/C$ 管理共享）"
         )
     })?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(text)
 }
 
 // ─── 服务端修改：RDP 受限管理员开关（直接经 MS-RRP 写远端注册表） ──────────
@@ -1590,6 +1667,88 @@ mod tests {
         }
         assert!(local_entry_name("a.txt").is_ok());
         assert!(local_entry_name("目录名").is_ok());
+    }
+
+    #[test]
+    fn local_child_path_rejects_bad_entry_names() {
+        let base = Path::new("/tmp/download");
+        assert_eq!(
+            local_child_path(base, "ok.txt").unwrap(),
+            base.join("ok.txt")
+        );
+        for bad in ["", ".", "..", "a/b", "a\\b"] {
+            assert!(local_child_path(base, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn upload_limits_and_dir_errors_are_explicit() {
+        let limit = upload_entry_limit_error(2000);
+        assert!(limit.contains("上限") && limit.contains("2000"), "{limit}");
+        let mapped = map_dir_entry_error(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        assert!(mapped.contains("读取本地目录条目失败"), "{mapped}");
+        assert!(mapped.contains("denied"), "{mapped}");
+    }
+
+    #[test]
+    fn smb_capped_append_rejects_oversize_chunk() {
+        let mut buf = Vec::new();
+        append_capped_smb(&mut buf, b"12345", 8).unwrap();
+        assert_eq!(buf, b"12345");
+        let err = append_capped_smb(&mut buf, b"6789", 8).unwrap_err();
+        assert!(err.contains("文件过大"), "{err}");
+        assert_eq!(buf, b"12345");
+    }
+
+    #[test]
+    fn fail_transfer_marks_registry_failed() {
+        let bus = Arc::new(jsh_protocol::EventBus::new(8));
+        let reg = crate::transfers::TransferRegistry::new(bus);
+        let id = reg.begin_new(
+            TransferOp::LocalCopy {
+                from: PathBuf::from("a"),
+                to: PathBuf::from("b"),
+            },
+            SessionId(1),
+            "local",
+            jsh_core::TransferDirection::Download,
+            "a".into(),
+            "a".into(),
+            "a".into(),
+            10,
+            false,
+        );
+        let msg = fail_transfer(&reg, id, "boom".into());
+        assert_eq!(msg, "boom");
+        let record = reg.get(id).unwrap();
+        assert_eq!(record.state, "failed");
+        assert_eq!(record.error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn wmi_output_requires_complete_end_marker_line() {
+        let marker = wmi_end_marker();
+        assert_ne!(marker, wmi_end_marker(), "每次命令哨兵必须唯一");
+        let body = "第一行\r\n第二行\r\n";
+        let data = format!("{body}{marker}\r\n");
+        assert_eq!(
+            parse_wmi_output(data.as_bytes(), &marker).as_deref(),
+            Some(body),
+            "看到结束哨兵后应返回之前完整输出"
+        );
+        // 只有正文、哨兵不完整或还缺换行时都视为未完成，不能按“稳定”提前返回。
+        assert!(parse_wmi_output(body.as_bytes(), &marker).is_none());
+        assert!(parse_wmi_output(format!("{body}{marker}").as_bytes(), &marker).is_none());
+        assert!(parse_wmi_output(format!("{body}__JSH_WMI_END_").as_bytes(), &marker).is_none());
+        // 正文中恰巧出现过相似文字时，以最后一个真正哨兵为准。
+        let tricky = format!("echo {marker}\r\nreal-output\r\n{marker}\r\n");
+        assert_eq!(
+            parse_wmi_output(tricky.as_bytes(), &marker).as_deref(),
+            Some(format!("echo {marker}\r\nreal-output\r\n").as_str())
+        );
     }
 
     #[cfg(windows)]

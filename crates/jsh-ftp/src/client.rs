@@ -366,6 +366,15 @@ impl FtpSession {
         self.run_data_command_progress(&cmd, None, None).await
     }
 
+    /// 下载文件（RETR），按 `max_bytes` 流式限长；超过上限立即中止数据连接并同步控制回复。
+    ///
+    /// 旧调用方先全量读入内存再校验大小，超大/被替换成超大的文件会先耗尽内存；
+    /// 这里在接收循环中累计检查，超限时读取掉服务器最终回复，避免控制连接错位。
+    pub async fn read_file_capped(&mut self, path: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let cmd = format!("RETR {}", command_arg(path)?);
+        self.run_data_command_capped(&cmd, max_bytes).await
+    }
+
     /// 下载文件并按块上报进度。总数通过 best-effort 的 `SIZE` 获取，不支持时为 0。
     /// 与 [`Self::read_file`] 共用同一数据连接实现，保持旧 API 完全兼容。
     pub async fn read_file_stream(
@@ -696,15 +705,21 @@ impl FtpSession {
             }
         };
         let mut file = if start > 0 {
-            tokio::fs::OpenOptions::new()
-                .append(true)
-                .open(local)
-                .await
-                .map_err(|e| DomainError::user(format!("打开本地文件失败: {e}")))?
+            match tokio::fs::OpenOptions::new().append(true).open(local).await {
+                Ok(file) => file,
+                Err(e) => {
+                    self.abort_data_transfer(data).await;
+                    return Err(DomainError::user(format!("打开本地文件失败: {e}")));
+                }
+            }
         } else {
-            tokio::fs::File::create(local)
-                .await
-                .map_err(|e| DomainError::user(format!("创建本地文件失败: {e}")))?
+            match tokio::fs::File::create(local).await {
+                Ok(file) => file,
+                Err(e) => {
+                    self.abort_data_transfer(data).await;
+                    return Err(DomainError::user(format!("创建本地文件失败: {e}")));
+                }
+            }
         };
         let bytes = self
             .download_to_file(
@@ -1201,10 +1216,18 @@ impl FtpSession {
     ) -> Result<()> {
         let mut sent = 0u64;
         for chunk in payload.chunks(TRANSFER_CHUNK) {
-            tokio::time::timeout(self.timeout, data.write_all(chunk))
-                .await
-                .map_err(|_| timeout_error())?
-                .map_err(net_error)?;
+            let write_res = tokio::time::timeout(self.timeout, data.write_all(chunk)).await;
+            match write_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    self.abort_data_transfer(data).await;
+                    return Err(net_error(e));
+                }
+                Err(_) => {
+                    self.abort_data_transfer(data).await;
+                    return Err(timeout_error());
+                }
+            }
             sent += chunk.len() as u64;
             on_progress(base + sent, total);
         }
@@ -1213,12 +1236,37 @@ impl FtpSession {
 
     /// 结束上传（关闭数据写端）并读取最终回复。
     async fn finish_upload(&mut self, mut data: FtpStream, command: &str) -> Result<()> {
-        tokio::time::timeout(self.timeout, data.shutdown())
-            .await
-            .map_err(|_| timeout_error())?
-            .map_err(net_error)?;
+        let shutdown_res = tokio::time::timeout(self.timeout, data.shutdown()).await;
+        match shutdown_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.abort_data_transfer(data).await;
+                return Err(net_error(e));
+            }
+            Err(_) => {
+                self.abort_data_transfer(data).await;
+                return Err(timeout_error());
+            }
+        }
         drop(data);
-        let resp = self.read_response().await?;
+        self.finish_data_response(command).await
+    }
+
+    /// 控制连接回复不可信时关闭会话：宁可后续命令报错，也不能让回复错位。
+    async fn invalidate_control(&mut self) {
+        self.closed = true;
+        let _ = self.control.shutdown().await;
+    }
+
+    /// 读取数据命令最终回复；连接错误/超时时关闭控制连接，避免后续命令错位。
+    async fn finish_data_response(&mut self, command: &str) -> Result<()> {
+        let resp = match self.read_response().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                self.invalidate_control().await;
+                return Err(e);
+            }
+        };
         if !resp.is_success() {
             return Err(proto_error(format!(
                 "{command} 传输失败[{}]: {}",
@@ -1226,6 +1274,12 @@ impl FtpSession {
             )));
         }
         Ok(())
+    }
+
+    /// 数据连接中途出错/取消的统一出口：丢弃数据连接并同步控制连接最终回复。
+    async fn abort_data_transfer(&mut self, data: FtpStream) {
+        drop(data);
+        self.sync_after_data_abort().await;
     }
 
     /// 数据命令中途取消/出错后同步控制连接：关闭数据连接后读掉服务器的最终回复。
@@ -1240,10 +1294,7 @@ impl FtpSession {
         .await
         {
             Ok(Ok(_)) => {}
-            _ => {
-                self.closed = true;
-                let _ = self.control.shutdown().await;
-            }
+            _ => self.invalidate_control().await,
         }
     }
 
@@ -1264,22 +1315,36 @@ impl FtpSession {
         loop {
             if cancel() {
                 // 已发出的数据保留在远端（APPE/REST 可续传）；先同步控制连接。
-                let _ = data.shutdown().await;
-                drop(data);
-                self.sync_after_data_abort().await;
+                self.abort_data_transfer(data).await;
                 return Err(DomainError::Cancelled);
             }
-            let n = tokio::time::timeout(self.timeout, file.read(&mut chunk))
-                .await
-                .map_err(|_| timeout_error())?
-                .map_err(|e| DomainError::user(format!("读取本地文件失败: {e}")))?;
+            let read_res = tokio::time::timeout(self.timeout, file.read(&mut chunk)).await;
+            let n = match read_res {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    self.abort_data_transfer(data).await;
+                    return Err(DomainError::user(format!("读取本地文件失败: {e}")));
+                }
+                Err(_) => {
+                    self.abort_data_transfer(data).await;
+                    return Err(timeout_error());
+                }
+            };
             if n == 0 {
                 break;
             }
-            tokio::time::timeout(self.timeout, data.write_all(&chunk[..n]))
-                .await
-                .map_err(|_| timeout_error())?
-                .map_err(net_error)?;
+            let write_res = tokio::time::timeout(self.timeout, data.write_all(&chunk[..n])).await;
+            match write_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    self.abort_data_transfer(data).await;
+                    return Err(net_error(e));
+                }
+                Err(_) => {
+                    self.abort_data_transfer(data).await;
+                    return Err(timeout_error());
+                }
+            }
             sent += n as u64;
             on_progress(base + sent, total);
         }
@@ -1303,31 +1368,33 @@ impl FtpSession {
         loop {
             if cancel() {
                 // 本地已写入的字节即续传偏移；保留数据，但先同步控制连接。
-                drop(data);
-                self.sync_after_data_abort().await;
+                self.abort_data_transfer(data).await;
                 return Err(DomainError::Cancelled);
             }
-            let n = tokio::time::timeout(self.timeout, data.read(&mut chunk))
-                .await
-                .map_err(|_| timeout_error())?
-                .map_err(net_error)?;
+            let read_res = tokio::time::timeout(self.timeout, data.read(&mut chunk)).await;
+            let n = match read_res {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    self.abort_data_transfer(data).await;
+                    return Err(net_error(e));
+                }
+                Err(_) => {
+                    self.abort_data_transfer(data).await;
+                    return Err(timeout_error());
+                }
+            };
             if n == 0 {
                 break;
             }
-            file.write_all(&chunk[..n])
-                .await
-                .map_err(|e| DomainError::user(format!("写入本地文件失败: {e}")))?;
+            if let Err(e) = file.write_all(&chunk[..n]).await {
+                self.abort_data_transfer(data).await;
+                return Err(DomainError::user(format!("写入本地文件失败: {e}")));
+            }
             received += n as u64;
             on_progress(base + received, total.max(base + received));
         }
         drop(data);
-        let resp = self.read_response().await?;
-        if !resp.is_success() {
-            return Err(proto_error(format!(
-                "{command} 传输失败[{}]: {}",
-                resp.code, resp.text
-            )));
-        }
+        self.finish_data_response(command).await?;
         Ok(received)
     }
 
@@ -1419,7 +1486,13 @@ impl FtpSession {
                 Ok(true)
             }
             DataCommandStart::Ready(data) => {
-                let mut file = Self::open_local_at(local, base).await?;
+                let mut file = match Self::open_local_at(local, base).await {
+                    Ok(file) => file,
+                    Err(e) => {
+                        self.abort_data_transfer(data).await;
+                        return Err(e);
+                    }
+                };
                 self.upload_file_chunks(data, &mut file, base, total, &cmd, on_progress, cancel)
                     .await?;
                 Ok(true)
@@ -1453,7 +1526,13 @@ impl FtpSession {
                 Ok(true)
             }
             DataCommandStart::Ready(data) => {
-                let mut file = Self::open_local_at(local, base).await?;
+                let mut file = match Self::open_local_at(local, base).await {
+                    Ok(file) => file,
+                    Err(e) => {
+                        self.abort_data_transfer(data).await;
+                        return Err(e);
+                    }
+                };
                 self.upload_file_chunks(data, &mut file, base, total, &cmd, on_progress, cancel)
                     .await?;
                 Ok(true)
@@ -1481,7 +1560,13 @@ impl FtpSession {
                 Ok(())
             }
             DataCommandStart::Ready(data) => {
-                let mut file = Self::open_local_at(local, 0).await?;
+                let mut file = match Self::open_local_at(local, 0).await {
+                    Ok(file) => file,
+                    Err(e) => {
+                        self.abort_data_transfer(data).await;
+                        return Err(e);
+                    }
+                };
                 self.upload_file_chunks(data, &mut file, 0, total, &cmd, on_progress, cancel)
                     .await
             }
@@ -1538,19 +1623,35 @@ impl FtpSession {
             let total = bytes.len() as u64;
             let mut sent = 0u64;
             for chunk in bytes.chunks(TRANSFER_CHUNK) {
-                tokio::time::timeout(self.timeout, data.write_all(chunk))
-                    .await
-                    .map_err(|_| timeout_error())?
-                    .map_err(net_error)?;
+                let write_res = tokio::time::timeout(self.timeout, data.write_all(chunk)).await;
+                match write_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        self.abort_data_transfer(data).await;
+                        return Err(net_error(e));
+                    }
+                    Err(_) => {
+                        self.abort_data_transfer(data).await;
+                        return Err(timeout_error());
+                    }
+                }
                 sent += chunk.len() as u64;
                 if let Some(cb) = on_progress.as_mut() {
                     cb(sent, total);
                 }
             }
-            tokio::time::timeout(self.timeout, data.shutdown())
-                .await
-                .map_err(|_| timeout_error())?
-                .map_err(net_error)?;
+            let shutdown_res = tokio::time::timeout(self.timeout, data.shutdown()).await;
+            match shutdown_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    self.abort_data_transfer(data).await;
+                    return Err(net_error(e));
+                }
+                Err(_) => {
+                    self.abort_data_transfer(data).await;
+                    return Err(timeout_error());
+                }
+            }
         }
 
         let mut buf = Vec::new();
@@ -1571,18 +1672,54 @@ impl FtpSession {
         };
         drop(data);
         if let Err(e) = read_result {
-            // 数据连接读失败时也要读掉最终回复，否则控制连接永久错位。
+            // 数据连接读失败/超时也要读掉最终回复或关闭控制连接，否则后续命令永久错位。
             self.sync_after_data_abort().await;
             return Err(e);
         }
 
-        let final_resp = self.read_response().await?;
-        if !final_resp.is_success() {
-            return Err(proto_error(format!(
-                "{command} 传输失败[{}]: {}",
-                final_resp.code, final_resp.text
-            )));
+        self.finish_data_response(command).await?;
+        Ok(buf)
+    }
+
+    /// 流式下载并按 `max_bytes` 限制：超限立即中止数据连接并同步最终回复。
+    async fn run_data_command_capped(&mut self, command: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let mut data = match self.start_data_command(command).await? {
+            DataCommandStart::Ready(data) => data,
+            DataCommandStart::NoData => return Ok(Vec::new()),
+            DataCommandStart::Rejected(resp) => {
+                return Err(proto_error(format!(
+                    "{command} 失败[{}]: {}",
+                    resp.code, resp.text
+                )))
+            }
+        };
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; TRANSFER_CHUNK];
+        loop {
+            let read_res = tokio::time::timeout(self.timeout, data.read(&mut chunk)).await;
+            let n = match read_res {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    self.abort_data_transfer(data).await;
+                    return Err(net_error(e));
+                }
+                Err(_) => {
+                    self.abort_data_transfer(data).await;
+                    return Err(timeout_error());
+                }
+            };
+            if (buf.len() as u64).saturating_add(n as u64) > max_bytes {
+                self.abort_data_transfer(data).await;
+                return Err(DomainError::user(format!(
+                    "文件过大（超过 {} MB 上限），已中止下载",
+                    max_bytes / 1048576
+                )));
+            }
+            buf.extend_from_slice(&chunk[..n]);
         }
+        drop(data);
+        self.finish_data_response(command).await?;
         Ok(buf)
     }
 }

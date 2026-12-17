@@ -18,13 +18,23 @@ async fn server_init_block<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) {
 
 /// 可指定帧缓冲尺寸的 ServerInit；同时校验客户端声明了新增的 ZRLE/Tight 与伪编码。
 async fn server_init_block_wh<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, w: u16, h: u16) {
+    server_init_block_with_name(s, w, h, &[]).await
+}
+
+async fn server_init_block_with_name<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    w: u16,
+    h: u16,
+    name: &[u8],
+) {
     let mut init = [0u8; 1];
     s.read_exact(&mut init).await.unwrap();
     let mut si = Vec::new();
     si.extend_from_slice(&w.to_be_bytes()); // width
     si.extend_from_slice(&h.to_be_bytes()); // height
     si.extend_from_slice(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0]);
-    si.extend_from_slice(&0u32.to_be_bytes()); // name length
+    si.extend_from_slice(&(name.len() as u32).to_be_bytes()); // name length
+    si.extend_from_slice(name);
     s.write_all(&si).await.unwrap();
     let mut pf = [0u8; 20];
     s.read_exact(&mut pf).await.unwrap();
@@ -167,6 +177,55 @@ async fn vnc_handshake_and_raw_frame_decode() {
     assert_eq!(&rgba[0..4], &[255, 0, 0, 255], "第一像素应为红色");
     assert_eq!(&rgba[4..8], &[0, 255, 0, 255], "第二像素应为绿色");
 
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn vnc_handshake_drains_long_desktop_name_without_desync() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut ver = [0u8; 12];
+        s.read_exact(&mut ver).await.unwrap();
+        s.write_all(&[1, 1]).await.unwrap();
+        let mut sel = [0u8; 1];
+        s.read_exact(&mut sel).await.unwrap();
+        s.write_all(&[0, 0, 0, 0]).await.unwrap();
+
+        // 桌面名远大于 4096：客户端必须排空剩余字节，否则会把名称尾部当成
+        // SetPixelFormat/SetEncodings 或后续帧数据导致协议错位。
+        let long_name: Vec<u8> = (0..5000).map(|i| b'a' + (i % 26) as u8).collect();
+        server_init_block_with_name(&mut s, 1, 1, &long_name).await;
+
+        let mut req = [0u8; 10];
+        s.read_exact(&mut req).await.unwrap();
+        assert_eq!(req[0], 3, "应为 FramebufferUpdateRequest");
+        let mut update = Vec::new();
+        update.push(0);
+        update.push(0);
+        update.extend_from_slice(&1u16.to_be_bytes());
+        update.extend_from_slice(&0u16.to_be_bytes());
+        update.extend_from_slice(&0u16.to_be_bytes());
+        update.extend_from_slice(&1u16.to_be_bytes());
+        update.extend_from_slice(&1u16.to_be_bytes());
+        update.extend_from_slice(&0i32.to_be_bytes());
+        update.extend_from_slice(&[0, 0, 255, 0]);
+        s.write_all(&update).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    });
+
+    let mut client = VncClient::connect("127.0.0.1", port, &VncCredentials::default())
+        .await
+        .unwrap();
+    assert_eq!(client.framebuffer.width, 1);
+    assert_eq!(client.framebuffer.height, 1);
+    client.request_full_update().await.unwrap();
+    let rects = client.read_update().await.unwrap();
+    assert_eq!(rects, 1);
+    assert_eq!(&client.framebuffer.rgba()[0..4], &[255, 0, 0, 255]);
     server.await.unwrap();
 }
 

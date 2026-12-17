@@ -47,43 +47,78 @@ fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// 单条 SSE 事件缓冲上限，防止服务端持续发送无空行分隔的数据耗尽内存。
+const MAX_SSE_BUFFER: usize = 1024 * 1024;
+
 /// 只在收到完整空行分隔的 SSE 块后才做 UTF-8 解码，避免跨 chunk 切断多字节字符。
 #[derive(Default)]
 struct SseDecoder {
     raw: Vec<u8>,
+    /// 已消费块起点（raw[..start] 不再属于未处理数据）。
+    start: usize,
+    /// 下次扫描分隔符的起始索引，避免每个 chunk 从头 O(n²) 重扫。
+    scan_from: usize,
 }
 
 impl SseDecoder {
-    fn push(&mut self, bytes: &[u8]) {
+    fn push(&mut self, bytes: &[u8]) -> Result<()> {
+        let pending = self.raw.len().saturating_sub(self.start);
+        if pending.saturating_add(bytes.len()) > MAX_SSE_BUFFER {
+            return Err(DomainError::protocol(
+                "ai",
+                "Anthropic SSE 流式缓冲超过上限（服务端未发送事件空行分隔）",
+            ));
+        }
         self.raw.extend_from_slice(bytes);
+        Ok(())
     }
 
     fn next_block(&mut self) -> Option<String> {
-        let lf = self
-            .raw
+        let from = self.scan_from.max(self.start).min(self.raw.len());
+        let lf = self.raw[from..]
             .windows(2)
             .position(|w| w == b"\n\n")
-            .map(|p| p + 2);
-        let crlf = self
-            .raw
+            .map(|p| from + p + 2);
+        let crlf = self.raw[from..]
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
-            .map(|p| p + 4);
+            .map(|p| from + p + 4);
         let end = match (lf, crlf) {
             (Some(a), Some(b)) => a.min(b),
             (Some(a), None) => a,
             (None, Some(b)) => b,
-            (None, None) => return None,
+            (None, None) => {
+                self.scan_from = self.raw.len().saturating_sub(3).max(self.start);
+                return None;
+            }
         };
-        let block: Vec<u8> = self.raw.drain(..end).collect();
+        let block = self.raw[self.start..end].to_vec();
+        self.start = end;
+        self.scan_from = self.start;
+        if self.start >= self.raw.len() {
+            self.raw.clear();
+            self.start = 0;
+            self.scan_from = 0;
+        } else if self.start >= 64 * 1024 {
+            self.raw.drain(..self.start);
+            self.scan_from = self.scan_from.saturating_sub(self.start);
+            self.start = 0;
+        }
         Some(String::from_utf8_lossy(&block).into_owned())
     }
 
     fn finish(&mut self) -> Option<String> {
-        if self.raw.is_empty() {
+        let tail = &self.raw[self.start.min(self.raw.len())..];
+        if tail.is_empty() {
+            self.raw.clear();
+            self.start = 0;
+            self.scan_from = 0;
             return None;
         }
-        let block = std::mem::take(&mut self.raw);
+        let block = tail.to_vec();
+        self.raw.clear();
+        self.start = 0;
+        self.scan_from = 0;
         Some(String::from_utf8_lossy(&block).into_owned())
     }
 }
@@ -388,7 +423,7 @@ impl LlmProvider for AnthropicProvider {
                     ))
                 }
             };
-            decoder.push(&chunk);
+            decoder.push(&chunk)?;
             let mut done = false;
             while let Some(block) = decoder.next_block() {
                 if events_from_block(&block, &mut events, &mut assembler) {
@@ -492,13 +527,28 @@ mod tests {
             .position(|w| w == "中".as_bytes())
             .unwrap();
         let mut decoder = SseDecoder::default();
-        decoder.push(&bytes[..zh_start + 1]);
+        decoder.push(&bytes[..zh_start + 1]).unwrap();
         assert!(decoder.next_block().is_none());
-        decoder.push(&bytes[zh_start + 1..]);
+        decoder.push(&bytes[zh_start + 1..]).unwrap();
         let block = decoder.next_block().unwrap();
         let mut events = Vec::new();
         events_from_block(&block, &mut events, &mut ToolCallAssembler::default());
         assert_eq!(events, vec![StreamEvent::Token("中文".to_string())]);
+    }
+
+    #[test]
+    fn decoder_rejects_overlong_unterminated_buffer() {
+        let mut decoder = SseDecoder::default();
+        let chunk = vec![b'y'; 64 * 1024];
+        let mut rejected = false;
+        for _ in 0..(MAX_SSE_BUFFER / chunk.len() + 2) {
+            if let Err(e) = decoder.push(&chunk) {
+                assert!(e.to_string().contains("上限"), "{e}");
+                rejected = true;
+                break;
+            }
+        }
+        assert!(rejected, "超过 MAX_SSE_BUFFER 必须返回错误");
     }
 
     /// 解析一串 SSE 块（保持块顺序，工具调用在 content_block_stop 时产出）。

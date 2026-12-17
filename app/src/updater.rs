@@ -278,11 +278,34 @@ fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
         let mut parts = trimmed.split_whitespace();
         let hash = parts.next()?;
         let name = parts.next()?.trim_start_matches('*');
-        if name.eq_ignore_ascii_case(asset_name) && hash.len() == 64 {
+        if name.eq_ignore_ascii_case(asset_name)
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return Some(hash.to_lowercase());
         }
     }
     None
+}
+
+/// 更新校验文件地址必须是 HTTPS；缺失或非 HTTPS 一律拒绝，绝不允许跳过校验。
+fn validate_update_checksums_url(checksums_url: Option<&str>) -> Result<&str, String> {
+    match checksums_url.map(str::trim) {
+        Some(url) if url.starts_with("https://") => Ok(url),
+        Some(url) => Err(format!("更新校验文件地址必须为 HTTPS，拒绝使用: {url}")),
+        None => Err("缺少 SHA-256 校验文件地址，拒绝安装未校验的更新包".into()),
+    }
+}
+
+/// 用 SHA256SUMS 文本校验实际下载哈希：必须解析到目标资产的 64 位十六进制哈希且一致。
+fn verify_update_sha256(actual_sha: &str, sums_text: &str, asset_name: &str) -> Result<(), String> {
+    let expected = parse_sha256_for_asset(sums_text, asset_name).ok_or_else(|| {
+        format!("SHA256SUMS 中未找到更新包 {asset_name} 的有效 64 位 SHA-256 校验值")
+    })?;
+    if actual_sha.to_ascii_lowercase() != expected {
+        return Err("更新包 SHA-256 校验不匹配，已中止更新".into());
+    }
+    Ok(())
 }
 
 fn update_staging_dir() -> PathBuf {
@@ -373,11 +396,11 @@ pub async fn download_update(
     let _ = tokio::fs::remove_file(&part_path).await;
 
     let emit_progress = |phase: &str, downloaded: u64, total: u64, message: &str| {
-        let percent = if total > 0 {
-            ((downloaded.saturating_mul(100)) / total).min(100) as u8
-        } else {
-            0
-        };
+        let percent = (downloaded
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(0))
+        .min(100) as u8;
         let _ = app.emit(
             "update:progress",
             UpdateProgressEvent {
@@ -442,21 +465,31 @@ pub async fn download_update(
     );
 
     let actual_sha = format!("{:x}", hasher.finalize());
-    if let Some(sums_url) = checksums_url.filter(|u| u.starts_with("https://")) {
-        if let Ok(sums_resp) = client.get(&sums_url).send().await {
-            if sums_resp.status().is_success() {
-                if let Ok(sums_text) = sums_resp.text().await {
-                    if let Some(expected_sha) = parse_sha256_for_asset(&sums_text, safe_name) {
-                        if actual_sha != expected_sha {
-                            let _ = tokio::fs::remove_file(&part_path).await;
-                            let msg = "更新包 SHA-256 校验不匹配，已中止更新".to_string();
-                            emit_progress("error", downloaded, total.max(downloaded), &msg);
-                            return Err(msg);
-                        }
-                    }
-                }
-            }
+    let checksum_result: Result<(), String> = async {
+        // 校验为强制项：必须提供 HTTPS checksums URL、下载成功、解析到 64 位哈希并匹配。
+        let sums_url = validate_update_checksums_url(checksums_url.as_deref())?;
+        let sums_resp = client
+            .get(sums_url)
+            .send()
+            .await
+            .map_err(|e| format!("下载 SHA-256 校验文件失败: {e}"))?;
+        if !sums_resp.status().is_success() {
+            return Err(format!(
+                "下载 SHA-256 校验文件失败（HTTP {}）",
+                sums_resp.status()
+            ));
         }
+        let sums_text = sums_resp
+            .text()
+            .await
+            .map_err(|e| format!("读取 SHA-256 校验文件失败: {e}"))?;
+        verify_update_sha256(&actual_sha, &sums_text, safe_name)
+    }
+    .await;
+    if let Err(msg) = checksum_result {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        emit_progress("error", downloaded, total.max(downloaded), &msg);
+        return Err(msg);
     }
 
     let _ = tokio::fs::remove_file(&final_path).await;
@@ -566,10 +599,7 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 #[cfg(any(windows, test))]
 fn build_windows_update_command(installer_path: &Path, install_dir: Option<&Path>) -> String {
     let raw = installer_path.to_string_lossy();
-    let escaped = raw
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&raw)
-        .replace('"', "");
+    let escaped = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('"', "");
     let safe_dir = install_dir
         .map(|d| {
             let s = d.to_string_lossy();
@@ -582,12 +612,10 @@ fn build_windows_update_command(installer_path: &Path, install_dir: Option<&Path
                     .any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | ';'))
         });
     match safe_dir {
-        Some(dir) => format!(
-            "ping -n 2 127.0.0.1 >nul && start \"\" \"{escaped}\" /P /UPDATE /R /D={dir}"
-        ),
-        None => format!(
-            "ping -n 2 127.0.0.1 >nul && start \"\" \"{escaped}\" /P /UPDATE /R"
-        ),
+        Some(dir) => {
+            format!("ping -n 2 127.0.0.1 >nul && start \"\" \"{escaped}\" /P /UPDATE /R /D={dir}")
+        }
+        None => format!("ping -n 2 127.0.0.1 >nul && start \"\" \"{escaped}\" /P /UPDATE /R"),
     }
 }
 
@@ -619,6 +647,31 @@ mod tests {
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
         assert!(parse_sha256_for_asset(sums, "missing.zip").is_none());
+        // 64 字符但不是十六进制（含非 hex 字符）必须视为无效校验值。
+        let bad = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  app.exe\n";
+        assert!(parse_sha256_for_asset(bad, "app.exe").is_none());
+    }
+
+    #[test]
+    fn checksum_verification_is_mandatory() {
+        let actual = "a".repeat(64);
+        let asset = "app.exe";
+        assert!(validate_update_checksums_url(Some("https://example.com/SHA256SUMS.txt")).is_ok());
+        assert!(validate_update_checksums_url(Some("http://example.com/SHA256SUMS.txt")).is_err());
+        assert!(validate_update_checksums_url(None).is_err());
+
+        let sums = format!("{actual}  {asset}\n");
+        assert!(verify_update_sha256(&actual, &sums, asset).is_ok());
+        assert!(verify_update_sha256(&"b".repeat(64), &sums, asset)
+            .unwrap_err()
+            .contains("不匹配"));
+        assert!(verify_update_sha256(&actual, "", asset)
+            .unwrap_err()
+            .contains("未找到"));
+        let bad_hash = format!("{}  {asset}\n", "z".repeat(64));
+        assert!(verify_update_sha256(&actual, &bad_hash, asset).is_err());
+        // URI 大小写/空白也不应让校验被静默跳过。
+        assert!(validate_update_checksums_url(Some(" https://example.com/sums ")).is_ok());
     }
 
     #[test]

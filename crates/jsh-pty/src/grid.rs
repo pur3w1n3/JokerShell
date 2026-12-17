@@ -568,20 +568,33 @@ impl vte::Perform for TerminalGrid {
             'J' => self.erase_display(p0 as u8),
             'K' => self.erase_line(p0 as u8),
             'P' => {
-                // 删除字符
-                for _ in 0..p0.max(1) {
-                    for c in self.cursor_col..self.cols - 1 {
-                        let i = self.idx(self.cursor_row, c);
-                        self.cells[i] = self.cells[i + 1];
-                    }
-                    let i = self.idx(self.cursor_row, self.cols - 1);
-                    self.cells[i] = Cell::default();
+                // 删除字符：一次最多删除本行剩余列数，批量搬移避免超大参数循环卡死。
+                let n = p0.max(1).min(self.cols - self.cursor_col);
+                let row_start = self.idx(self.cursor_row, 0);
+                let col = self.cursor_col;
+                self.cells
+                    .copy_within(row_start + col + n..row_start + self.cols, row_start + col);
+                for cell in &mut self.cells[row_start + self.cols - n..row_start + self.cols] {
+                    *cell = Cell::default();
                 }
             }
             'm' => self.apply_sgr(&groups),
             'S' => {
-                for _ in 0..p0.max(1) {
-                    self.scroll_up_one();
+                // 向上滚动：参数裁剪到 rows 并批量搬运，每个旧顶行最多进一次回滚缓冲。
+                let n = p0.max(1).min(self.rows);
+                for row in 0..n {
+                    let start = self.idx(row, 0);
+                    let removed = self.cells[start..start + self.cols].to_vec();
+                    self.scrollback.push_back(removed);
+                    while self.scrollback.len() > self.max_scrollback {
+                        self.scrollback.pop_front();
+                    }
+                }
+                let shift = n * self.cols;
+                self.cells.copy_within(shift.., 0);
+                let len = self.cells.len();
+                for cell in &mut self.cells[len - shift..] {
+                    *cell = Cell::default();
                 }
             }
             _ => {}
@@ -755,5 +768,32 @@ mod tests {
         assert_eq!(g.scrollback.len(), 1);
         let sb: String = g.scrollback[0].iter().map(|c| c.ch).collect();
         assert_eq!(sb, "DEF");
+    }
+
+    #[test]
+    fn csi_delete_chars_clamps_huge_param() {
+        let mut g = TerminalGrid::new(6, 2);
+        g.advance(b"abcdef\r\n123456\x1b[1;2H");
+        // 从列 1 删除超多字符（65535）：应清掉 col1..end，保留首列。
+        g.advance(b"\x1b[65535P");
+        let l0: String = g.screen_line(0).iter().map(|c| c.ch).collect();
+        assert_eq!(l0, "a     ");
+        // 第二行不受影响。
+        let l1: String = g.screen_line(1).iter().map(|c| c.ch).collect();
+        assert_eq!(l1, "123456");
+    }
+
+    #[test]
+    fn csi_scroll_up_clamps_huge_param_and_keeps_scrollback_bounded() {
+        let mut g = TerminalGrid::new(4, 3);
+        g.advance(b"1111\r\n2222\r\n3333");
+        g.advance(b"\x1b[65535S");
+        // 全部旧行进入回滚缓冲（最多 max_scrollback 行），屏幕清空且不长时间卡死。
+        assert_eq!(g.scrollback.len(), 3);
+        for row in 0..3 {
+            let line: String = g.screen_line(row).iter().map(|c| c.ch).collect();
+            assert_eq!(line, "    ");
+        }
+        assert_eq!(g.scrollback.len(), g.max_scrollback.min(3));
     }
 }

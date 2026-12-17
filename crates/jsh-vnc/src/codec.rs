@@ -538,20 +538,30 @@ pub fn decode_tight_pixels(
                 return Err(DomainError::protocol("vnc", "Tight 调色板尺寸非法"));
             }
             if colors.len() <= 2 {
-                let row_bytes = width.div_ceil(8);
-                let need = row_bytes
-                    .checked_mul(height)
-                    .ok_or_else(|| DomainError::protocol("vnc", "Tight 矩形尺寸溢出"))?;
-                if data.len() < need {
-                    return Err(DomainError::protocol("vnc", "Tight 调色板位数据不足"));
-                }
-                for y in 0..height {
-                    for x in 0..width {
-                        let byte = data[y * row_bytes + x / 8];
-                        let idx = ((byte >> (7 - (x % 8))) & 1) as usize;
-                        let c = &colors[idx];
-                        let off = (y * width + x) * BPP;
-                        out[off..off + BPP].copy_from_slice(c);
+                if colors.len() == 1 {
+                    // 单色调色板：Tight 规范下无像素位数据，所有像素直接取唯一颜色。
+                    let c = &colors[0];
+                    for i in 0..pixels {
+                        out[i * BPP..(i + 1) * BPP].copy_from_slice(c);
+                    }
+                } else {
+                    let row_bytes = width.div_ceil(8);
+                    let need = row_bytes
+                        .checked_mul(height)
+                        .ok_or_else(|| DomainError::protocol("vnc", "Tight 矩形尺寸溢出"))?;
+                    if data.len() < need {
+                        return Err(DomainError::protocol("vnc", "Tight 调色板位数据不足"));
+                    }
+                    for y in 0..height {
+                        for x in 0..width {
+                            let byte = data[y * row_bytes + x / 8];
+                            let idx = ((byte >> (7 - (x % 8))) & 1) as usize;
+                            let c = colors.get(idx).ok_or_else(|| {
+                                DomainError::protocol("vnc", "Tight 调色板索引越界")
+                            })?;
+                            let off = (y * width + x) * BPP;
+                            out[off..off + BPP].copy_from_slice(c);
+                        }
                     }
                 }
             } else {
@@ -918,6 +928,21 @@ mod tests {
         assert_eq!(&px[4..8], &[0, 255, 0, 0]);
         assert_eq!(tight_data_size(2, 1, Some(2)), 1);
         assert_eq!(tight_data_size(2, 1, None), 6);
+    }
+
+    #[test]
+    fn tight_palette_single_color_does_not_panic() {
+        // 回归：1 色调色板旧实现走 2 色位图分支，索引 1 会 colors[1] 越界 panic。
+        let colors = vec![[0, 0, 255, 0]];
+        let px = decode_tight_pixels(&[], 3, 2, TightFilter::Palette { colors }).unwrap();
+        assert_eq!(px.len(), 3 * 2 * 4);
+        for chunk in px.chunks_exact(4) {
+            assert_eq!(chunk, &[0, 0, 255, 0]);
+        }
+        // 即使多给了 bit 数据也不应越界 panic，仍按单色填充。
+        let colors = vec![[0, 255, 0, 0]];
+        let px = decode_tight_pixels(&[0xff, 0xff], 2, 2, TightFilter::Palette { colors }).unwrap();
+        assert!(px.chunks_exact(4).all(|c| c == [0, 255, 0, 0]));
     }
 
     #[test]

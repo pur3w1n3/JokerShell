@@ -166,6 +166,35 @@ mod tls_policy_tests {
 
 // ─── 流抽象：明文 TCP 或 TLS，同一套 AsyncRead/AsyncWrite ───────────────
 
+/// ServerInit 桌面名最大保留字节数（超出部分必须读取并丢弃以保持流对齐）。
+const MAX_DESKTOP_NAME_KEEP: usize = 4096;
+
+/// 按 `name_len` 从流中读取 ServerInit 桌面名，最多保留前 4096 字节并丢弃剩余。
+async fn read_server_init_name<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    name_len: usize,
+) -> Result<Vec<u8>> {
+    let keep = name_len.min(MAX_DESKTOP_NAME_KEEP);
+    let mut name = vec![0u8; keep];
+    if keep > 0 {
+        stream
+            .read_exact(&mut name)
+            .await
+            .map_err(|e| DomainError::protocol("vnc", format!("读取桌面名失败: {e}")))?;
+    }
+    let mut remaining = name_len - keep;
+    let mut discard = [0u8; 4096];
+    while remaining > 0 {
+        let want = remaining.min(discard.len());
+        stream
+            .read_exact(&mut discard[..want])
+            .await
+            .map_err(|e| DomainError::protocol("vnc", format!("排空桌面名剩余数据失败: {e}")))?;
+        remaining -= want;
+    }
+    Ok(name)
+}
+
 enum VncStream {
     Tcp(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
@@ -748,9 +777,15 @@ impl VncClient {
             .await
             .map_err(|e| DomainError::protocol("vnc", format!("读取像素格式失败: {e}")))?;
         self.bytes_per_pixel = pf[0] as usize;
-        let name_len = self.stream.read_u32().await.unwrap_or(0) as usize;
-        let mut name = vec![0u8; name_len.min(4096)];
-        let _ = self.stream.read_exact(&mut name).await;
+        let name_len = self
+            .stream
+            .read_u32()
+            .await
+            .map_err(|e| DomainError::protocol("vnc", format!("读取桌面名长度失败: {e}")))?
+            as usize;
+        // 必须按声明的总长度排空桌面名，只保留前 4096 字节用于展示；
+        // 旧实现只读 min(name_len, 4096)，超长名称残留会错位后续像素格式/更新流。
+        let _name = read_server_init_name(&mut self.stream, name_len).await?;
 
         // 6. 请求 32bpp RGBA 像素格式 + 编码偏好
         let mut set_pf = vec![0u8; 20];
@@ -1945,6 +1980,26 @@ mod tests {
         let a = vnc_auth::challenge_response(&[0u8; 16], "abcdefgh");
         let b = vnc_auth::challenge_response(&[0u8; 16], "abcdefgh-extra");
         assert_eq!(a, b);
+    }
+
+    #[tokio::test]
+    async fn server_init_name_drains_tail_and_keeps_prefix() {
+        let data: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+        let mut cur: &[u8] = &data;
+        let kept = read_server_init_name(&mut cur, data.len()).await.unwrap();
+        assert_eq!(kept.len(), 4096, "仅保留前 4096 字节用于展示");
+        assert_eq!(kept, data[..4096]);
+        assert!(
+            cur.is_empty(),
+            "超出 4096 的桌面名必须全部排空，实际剩余 {} 字节",
+            cur.len()
+        );
+
+        let short = b"desktop";
+        let mut cur: &[u8] = short;
+        let kept = read_server_init_name(&mut cur, short.len()).await.unwrap();
+        assert_eq!(kept, short);
+        assert!(cur.is_empty());
     }
 
     /// 诊断用：抓取本地 VNC 服务的首帧 RGBA（默认忽略，不进常规测试）。

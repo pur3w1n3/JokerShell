@@ -88,6 +88,68 @@ fn validate_param(value: &str, label: &str) -> Result<(), String> {
 // 已存在路径的符号链接；对“不存在的目标”用最近已存在祖先规范化。硬链接、
 // 8.3 短文件名等绕过手段不在本策略防护范围内（MCP 是同用户进程，见文档）。
 
+/// 重解析点 / 符号链接判定：删除时只删条目本身，绝不递归进目标。
+fn is_link_like_meta(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 拒绝删除空路径、文件系统根 / 卷根（含解析符号链接后指向根的路径）。
+fn is_dangerous_local_delete_path(path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return true;
+    }
+    // 没有任何普通路径组件（"/"、"C:\"、"C:"、UNC 共享根等）都不能删除。
+    if !path
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return true;
+    }
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if resolved.parent().is_none() || resolved.file_name().is_none() {
+        return true;
+    }
+    if !resolved
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return true;
+    }
+    false
+}
+
+/// 本地安全递归删除：目录递归，符号链接 / junction 只删自身（不跟随目标）。
+fn remove_local_path_safe(path: &Path) -> Result<(), String> {
+    if is_dangerous_local_delete_path(path) {
+        return Err(format!("拒绝删除文件系统根或危险路径: {}", path.display()));
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("路径不存在或不可访问: {e}"))?;
+    if meta.is_dir() && !is_link_like_meta(&meta) {
+        let entries = std::fs::read_dir(path).map_err(|e| format!("读取目录失败: {e}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("读取目录项失败: {e}"))?;
+            remove_local_path_safe(&entry.path())?;
+        }
+        std::fs::remove_dir(path).map_err(|e| format!("删除目录失败: {e}"))?;
+    } else if std::fs::remove_file(path).is_err() {
+        // junction / 目录链接在 Windows 上是目录：remove_dir 只移除链接本身。
+        std::fs::remove_dir(path).map_err(|e| format!("删除失败: {e}"))?;
+    }
+    Ok(())
+}
+
 /// 本地工作根目录：`JSH_MCP_LOCAL_ROOT` 或进程当前目录。
 fn local_work_root() -> PathBuf {
     std::env::var_os("JSH_MCP_LOCAL_ROOT")
@@ -1425,13 +1487,7 @@ async fn delete_path(state: &AppState, args: &Value, ctx: &CallContext) -> Resul
         FileTarget::Local => {
             commands::validate_local_path(&path)?;
             check_local_path(state, ctx, &path)?;
-            let meta = std::fs::symlink_metadata(&path)
-                .map_err(|e| format!("路径不存在或不可访问: {e}"))?;
-            if meta.is_dir() {
-                std::fs::remove_dir_all(&path).map_err(|e| format!("递归删除目录失败: {e}"))?;
-            } else {
-                std::fs::remove_file(&path).map_err(|e| format!("删除文件失败: {e}"))?;
-            }
+            remove_local_path_safe(Path::new(&path))?;
             Ok(json!({ "path": path, "source": "local", "deleted": true }))
         }
         FileTarget::Session(sid) => {
@@ -1991,6 +2047,69 @@ mod tests {
         assert!(!v.contains("env-secret"), "MCP env 泄露: {v}");
         assert!(!v.contains("node"), "启动命令不应暴露: {v}");
         assert!(v.contains("srv"));
+    }
+
+    #[test]
+    fn safe_local_delete_rejects_empty_and_root_paths() {
+        assert!(remove_local_path_safe(Path::new("")).is_err());
+        assert!(remove_local_path_safe(Path::new("/")).is_err());
+        assert!(remove_local_path_safe(Path::new(".")).is_err());
+        #[cfg(windows)]
+        {
+            assert!(remove_local_path_safe(Path::new("C:\\")).is_err());
+            assert!(remove_local_path_safe(Path::new("C:")).is_err());
+        }
+        // 普通临时文件/子目录仍可正常删除。
+        let base = std::env::temp_dir().join(format!("jsh-mcp-safe-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), b"x").unwrap();
+        std::fs::write(base.join("b.txt"), b"y").unwrap();
+        remove_local_path_safe(&base).unwrap();
+        assert!(!base.exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    fn make_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link)
+        }
+    }
+
+    #[test]
+    fn safe_local_delete_removes_symlink_itself_not_target() {
+        let base =
+            std::env::temp_dir().join(format!("jsh-mcp-safe-delete-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), b"keep").unwrap();
+        let link = base.join("link");
+        match make_dir_symlink(&target, &link) {
+            Ok(()) => {
+                remove_local_path_safe(&link).unwrap();
+                assert!(
+                    std::fs::symlink_metadata(&link).is_err(),
+                    "符号链接本身应被删除"
+                );
+                assert!(
+                    target.join("keep.txt").exists(),
+                    "绝不能在删除链接时删到目标目录内容"
+                );
+                remove_local_path_safe(&target).unwrap();
+                let _ = std::fs::remove_dir_all(&base);
+            }
+            Err(_) => {
+                // Windows 无符号链接权限时跳过实际链接创建断言，仅清理测试目录。
+                let _ = std::fs::remove_dir_all(&base);
+            }
+        }
     }
 
     #[test]

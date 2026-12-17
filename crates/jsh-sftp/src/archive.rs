@@ -65,7 +65,80 @@ fn ensure_parent_within(dest_root: &Path, parent: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 把本地路径（文件或目录）打包为 .tar.gz。
+/// 打包条目数 / 目录深度 / 总字节上限（防止打包阶段被超大目录或链接环拖垮）。
+const MAX_PACK_ENTRIES: usize = 10_000;
+const MAX_PACK_DEPTH: usize = 64;
+const MAX_PACK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+struct PackStats {
+    entries: usize,
+    bytes: u64,
+}
+
+/// 递归追加目录内容：不跟随符号链接，跳过输出归档自身，并限制条目/深度/总大小。
+fn append_dir_recursive(
+    builder: &mut Builder<GzEncoder<std::fs::File>>,
+    dir: &Path,
+    archive_prefix: &Path,
+    output_canon: Option<&Path>,
+    depth: usize,
+    stats: &mut PackStats,
+) -> Result<()> {
+    if depth > MAX_PACK_DEPTH {
+        return Err(DomainError::user("打包目录层级过深，已拒绝"));
+    }
+    let mut entries = std::fs::read_dir(dir)
+        .map_err(|e| DomainError::storage(format!("读取目录失败: {e}")))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|e| DomainError::storage(format!("读取目录项失败: {e}")))?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| DomainError::storage(format!("读取文件信息失败: {e}")))?;
+        // 输出归档本身可能位于待打包目录内：正在写入的文件必须跳过，否则会打包自身。
+        if let Some(out) = output_canon {
+            if path == out
+                || (!meta.file_type().is_symlink()
+                    && std::fs::canonicalize(&path).ok().as_deref() == Some(out))
+            {
+                continue;
+            }
+        }
+        stats.entries += 1;
+        if stats.entries > MAX_PACK_ENTRIES {
+            return Err(DomainError::user("打包条目过多，已拒绝"));
+        }
+        let archive_path = archive_prefix.join(entry.file_name());
+        if meta.file_type().is_dir() {
+            builder
+                .append_dir(&archive_path, &path)
+                .map_err(|e| DomainError::storage(format!("打包目录失败: {e}")))?;
+            append_dir_recursive(
+                builder,
+                &path,
+                &archive_path,
+                output_canon,
+                depth + 1,
+                stats,
+            )?;
+        } else {
+            if meta.file_type().is_file() {
+                stats.bytes = stats.bytes.saturating_add(meta.len());
+                if stats.bytes > MAX_PACK_BYTES {
+                    return Err(DomainError::user("打包文件总大小超过上限，已拒绝"));
+                }
+            }
+            // follow_symlinks(false)：符号链接按链接条目写入，绝不读取/打包目标内容。
+            builder
+                .append_path_with_name(&path, &archive_path)
+                .map_err(|e| DomainError::storage(format!("写入归档失败: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+/// 把本地路径（文件或目录）打包为 .tar.gz。符号链接不跟随；跳过输出归档自身。
 pub fn pack_targz(source: &str, output: &str) -> Result<u64> {
     let src = Path::new(source);
     if !src.exists() {
@@ -73,28 +146,45 @@ pub fn pack_targz(source: &str, output: &str) -> Result<u64> {
     }
     let file = std::fs::File::create(output)
         .map_err(|e| DomainError::storage(format!("创建归档失败: {e}")))?;
+    let output_canon = std::fs::canonicalize(output).ok();
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
+    builder.follow_symlinks(false);
     let base = src
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "data".into());
-    if src.is_dir() {
+    let root_meta = std::fs::symlink_metadata(src)
+        .map_err(|e| DomainError::storage(format!("读取文件信息失败: {e}")))?;
+    if root_meta.file_type().is_dir() {
         builder
-            .append_dir_all(&base, src)
+            .append_dir(&base, src)
             .map_err(|e| DomainError::storage(format!("打包目录失败: {e}")))?;
-    } else {
+        let mut stats = PackStats {
+            entries: 1,
+            bytes: 0,
+        };
+        append_dir_recursive(
+            &mut builder,
+            src,
+            Path::new(&base),
+            output_canon.as_deref(),
+            1,
+            &mut stats,
+        )?;
+    } else if root_meta.file_type().is_file() {
         let mut f = std::fs::File::open(src)
             .map_err(|e| DomainError::storage(format!("打开文件失败: {e}")))?;
-        let len = std::fs::metadata(src)
-            .map_err(|e| DomainError::storage(format!("读取文件大小失败: {e}")))?
-            .len();
         let mut header = Header::new_gnu();
-        header.set_size(len);
+        header.set_size(root_meta.len());
         header.set_mode(0o644);
         header.set_cksum();
         builder
             .append_data(&mut header, &base, &mut f)
+            .map_err(|e| DomainError::storage(format!("写入归档失败: {e}")))?;
+    } else {
+        builder
+            .append_path_with_name(src, &base)
             .map_err(|e| DomainError::storage(format!("写入归档失败: {e}")))?;
     }
     let encoder = builder
@@ -316,6 +406,96 @@ mod tests {
         assert!(count >= 1);
         assert!(restored.join("source/f.txt").exists());
         let _ = std::fs::remove_file(&archive);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[cfg(any(unix, windows))]
+    fn make_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+
+    #[test]
+    fn pack_does_not_follow_symlinks() {
+        let out = dest("pack-symlink");
+        let src = out.join("source");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("real.txt"), b"real").unwrap();
+        std::fs::write(src.join("secret.txt"), b"must-not-be-packed-via-link").unwrap();
+        let link = src.join("link.txt");
+        if make_file_symlink(Path::new("secret.txt"), &link).is_err() {
+            // Windows 未开启开发者模式/无 symlink 权限时跳过链接断言，但仍验证普通打包。
+            let archive = out.join("archive.tar.gz");
+            pack_targz(src.to_str().unwrap(), archive.to_str().unwrap()).unwrap();
+            let restored = out.join("restored");
+            unpack_targz(archive.to_str().unwrap(), restored.to_str().unwrap()).unwrap();
+            assert_eq!(
+                std::fs::read(restored.join("source/real.txt")).unwrap(),
+                b"real"
+            );
+            let _ = std::fs::remove_dir_all(&out);
+            return;
+        }
+        let archive = out.join("archive.tar.gz");
+        pack_targz(src.to_str().unwrap(), archive.to_str().unwrap()).unwrap();
+        // 归档中必须存在链接条目本身，且不能包含目标文件内容。
+        let file = std::fs::File::open(&archive).unwrap();
+        let decoder = GzDecoder::new(file);
+        let mut ar = Archive::new(decoder);
+        let mut names = Vec::new();
+        let mut link_entry_is_symlink = false;
+        for entry in ar.entries().unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().into_owned();
+            names.push(path.clone());
+            if path.ends_with("link.txt") {
+                link_entry_is_symlink = entry.header().entry_type().is_symlink();
+                assert_eq!(entry.size(), 0, "符号链接条目不应携带目标文件内容");
+            }
+        }
+        assert!(names.iter().any(|n| n.ends_with("real.txt")));
+        assert!(
+            link_entry_is_symlink,
+            "符号链接应以链接条目打包而非跟随为普通文件: {names:?}"
+        );
+        let restored = out.join("restored");
+        unpack_targz(archive.to_str().unwrap(), restored.to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read(restored.join("source/real.txt")).unwrap(),
+            b"real"
+        );
+        assert!(
+            std::fs::symlink_metadata(restored.join("source/link.txt"))
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false),
+            "解包结果应还原符号链接而不是目标文件"
+        );
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn pack_excludes_output_archive_inside_source_dir() {
+        let out = dest("pack-self-output");
+        let src = out.join("source");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"alpha").unwrap();
+        let archive = src.join("archive.tar.gz");
+        let size = pack_targz(src.to_str().unwrap(), archive.to_str().unwrap()).unwrap();
+        assert!(size > 0);
+        let restored = out.join("restored");
+        let count = unpack_targz(archive.to_str().unwrap(), restored.to_str().unwrap()).unwrap();
+        assert!(count >= 2);
+        assert!(restored.join("source/a.txt").exists());
+        assert!(
+            !restored.join("source/archive.tar.gz").exists(),
+            "输出归档自身不应被打包进归档"
+        );
         let _ = std::fs::remove_dir_all(&out);
     }
 }

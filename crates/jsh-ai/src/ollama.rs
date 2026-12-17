@@ -38,23 +38,55 @@ fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// 单条 NDJSON 行缓冲上限，防止服务端持续发送无换行数据耗尽内存。
+const MAX_LINE_BUFFER: usize = 1024 * 1024;
+
 /// 逐行（NDJSON）解码器：以原始字节累积，只在拿到完整的一行后才 UTF-8 解码，
 /// 避免网络 chunk 切在多字节字符中间产生 U+FFFD。
 #[derive(Default)]
 struct LineDecoder {
     raw: Vec<u8>,
+    /// 已消费行起点。
+    start: usize,
+    /// 下次扫描换行的起始索引，避免每个 chunk 从头 O(n²) 重扫。
+    scan_from: usize,
 }
 
 impl LineDecoder {
-    fn push(&mut self, bytes: &[u8]) {
+    fn push(&mut self, bytes: &[u8]) -> Result<()> {
+        let pending = self.raw.len().saturating_sub(self.start);
+        if pending.saturating_add(bytes.len()) > MAX_LINE_BUFFER {
+            return Err(DomainError::protocol(
+                "ai",
+                "Ollama 行缓冲超过上限（服务端未发送换行）",
+            ));
+        }
         self.raw.extend_from_slice(bytes);
+        Ok(())
     }
 
     /// 取出下一非空行；内部跳过空行，避免空行阻断后续处理。
     fn next_line(&mut self) -> Option<String> {
         loop {
-            let pos = self.raw.iter().position(|&b| b == b'\n')?;
-            let line: Vec<u8> = self.raw.drain(..=pos).collect();
+            let from = self.scan_from.max(self.start).min(self.raw.len());
+            let pos = self.raw[from..].iter().position(|&b| b == b'\n');
+            let Some(pos) = pos else {
+                self.scan_from = self.raw.len();
+                return None;
+            };
+            let end = from + pos + 1;
+            let line = self.raw[self.start..end].to_vec();
+            self.start = end;
+            self.scan_from = self.start;
+            if self.start >= self.raw.len() {
+                self.raw.clear();
+                self.start = 0;
+                self.scan_from = 0;
+            } else if self.start >= 64 * 1024 {
+                self.raw.drain(..self.start);
+                self.scan_from = self.scan_from.saturating_sub(self.start);
+                self.start = 0;
+            }
             let text = String::from_utf8_lossy(&line)
                 .trim_end_matches(['\r', '\n'])
                 .to_string();
@@ -66,10 +98,17 @@ impl LineDecoder {
 
     /// 流结束时处理没有换行结尾的残留行。
     fn finish(&mut self) -> Option<String> {
-        if self.raw.is_empty() {
+        let tail = &self.raw[self.start.min(self.raw.len())..];
+        if tail.is_empty() {
+            self.raw.clear();
+            self.start = 0;
+            self.scan_from = 0;
             return None;
         }
-        let line = std::mem::take(&mut self.raw);
+        let line = tail.to_vec();
+        self.raw.clear();
+        self.start = 0;
+        self.scan_from = 0;
         let text = String::from_utf8_lossy(&line)
             .trim_end_matches(['\r', '\n'])
             .to_string();
@@ -291,7 +330,7 @@ impl LlmProvider for OllamaProvider {
                     ))
                 }
             };
-            decoder.push(&chunk);
+            decoder.push(&chunk)?;
             while let Some(line) = decoder.next_line() {
                 if event_from_line(&line, &mut events, &mut assembler) {
                     flush_tool_calls(&mut events, &mut assembler);
@@ -376,9 +415,9 @@ mod tests {
             .position(|w| w == "中".as_bytes())
             .unwrap();
         let mut decoder = LineDecoder::default();
-        decoder.push(&bytes[..zh_start + 1]);
+        decoder.push(&bytes[..zh_start + 1]).unwrap();
         assert!(decoder.next_line().is_none());
-        decoder.push(&bytes[zh_start + 1..]);
+        decoder.push(&bytes[zh_start + 1..]).unwrap();
         let line = decoder.next_line().unwrap();
         let mut events = Vec::new();
         event_from_line(&line, &mut events, &mut ToolCallAssembler::default());
@@ -388,9 +427,24 @@ mod tests {
     #[test]
     fn line_decoder_skips_blank_lines() {
         let mut decoder = LineDecoder::default();
-        decoder.push(b"\n\n{\"done\":true}\n");
+        decoder.push(b"\n\n{\"done\":true}\n").unwrap();
         assert_eq!(decoder.next_line().as_deref(), Some("{\"done\":true}"));
         assert!(decoder.next_line().is_none());
+    }
+
+    #[test]
+    fn line_decoder_rejects_overlong_unterminated_line() {
+        let mut decoder = LineDecoder::default();
+        let chunk = vec![b'z'; 64 * 1024];
+        let mut rejected = false;
+        for _ in 0..(MAX_LINE_BUFFER / chunk.len() + 2) {
+            if let Err(e) = decoder.push(&chunk) {
+                assert!(e.to_string().contains("上限"), "{e}");
+                rejected = true;
+                break;
+            }
+        }
+        assert!(rejected, "超过 MAX_LINE_BUFFER 必须返回错误");
     }
 
     #[test]

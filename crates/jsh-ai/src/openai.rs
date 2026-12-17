@@ -38,6 +38,9 @@ fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// 单条 SSE 事件缓冲上限，防止服务端持续发送无空行分隔的数据耗尽内存。
+const MAX_SSE_BUFFER: usize = 1024 * 1024;
+
 /// 增量 SSE 解码器。
 ///
 /// 以原始字节累积，只在拿到完整的空行分隔块后才做 UTF-8 解码：
@@ -48,41 +51,74 @@ fn truncate_chars(s: &str, max: usize) -> String {
 #[derive(Default)]
 struct SseDecoder {
     raw: Vec<u8>,
+    /// 已消费块起点（raw[..start] 不再属于未处理数据）。
+    start: usize,
+    /// 下次扫描分隔符的起始索引，避免每个 chunk 从头 O(n²) 重扫。
+    scan_from: usize,
 }
 
 impl SseDecoder {
-    fn push(&mut self, bytes: &[u8]) {
+    fn push(&mut self, bytes: &[u8]) -> Result<()> {
+        let pending = self.raw.len().saturating_sub(self.start);
+        if pending.saturating_add(bytes.len()) > MAX_SSE_BUFFER {
+            return Err(DomainError::protocol(
+                "ai",
+                "SSE 流式缓冲超过上限（服务端未发送事件空行分隔）",
+            ));
+        }
         self.raw.extend_from_slice(bytes);
+        Ok(())
     }
 
     /// 取出一个完整的 SSE 块（含空行分隔符）并解码。
     fn next_block(&mut self) -> Option<String> {
-        let lf = self
-            .raw
+        let from = self.scan_from.max(self.start).min(self.raw.len());
+        let lf = self.raw[from..]
             .windows(2)
             .position(|w| w == b"\n\n")
-            .map(|p| p + 2);
-        let crlf = self
-            .raw
+            .map(|p| from + p + 2);
+        let crlf = self.raw[from..]
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
-            .map(|p| p + 4);
+            .map(|p| from + p + 4);
         let end = match (lf, crlf) {
             (Some(a), Some(b)) => a.min(b),
             (Some(a), None) => a,
             (None, Some(b)) => b,
-            (None, None) => return None,
+            (None, None) => {
+                // 仅保留末尾 3 字节重叠（CRLFCRLF 最长 4 字节）供跨 chunk 分隔符匹配。
+                self.scan_from = self.raw.len().saturating_sub(3).max(self.start);
+                return None;
+            }
         };
-        let block: Vec<u8> = self.raw.drain(..end).collect();
+        let block = self.raw[self.start..end].to_vec();
+        self.start = end;
+        self.scan_from = self.start;
+        if self.start >= self.raw.len() {
+            self.raw.clear();
+            self.start = 0;
+            self.scan_from = 0;
+        } else if self.start >= 64 * 1024 {
+            self.raw.drain(..self.start);
+            self.scan_from = self.scan_from.saturating_sub(self.start);
+            self.start = 0;
+        }
         Some(String::from_utf8_lossy(&block).into_owned())
     }
 
     /// 流结束时处理没有空行结尾的残留块。
     fn finish(&mut self) -> Option<String> {
-        if self.raw.is_empty() {
+        let tail = &self.raw[self.start.min(self.raw.len())..];
+        if tail.is_empty() {
+            self.raw.clear();
+            self.start = 0;
+            self.scan_from = 0;
             return None;
         }
-        let block = std::mem::take(&mut self.raw);
+        let block = tail.to_vec();
+        self.raw.clear();
+        self.start = 0;
+        self.scan_from = 0;
         Some(String::from_utf8_lossy(&block).into_owned())
     }
 }
@@ -308,7 +344,7 @@ impl LlmProvider for OpenAiProvider {
                     ))
                 }
             };
-            decoder.push(&chunk);
+            decoder.push(&chunk)?;
             let mut done = false;
             while let Some(block) = decoder.next_block() {
                 if events_from_block(&block, &mut events, &mut assembler) {
@@ -384,9 +420,9 @@ mod tests {
             .unwrap();
         // 在「中」的第一个字节之后切断，模拟网络分包切在 UTF-8 字符中间。
         let mut decoder = SseDecoder::default();
-        decoder.push(&bytes[..zh_start + 1]);
+        decoder.push(&bytes[..zh_start + 1]).unwrap();
         assert!(decoder.next_block().is_none());
-        decoder.push(&bytes[zh_start + 1..]);
+        decoder.push(&bytes[zh_start + 1..]).unwrap();
         let block = decoder.next_block().unwrap();
         assert!(
             block.contains("中文"),
@@ -405,7 +441,9 @@ mod tests {
     #[test]
     fn decoder_handles_crlf_sse() {
         let mut decoder = SseDecoder::default();
-        decoder.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\r\n\r\n");
+        decoder
+            .push(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\r\n\r\n")
+            .unwrap();
         let block = decoder.next_block().unwrap();
         let mut events = Vec::new();
         assert!(!events_from_block(
@@ -419,7 +457,9 @@ mod tests {
     #[test]
     fn decoder_handles_lf_sse_and_done() {
         let mut decoder = SseDecoder::default();
-        decoder.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: [DONE]\n\n");
+        decoder
+            .push(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: [DONE]\n\n")
+            .unwrap();
         let mut events = Vec::new();
         while let Some(block) = decoder.next_block() {
             events_from_block(&block, &mut events, &mut ToolCallAssembler::default());
@@ -445,12 +485,55 @@ mod tests {
     #[test]
     fn decoder_finishes_trailing_block_without_blank_line() {
         let mut decoder = SseDecoder::default();
-        decoder.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}");
+        decoder
+            .push(b"data: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}")
+            .unwrap();
         assert!(decoder.next_block().is_none());
         let block = decoder.finish().unwrap();
         let mut events = Vec::new();
         events_from_block(&block, &mut events, &mut ToolCallAssembler::default());
         assert_eq!(events, vec![StreamEvent::Token("tail".to_string())]);
+    }
+
+    #[test]
+    fn decoder_rejects_overlong_unterminated_buffer() {
+        // 回归：服务端持续发送无空行分隔的数据时，缓冲必须在上限处返回错误而非无限增长。
+        let mut decoder = SseDecoder::default();
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut rejected = false;
+        for _ in 0..(MAX_SSE_BUFFER / chunk.len() + 2) {
+            if let Err(e) = decoder.push(&chunk) {
+                assert!(e.to_string().contains("上限"), "{e}");
+                rejected = true;
+                break;
+            }
+        }
+        assert!(rejected, "超过 MAX_SSE_BUFFER 必须返回错误");
+    }
+
+    #[test]
+    fn decoder_finds_delimiters_split_across_chunks_incrementally() {
+        let mut decoder = SseDecoder::default();
+        for part in [
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\r".as_slice(),
+            b"\n\r".as_slice(),
+            b"\n".as_slice(),
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n".as_slice(),
+            b"\n".as_slice(),
+        ] {
+            decoder.push(part).unwrap();
+        }
+        let mut events = Vec::new();
+        while let Some(block) = decoder.next_block() {
+            events_from_block(&block, &mut events, &mut ToolCallAssembler::default());
+        }
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Token("a".to_string()),
+                StreamEvent::Token("b".to_string())
+            ]
+        );
     }
 
     /// 解析一串 SSE 块并像真实流一样在结束时插回工具调用。

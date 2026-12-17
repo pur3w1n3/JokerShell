@@ -177,10 +177,20 @@ impl TelnetNegotiator {
         self.set_him(opt, OptState::No);
     }
 
+    /// 把子协商负载中的 0xFF 按 Telnet 规则双写转义，避免被对端误判为 IAC。
+    fn push_escaped_iac(sb: &mut Vec<u8>, bytes: &[u8]) {
+        for &b in bytes {
+            sb.push(b);
+            if b == IAC {
+                sb.push(IAC);
+            }
+        }
+    }
+
     fn naws_pdu(width: u16, height: u16) -> Vec<u8> {
         let mut sb = vec![IAC, SB, OPT_NAWS];
-        sb.extend_from_slice(&width.to_be_bytes());
-        sb.extend_from_slice(&height.to_be_bytes());
+        Self::push_escaped_iac(&mut sb, &width.to_be_bytes());
+        Self::push_escaped_iac(&mut sb, &height.to_be_bytes());
         sb.extend_from_slice(&[IAC, SE]);
         sb
     }
@@ -558,6 +568,41 @@ mod tests {
             .expect("应包含 NAWS 子协商");
         assert_eq!(&naws[3..5], &120u16.to_be_bytes());
         assert_eq!(&naws[5..7], &40u16.to_be_bytes());
+    }
+
+    #[test]
+    fn naws_escapes_0xff_bytes_in_dimensions() {
+        // 回归：NAWS 尺寸字节里的 0xFF 未转义，对端会当作 IAC 导致子协商解析错乱。
+        let mut neg = TelnetNegotiator::new();
+        neg.set_window(0x01FF, 0xFF80);
+        let out = neg.parse(&[IAC, DO, OPT_NAWS]);
+        let naws = out
+            .replies
+            .iter()
+            .find(|r| r.starts_with(&[IAC, SB, OPT_NAWS]))
+            .expect("应包含 NAWS 子协商");
+        assert_eq!(
+            naws,
+            &vec![
+                IAC, SB, OPT_NAWS, //
+                0x01, IAC, IAC, // width 0x01FF
+                IAC, IAC, 0x80, // height 0xFF80
+                IAC, SE,
+            ],
+            "NAWS 负载中的 0xFF 必须双写转义"
+        );
+
+        // resize() 走同一构造路径也必须转义。
+        let pdu = neg.resize(0xFFFF, 0x00FF).unwrap();
+        assert_eq!(
+            pdu,
+            vec![
+                IAC, SB, OPT_NAWS, //
+                IAC, IAC, IAC, IAC, //
+                0x00, IAC, IAC, //
+                IAC, SE,
+            ]
+        );
     }
 
     #[test]

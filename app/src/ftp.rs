@@ -215,8 +215,8 @@ pub async fn close_ftp(state: &AppState, sid: SessionId) -> Result<(), String> {
         }
     }
     let _ = state.runtime.session_manager().close(sid);
-    // 与 SMB 对齐：注销审计映射，避免已关闭会话的审计归属长期残留。
-    state.audit.unregister_session(sid);
+    // 与 SMB 对齐：在注销前完成强制退出留痕 + 审计清理（避免丢 files 索引）。
+    state.audit.finish_session(sid);
     state.bus.publish(Event::SessionStateChanged {
         session_id: sid,
         state: SessionState::Disconnected,
@@ -292,15 +292,10 @@ pub(crate) async fn ftp_read_raw_bytes(
             max_bytes / 1048576
         ));
     }
-    let bytes = s.read_file(&path).await.map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(format!(
-            "文件过大（{} MB），超过内置查看器上限（{} MB）",
-            bytes.len() as u64 / 1048576,
-            max_bytes / 1048576
-        ));
-    }
-    Ok(bytes)
+    // 即使 SIZE 预检通过，也必须在接收循环中按上限流式截停（文件可能在预检后被改写）。
+    s.read_file_capped(&path, max_bytes)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -313,13 +308,17 @@ pub async fn ftp_read_file(
     no_crlf(&path, "文件路径")?;
     let session = ftp_session(&state, sid).await?;
     let mut s = session.lock().await;
-    // 先用 SIZE 预检，避免把超大文件全量下载到内存后才触发 4MB 校验。
+    // 先用 SIZE 预检，避免把超大文件全量下载到内存后才触发 4MB 校验；
+    // 再用限长流式下载覆盖预检后文件被改大的竞态窗口。
     let size = s.file_size(&path).await.ok_or_else(|| {
         "FTP 服务器未返回 SIZE，无法确定文件大小，拒绝读取以防无界下载".to_string()
     })?;
     check_edit_size(size)?;
-    let bytes = s.read_file(&path).await.map_err(|e| e.to_string())?;
-    // 二次校验：覆盖预检后文件被改大的竞态窗口。
+    const MAX_EDIT_READ_BYTES: u64 = 4 * 1024 * 1024;
+    let bytes = s
+        .read_file_capped(&path, MAX_EDIT_READ_BYTES)
+        .await
+        .map_err(|e| e.to_string())?;
     check_edit_size(bytes.len() as u64)?;
     Ok(decode_file_content(&bytes))
 }

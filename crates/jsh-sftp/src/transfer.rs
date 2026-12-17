@@ -193,6 +193,12 @@ async fn run_transfer(
         file
     };
 
+    // 0 字节上传：本地文件句柄打开/定位不会触发远端 open，旧实现跳过循环后直接报
+    // Finished，既不创建也不截断远端文件。显式写一次空数据以创建/清空远端文件。
+    if task.direction == TransferDirection::Upload && task.bytes_total == 0 {
+        fs.write(&task.remote_path, 0, &[]).await?;
+    }
+
     loop {
         if cancel.is_cancelled() {
             // 只返回错误，终态事件由 submit 统一发送，避免双终态。
@@ -366,6 +372,135 @@ mod tests {
             wait_terminal(&mut rx).await,
             Some(TransferProgress::Finished { .. })
         ));
+        q.cleanup(id);
+    }
+
+    /// 记录写入内容的内存远端，模拟 SFTP write 的截断/偏移语义。
+    #[derive(Default)]
+    struct RecordingFs {
+        files: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        writes: std::sync::Mutex<Vec<(String, u64, usize)>>,
+    }
+
+    #[async_trait]
+    impl FileSystem for RecordingFs {
+        async fn readdir(&self, _: &str) -> Result<Vec<FileEntry>> {
+            Ok(vec![])
+        }
+        async fn stat(&self, p: &str) -> Result<FileMeta> {
+            Ok(FileMeta {
+                path: p.into(),
+                is_dir: false,
+                size: 0,
+                permissions: None,
+            })
+        }
+        async fn read(&self, _: &str, _: u64, _: usize) -> Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn write(&self, path: &str, offset: u64, data: &[u8]) -> Result<()> {
+            self.writes
+                .lock()
+                .unwrap()
+                .push((path.to_string(), offset, data.len()));
+            let mut files = self.files.lock().unwrap();
+            let entry = files.entry(path.to_string()).or_default();
+            if offset == 0 {
+                entry.clear();
+            }
+            let off = offset as usize;
+            if entry.len() < off {
+                entry.resize(off, 0);
+            }
+            let end = off + data.len();
+            if entry.len() < end {
+                entry.resize(end, 0);
+            }
+            entry[off..end].copy_from_slice(data);
+            Ok(())
+        }
+        async fn mkdir(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn rename(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn remove(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_byte_upload_creates_new_remote_file() {
+        let local = std::env::temp_dir().join(format!(
+            "jsh-sftp-empty-upload-new-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&local, b"").unwrap();
+        let fs = Arc::new(RecordingFs::default());
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut q = TransferQueue::new(fs.clone(), 1, tx);
+        let task = TransferTask::new(
+            TransferDirection::Upload,
+            SessionId(1),
+            "/remote/new-empty.bin".to_string(),
+            local.clone(),
+            0,
+        );
+        let id = q.submit(task);
+        assert!(matches!(
+            wait_terminal(&mut rx).await,
+            Some(TransferProgress::Finished { .. })
+        ));
+        let files = fs.files.lock().unwrap();
+        assert_eq!(
+            files.get("/remote/new-empty.bin"),
+            Some(&Vec::<u8>::new()),
+            "0 字节上传必须创建远端空文件，而不是只报完成"
+        );
+        assert_eq!(
+            fs.writes.lock().unwrap().as_slice(),
+            &[("/remote/new-empty.bin".to_string(), 0, 0)]
+        );
+        drop(files);
+        let _ = std::fs::remove_file(&local);
+        q.cleanup(id);
+    }
+
+    #[tokio::test]
+    async fn zero_byte_upload_truncates_existing_remote_file() {
+        let local = std::env::temp_dir().join(format!(
+            "jsh-sftp-empty-upload-old-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&local, b"").unwrap();
+        let fs = Arc::new(RecordingFs::default());
+        fs.files
+            .lock()
+            .unwrap()
+            .insert("/remote/old.bin".to_string(), b"previous content".to_vec());
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut q = TransferQueue::new(fs.clone(), 1, tx);
+        let task = TransferTask::new(
+            TransferDirection::Upload,
+            SessionId(1),
+            "/remote/old.bin".to_string(),
+            local.clone(),
+            0,
+        );
+        let id = q.submit(task);
+        assert!(matches!(
+            wait_terminal(&mut rx).await,
+            Some(TransferProgress::Finished { .. })
+        ));
+        let files = fs.files.lock().unwrap();
+        assert_eq!(
+            files.get("/remote/old.bin"),
+            Some(&Vec::<u8>::new()),
+            "0 字节覆盖上传必须截断已有远端内容"
+        );
+        drop(files);
+        let _ = std::fs::remove_file(&local);
         q.cleanup(id);
     }
 

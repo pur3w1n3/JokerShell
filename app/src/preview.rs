@@ -63,7 +63,9 @@ pub async fn inspect_file(
 ) -> Result<FileInspectDto, String> {
     let nested = nested_path.unwrap_or_default();
     if nested.len() > MAX_NESTED_DEPTH {
-        return Err(format!("压缩包嵌套层级过深（最多支持 {MAX_NESTED_DEPTH} 层）"));
+        return Err(format!(
+            "压缩包嵌套层级过深（最多支持 {MAX_NESTED_DEPTH} 层）"
+        ));
     }
 
     let max_bytes = max_bytes_for_name(&path, !nested.is_empty());
@@ -95,6 +97,41 @@ fn file_basename(path: &str) -> String {
         .to_string()
 }
 
+fn too_large_message(len: u64, max_bytes: u64) -> String {
+    format!(
+        "文件过大（{} MB），超过内置查看器上限（{} MB）",
+        len / 1048576,
+        max_bytes / 1048576
+    )
+}
+
+/// 按上限读取本地文件：先看元数据快速拒绝，再用 `take(max+1)` 兜住元数据后被改大的竞态。
+fn read_local_file_capped(path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("读取文件信息失败: {e}"))?;
+    if meta.len() > max_bytes {
+        return Err(too_large_message(meta.len(), max_bytes));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("读取文件失败: {e}"))?;
+    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取文件失败: {e}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large_message(bytes.len() as u64, max_bytes));
+    }
+    Ok(bytes)
+}
+
+/// 流式接收分块时按上限累计；超出立即返回错误而不是先全量入内存再校验。
+fn push_capped_bytes(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: u64) -> Result<(), String> {
+    let total = (buf.len() as u64).saturating_add(chunk.len() as u64);
+    if total > max_bytes {
+        return Err(too_large_message(total, max_bytes));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
 async fn load_raw_bytes(
     state: &AppState,
     kind: &str,
@@ -105,19 +142,16 @@ async fn load_raw_bytes(
     match kind {
         "local" => {
             validate_local_path(path)?;
-            let meta =
-                std::fs::metadata(path).map_err(|e| format!("读取文件信息失败: {e}"))?;
-            if meta.len() > max_bytes {
-                return Err(format!(
-                    "文件过大（{} MB），超过内置查看器上限（{} MB）",
-                    meta.len() / 1048576,
-                    max_bytes / 1048576
-                ));
-            }
-            std::fs::read(path).map_err(|e| format!("读取文件失败: {e}"))
+            read_local_file_capped(path, max_bytes)
         }
-        "ftp" => crate::ftp::ftp_read_raw_bytes(state, sid.to_string(), path.to_string(), max_bytes).await,
-        "smb" => crate::smb::smb_read_raw_bytes(state, sid.to_string(), path.to_string(), max_bytes).await,
+        "ftp" => {
+            crate::ftp::ftp_read_raw_bytes(state, sid.to_string(), path.to_string(), max_bytes)
+                .await
+        }
+        "smb" => {
+            crate::smb::smb_read_raw_bytes(state, sid.to_string(), path.to_string(), max_bytes)
+                .await
+        }
         _ => {
             let sid_num = sid
                 .parse::<u64>()
@@ -138,11 +172,7 @@ async fn load_raw_bytes(
                 .ok_or("当前会话不支持 SFTP，无法在内置查看器中打开")?;
             let meta = fs.stat(path).await.map_err(|e| e.to_string())?;
             if meta.size > max_bytes {
-                return Err(format!(
-                    "文件过大（{} MB），超过内置查看器上限（{} MB）",
-                    meta.size / 1048576,
-                    max_bytes / 1048576
-                ));
+                return Err(too_large_message(meta.size, max_bytes));
             }
             let mut bytes = Vec::with_capacity(meta.size as usize);
             let mut offset = 0u64;
@@ -154,11 +184,8 @@ async fn load_raw_bytes(
                 if chunk.is_empty() {
                     break;
                 }
-                bytes.extend_from_slice(&chunk);
+                push_capped_bytes(&mut bytes, &chunk, max_bytes)?;
                 offset += chunk.len() as u64;
-                if offset >= meta.size || bytes.len() as u64 > max_bytes {
-                    break;
-                }
             }
             Ok(bytes)
         }
@@ -168,8 +195,8 @@ async fn load_raw_bytes(
 fn is_archive_ext(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
-        ".zip", ".jar", ".war", ".ear", ".apk", ".ipa", ".whl", ".nupkg", ".vsix", ".epub",
-        ".xpi", ".docx", ".xlsx", ".pptx", ".tar", ".tgz", ".tar.gz", ".gz",
+        ".zip", ".jar", ".war", ".ear", ".apk", ".ipa", ".whl", ".nupkg", ".vsix", ".epub", ".xpi",
+        ".docx", ".xlsx", ".pptx", ".tar", ".tgz", ".tar.gz", ".gz",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))
@@ -187,8 +214,8 @@ fn detect_archive_kind(bytes: &[u8], name: &str) -> Option<&'static str> {
         return Some("GZIP");
     }
     if [
-        ".zip", ".jar", ".war", ".ear", ".apk", ".ipa", ".whl", ".nupkg", ".vsix", ".epub",
-        ".xpi", ".docx", ".xlsx", ".pptx",
+        ".zip", ".jar", ".war", ".ear", ".apk", ".ipa", ".whl", ".nupkg", ".vsix", ".epub", ".xpi",
+        ".docx", ".xlsx", ".pptx",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))
@@ -489,7 +516,10 @@ fn list_tar_entries(tar_bytes: &[u8]) -> Result<(Vec<ArchiveEntryDto>, bool), St
             .map_err(|e| format!("读取 TAR 路径失败: {e}"))?
             .to_string_lossy()
             .replace('\\', "/");
-        let norm = raw_path.trim_start_matches("./").trim_end_matches('/').to_string();
+        let norm = raw_path
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
         if norm.is_empty() {
             continue;
         }
@@ -584,7 +614,8 @@ fn parse_zip_central_directory(bytes: &[u8]) -> Result<Vec<ZipCdRecord>, String>
             }
         }
     }
-    let eocd = eocd_pos.ok_or_else(|| "未找到 ZIP 目录尾（文件可能已损坏或非标准 ZIP）".to_string())?;
+    let eocd =
+        eocd_pos.ok_or_else(|| "未找到 ZIP 目录尾（文件可能已损坏或非标准 ZIP）".to_string())?;
     let cd_size = u32_le(bytes, eocd + 12) as usize;
     let cd_offset = u32_le(bytes, eocd + 16) as usize;
     if cd_offset.saturating_add(cd_size) > bytes.len() {
@@ -609,10 +640,13 @@ fn parse_zip_central_directory(bytes: &[u8]) -> Result<Vec<ZipCdRecord>, String>
         if next > end {
             break;
         }
-        let raw_name = String::from_utf8_lossy(&bytes[pos + 46..pos + 46 + name_len])
-            .replace('\\', "/");
+        let raw_name =
+            String::from_utf8_lossy(&bytes[pos + 46..pos + 46 + name_len]).replace('\\', "/");
         let is_dir = raw_name.ends_with('/');
-        let norm = raw_name.trim_start_matches("./").trim_end_matches('/').to_string();
+        let norm = raw_name
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
         if !norm.is_empty() {
             records.push(ZipCdRecord {
                 path: norm,
@@ -708,9 +742,11 @@ fn extract_zip_entry(bytes: &[u8], target_path: &str) -> Result<Vec<u8>, String>
 
 fn sort_archive_entries(entries: &mut [ArchiveEntryDto]) {
     entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.path.to_ascii_lowercase().cmp(&b.path.to_ascii_lowercase()))
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            a.path
+                .to_ascii_lowercase()
+                .cmp(&b.path.to_ascii_lowercase())
+        })
     });
 }
 
@@ -850,12 +886,35 @@ mod tests {
         let img = inspect_bytes(png, "photo.png", true).unwrap();
         assert_eq!(img.kind, "image");
         assert_eq!(img.mime, "image/png");
-        assert!(img.data_url.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(img
+            .data_url
+            .as_deref()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
 
         let bin = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00";
         let hex = inspect_bytes(bin, "binary.bin", true).unwrap();
         assert_eq!(hex.kind, "hex");
         assert!(hex.content.contains("7f 45 4c 46"));
         assert!(hex.content.contains(".ELF"));
+    }
+
+    #[test]
+    fn capped_local_and_chunk_reads_reject_oversize() {
+        let path =
+            std::env::temp_dir().join(format!("jsh-preview-capped-{}.bin", std::process::id()));
+        std::fs::write(&path, vec![b'a'; 2048]).unwrap();
+        let ok = read_local_file_capped(path.to_str().unwrap(), 4096).unwrap();
+        assert_eq!(ok.len(), 2048);
+        let err = read_local_file_capped(path.to_str().unwrap(), 1024).unwrap_err();
+        assert!(err.contains("文件过大"), "{err}");
+        let _ = std::fs::remove_file(&path);
+
+        let mut buf = Vec::new();
+        push_capped_bytes(&mut buf, &[1u8; 100], 128).unwrap();
+        assert_eq!(buf.len(), 100);
+        let err = push_capped_bytes(&mut buf, &[2u8; 100], 128).unwrap_err();
+        assert!(err.contains("文件过大"), "{err}");
+        assert_eq!(buf.len(), 100, "超限分块不应再写入缓冲");
     }
 }
