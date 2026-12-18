@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  DEFAULT_GROUP_SEL,
   flattenVisibleConnections,
   nextFocusConnectionId,
+  parseStoredGroupSel,
   resolveCreateGroup,
   resolveGroupSelAfterCreate,
 } from "../src/lib/connectionsUi.ts";
@@ -52,6 +54,19 @@ test("previous fix: saved connection switches current group selection", () => {
   assert.equal(resolveGroupSelAfterCreate("g:生产", null), "all");
   assert.equal(resolveGroupSelAfterCreate("all", "测试"), null);
   assert.equal(resolveGroupSelAfterCreate("fav", "测试"), null);
+});
+
+test("bug: selected connection group is restored from storage and bad values fall back", () => {
+  assert.equal(parseStoredGroupSel("all"), "all");
+  assert.equal(parseStoredGroupSel("fav"), "fav");
+  assert.equal(parseStoredGroupSel("recent"), "recent");
+  assert.equal(parseStoredGroupSel("g:生产环境"), "g:生产环境");
+  assert.equal(parseStoredGroupSel("g:  leading"), DEFAULT_GROUP_SEL);
+  assert.equal(parseStoredGroupSel("g:"), DEFAULT_GROUP_SEL);
+  assert.equal(parseStoredGroupSel(`g:${"x".repeat(41)}`), DEFAULT_GROUP_SEL);
+  assert.equal(parseStoredGroupSel("unknown"), DEFAULT_GROUP_SEL);
+  assert.equal(parseStoredGroupSel(null), DEFAULT_GROUP_SEL);
+  assert.equal(parseStoredGroupSel(undefined), DEFAULT_GROUP_SEL);
 });
 
 test("group picker offers existing groups, current marker and clear option", () => {

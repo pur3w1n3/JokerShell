@@ -323,6 +323,70 @@ pub struct JumpHostInput {
     pub profile_ref: Option<String>,
 }
 
+/// 展开一级跳板机输入：`profileRef` 引用已保存 SSH 连接时，从存储取地址、用户名、
+/// 代理与主凭证引用，覆盖手填字段。返回 `(配置, 是否来自 profileRef)`。
+/// 保存连接与「测试连接」共用本函数，避免测试路径忽略表单里刚选中的跳板机链。
+fn resolve_jump_host_input(
+    current_profile_id: Option<ProfileId>,
+    jh: &JumpHostInput,
+    store: Option<&AppStore>,
+) -> Result<(jsh_core::JumpHostConfig, bool), String> {
+    let mut cfg = jh.config.clone();
+    let Some(profile_ref) = jh
+        .profile_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok((cfg, false));
+    };
+    let target_id = profile_ref
+        .parse::<u64>()
+        .map(ProfileId)
+        .map_err(|_| "跳板机引用的 SSH 连接不存在".to_string())?;
+    // 防御自引用：新建时 p.id 已分配，编辑时是原 id；命中则拒绝，避免跳板链成环。
+    if current_profile_id == Some(target_id) {
+        return Err("跳板机不能引用当前连接自身".into());
+    }
+    let store = store.ok_or_else(|| "未启用持久化存储".to_string())?;
+    let target = store
+        .profile(target_id)
+        .ok_or_else(|| "跳板机引用的 SSH 连接不存在".to_string())?;
+    if target.protocol != Protocol::Ssh {
+        return Err("跳板机引用的连接不是 SSH 协议".into());
+    }
+    cfg.host = target.host.clone();
+    cfg.port = target.port;
+    cfg.username = store
+        .credential(&target.credential_ref)
+        .map(|c| c.username)
+        .unwrap_or_default();
+    cfg.auth = jsh_core::JumpAuth::Ref(target.credential_ref.as_str().to_string());
+    // 被引用连接自己的代理也随跳板一起复用（密码引用在运行时/测试连接中解析）。
+    cfg.proxy = target.options.proxy.clone();
+    Ok((cfg, true))
+}
+
+/// 把 `ProxyConfig.password` 中的 `jokershell:proxy:*` 引用解析为明文，供一次性测试连接使用。
+/// 非引用原样返回；空串视为无密码。保存到 profile 时不会调用本函数。
+fn hydrate_proxy_password_for_test(
+    store: Option<&AppStore>,
+    password: Option<String>,
+) -> Option<String> {
+    let pw = password?;
+    if pw.is_empty() {
+        return None;
+    }
+    if !pw.starts_with(PROXY_PASSWORD_REF_PREFIX) {
+        return Some(pw);
+    }
+    let cred = store?.credential(&CredentialRef::new(pw)).ok()?;
+    match cred.secret {
+        Secret::Password(p) => Some(p),
+        _ => None,
+    }
+}
+
 /// 新建连接请求（前端表单）。
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -644,37 +708,8 @@ fn apply_conn_fields(
         // 空列表且未显式清除 = 编辑表单没有回填跳板秘密：保留已保存的链。
         let mut jump_hosts = Vec::with_capacity(conn.jump_hosts.len());
         for (idx, jh) in conn.jump_hosts.iter().enumerate() {
-            let mut cfg = jh.config.clone();
-            let mut resolved_by_profile_ref = false;
-            if let Some(profile_ref) = jh
-                .profile_ref
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let target_id = profile_ref
-                    .parse::<u64>()
-                    .map(ProfileId)
-                    .map_err(|_| "跳板机引用的 SSH 连接不存在".to_string())?;
-                // 防御自引用：p.id 在新建时已分配，编辑时是原 id；命中则拒绝，避免跳板链成环。
-                if target_id == p.id {
-                    return Err("跳板机不能引用当前连接自身".into());
-                }
-                let target = s
-                    .profile(target_id)
-                    .ok_or_else(|| "跳板机引用的 SSH 连接不存在".to_string())?;
-                if target.protocol != Protocol::Ssh {
-                    return Err("跳板机引用的连接不是 SSH 协议".into());
-                }
-                cfg.host = target.host.clone();
-                cfg.port = target.port;
-                cfg.username = s
-                    .credential(&target.credential_ref)
-                    .map(|c| c.username)
-                    .unwrap_or_default();
-                cfg.auth = jsh_core::JumpAuth::Ref(target.credential_ref.as_str().to_string());
-                resolved_by_profile_ref = true;
-            }
+            let (mut cfg, resolved_by_profile_ref) =
+                resolve_jump_host_input(Some(p.id), jh, Some(s))?;
             // 内联跳板秘密绝不落盘：改写为指向凭证后端的引用，由运行时 resolver 解析。
             if !resolved_by_profile_ref {
                 match std::mem::take(&mut cfg.auth) {
@@ -1625,6 +1660,17 @@ pub fn set_session_recording(
 #[tauri::command]
 pub fn get_session_recording_enabled(state: State<AppState>) -> bool {
     state.runtime.recording_enabled()
+}
+
+/// 监控面板采集开关：前端仅在监控面板可见时置 true；关闭后不再向远端轮询 /proc。
+#[tauri::command]
+pub fn set_metrics_watch(sid: String, active: bool) -> Result<(), String> {
+    let sid = sid
+        .parse::<u64>()
+        .map(jsh_core::SessionId)
+        .map_err(|_| format!("无效会话: {sid}"))?;
+    crate::metrics::set_session_watch(sid, active);
+    Ok(())
 }
 
 /// 返回某会话的录像状态（JSON 字符串：enabled/active/path/bytes）。
@@ -2780,6 +2826,18 @@ pub struct TestConnectionInput {
     pub vnc_tls_policy: Option<String>,
     #[serde(default)]
     pub legacy_algorithms: bool,
+    /// SSH 代理（表单当前值；密码为空时编辑已有连接沿用已保存代理密码）。
+    #[serde(default)]
+    pub proxy: Option<ProxyInput>,
+    /// true 表示表单明确关闭了代理，不沿用已保存代理。
+    #[serde(default)]
+    pub disable_proxy: bool,
+    /// SSH 跳板机链（表单当前值；非空时优先于已保存链，用于测试尚未保存的配置）。
+    #[serde(default)]
+    pub jump_hosts: Vec<JumpHostInput>,
+    /// 编辑时勾选「清除已保存跳板机链」后，测试连接也不得复用旧链。
+    #[serde(default)]
+    pub clear_jump_hosts: bool,
     #[serde(default)]
     pub ftps: bool,
     #[serde(default)]
@@ -3030,7 +3088,47 @@ pub async fn test_connection(
             let mut profile =
                 jsh_core::ConnectionProfile::new("test-ssh", jsh_core::Protocol::Ssh, host, port);
             profile.options.legacy_algorithms = input.legacy_algorithms;
-            if let Some(sp) = saved_profile.as_ref() {
+            let editing_pid = input
+                .profile_id
+                .as_deref()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .map(ProfileId);
+            // 跳板机链：表单提供了新链时优先展开（与保存共用解析逻辑，含 profileRef），
+            // 否则编辑已有连接且未勾选清除时复用已保存链；新连接不再静默直连目标。
+            if input.clear_jump_hosts {
+                push_log!(&mut logs, "已按表单清除跳板机链，将直连目标");
+            } else if !input.jump_hosts.is_empty() {
+                let mut jumps = Vec::with_capacity(input.jump_hosts.len());
+                for jh in &input.jump_hosts {
+                    match resolve_jump_host_input(editing_pid, jh, state.store.as_deref()) {
+                        Ok((cfg, _)) => jumps.push(cfg),
+                        Err(msg) => {
+                            push_log!(&mut logs, format!("跳板机配置无效：{msg}"));
+                            return Ok(TestConnectionResult {
+                                ok: false,
+                                latency_ms: started.elapsed().as_millis() as u64,
+                                message: format!("跳板机配置无效：{msg}"),
+                                logs,
+                            });
+                        }
+                    }
+                }
+                profile.options.jump_hosts = jumps;
+                push_log!(
+                    &mut logs,
+                    format!(
+                        "使用表单跳板机链（{} 跳）：{}",
+                        profile.options.jump_hosts.len(),
+                        profile
+                            .options
+                            .jump_hosts
+                            .iter()
+                            .map(|j| format!("{}:{}", j.host, j.port))
+                            .collect::<Vec<_>>()
+                            .join(" → ")
+                    ),
+                );
+            } else if let Some(sp) = saved_profile.as_ref() {
                 if !sp.options.jump_hosts.is_empty() {
                     profile.options.jump_hosts = sp.options.jump_hosts.clone();
                     push_log!(
@@ -3041,15 +3139,64 @@ pub async fn test_connection(
                         ),
                     );
                 }
-                if let Some(proxy) = sp.options.proxy.clone() {
-                    push_log!(
-                        &mut logs,
-                        format!(
-                            "复用已保存代理：{:?} {}:{}",
-                            proxy.kind, proxy.host, proxy.port
-                        ),
-                    );
-                    profile.options.proxy = Some(proxy);
+            }
+            // 代理：表单显式关闭时绝不复用旧代理；表单有值时用当前值（空密码沿用旧密码）；
+            // 旧调用方未提供表单字段时，编辑已有连接沿用已保存代理。
+            let saved_proxy_password = saved_profile
+                .as_ref()
+                .and_then(|sp| sp.options.proxy.as_ref())
+                .and_then(|px| px.password.clone());
+            if input.disable_proxy {
+                profile.options.proxy = None;
+            } else if let Some(px) = input.proxy.as_ref().filter(|px| !px.host.trim().is_empty()) {
+                let password = if px.password.is_empty() {
+                    saved_proxy_password
+                } else {
+                    Some(px.password.clone())
+                };
+                let proxy = jsh_core::ProxyConfig {
+                    kind: if px.kind.eq_ignore_ascii_case("http") {
+                        jsh_core::ProxyKind::Http
+                    } else {
+                        jsh_core::ProxyKind::Socks5
+                    },
+                    host: px.host.trim().to_string(),
+                    port: px.port.trim().parse::<u16>().unwrap_or(
+                        if px.kind.eq_ignore_ascii_case("http") {
+                            8080
+                        } else {
+                            1080
+                        },
+                    ),
+                    username: (!px.username.trim().is_empty()).then(|| px.username.clone()),
+                    password: hydrate_proxy_password_for_test(state.store.as_deref(), password),
+                };
+                push_log!(
+                    &mut logs,
+                    format!("使用代理：{:?} {}:{}", proxy.kind, proxy.host, proxy.port),
+                );
+                profile.options.proxy = Some(proxy);
+            } else if let Some(proxy) = saved_profile
+                .as_ref()
+                .and_then(|sp| sp.options.proxy.clone())
+            {
+                let mut proxy = proxy;
+                proxy.password =
+                    hydrate_proxy_password_for_test(state.store.as_deref(), proxy.password.take());
+                push_log!(
+                    &mut logs,
+                    format!(
+                        "复用已保存代理：{:?} {}:{}",
+                        proxy.kind, proxy.host, proxy.port
+                    ),
+                );
+                profile.options.proxy = Some(proxy);
+            }
+            // 跳板机自身的代理密码引用同样解析为明文（只作用于本次内存 profile）。
+            for jh in &mut profile.options.jump_hosts {
+                if let Some(px) = jh.proxy.as_mut() {
+                    px.password =
+                        hydrate_proxy_password_for_test(state.store.as_deref(), px.password.take());
                 }
             }
             let cred = jsh_core::Credential {
@@ -6120,6 +6267,42 @@ mod tests {
             .err()
             .expect("非 SSH 引用必须拒绝");
         assert!(non_ssh_err.contains("不是 SSH 协议"));
+
+        // 测试连接与保存共用同一解析函数：引用连接自带代理也应被展开，并拒绝自引用。
+        let proxy_ref = format!("{PROXY_PASSWORD_REF_PREFIX}{}", rdp.id.get());
+        let mut src_with_proxy = store.profile(src.id).unwrap();
+        src_with_proxy.options.proxy = Some(jsh_core::ProxyConfig {
+            kind: jsh_core::ProxyKind::Http,
+            host: "proxy.example".into(),
+            port: 8080,
+            username: Some("pxuser".into()),
+            password: Some(proxy_ref.clone()),
+        });
+        store.upsert_profile(&src_with_proxy).unwrap();
+        let input = JumpHostInput {
+            config: jsh_core::JumpHostConfig {
+                host: "placeholder".into(),
+                ..Default::default()
+            },
+            profile_ref: Some(src_with_proxy.id.get().to_string()),
+        };
+        let (cfg, by_ref) =
+            resolve_jump_host_input(Some(ProfileId(999_999)), &input, Some(&store)).unwrap();
+        assert!(by_ref);
+        assert_eq!(cfg.host, "10.0.0.9");
+        assert_eq!(cfg.port, 2222);
+        assert_eq!(cfg.username, "jumpuser");
+        assert_eq!(
+            cfg.auth,
+            jsh_core::JumpAuth::Ref(src.credential_ref.as_str().into())
+        );
+        assert_eq!(
+            cfg.proxy.as_ref().and_then(|p| p.password.as_deref()),
+            Some(proxy_ref.as_str())
+        );
+        let self_err =
+            resolve_jump_host_input(Some(src_with_proxy.id), &input, Some(&store)).unwrap_err();
+        assert!(self_err.contains("自身"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

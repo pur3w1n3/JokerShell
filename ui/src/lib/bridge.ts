@@ -398,6 +398,14 @@ export interface TestConnectionInput {
   vncUsernameAuth?: boolean;
   vncTlsPolicy?: string;
   legacyAlgorithms?: boolean;
+  /** SSH 代理（表单当前值；编辑时空密码沿用已保存代理密码）。 */
+  proxy?: NewConnection["proxy"];
+  /** 表单明确关闭代理时不复用已保存代理。 */
+  disableProxy?: boolean;
+  /** SSH 跳板机链（表单当前值；测试尚未保存的跳板配置）。 */
+  jumpHosts?: JumpHostInput[];
+  /** 编辑时明确清除已保存跳板机链。 */
+  clearJumpHosts?: boolean;
   ftps?: boolean;
   ftpsAcceptInvalidCerts?: boolean;
   serialPort?: string;
@@ -1034,6 +1042,11 @@ export const api = {
   resizeTerminal(sid: number, cols: number, rows: number): Promise<void> {
     if (!isTauri) return Promise.resolve();
     return tauriInvoke("resize_terminal", { sid: sidStr(sid), cols, rows });
+  },
+  /** 监控面板采集开关：仅面板打开时采集，关闭即停止远端 /proc 轮询。 */
+  setMetricsWatch(sid: number, active: boolean): Promise<void> {
+    if (!isTauri) return Promise.resolve();
+    return tauriInvoke("set_metrics_watch", { sid: sidStr(sid), active });
   },
   /** 会话录像：默认关闭，开启后按会话写二进制流到用户数据目录 sessions/。 */
   async setSessionRecording(enabled: boolean): Promise<void> {

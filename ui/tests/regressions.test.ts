@@ -5,6 +5,7 @@ import {
   clearedFilePanelTransientState,
   isCurrentDirLoad,
   isFilePanelTargetCurrent,
+  planPathJump,
   shouldResetFilePanelContext,
 } from "../src/lib/filePanel.ts";
 import {
@@ -272,6 +273,33 @@ test("bug8: file editor clears stale inspect on load start and shows error view"
   let inspect: unknown = { kind: "text" };
   inspect = beginFileEditorLoad().inspect;
   assert.equal(resolveFileEditorView(false, inspect, "boom"), "error");
+});
+
+test("bug: file panel path jump works from tree view by switching to flat", () => {
+  assert.deepEqual(
+    planPathJump("  /var/log  ", { view: "flat", isLocal: false, isSmb: false }),
+    { target: "/var/log", switchToFlat: false },
+  );
+  assert.deepEqual(
+    planPathJump("/var/log", { view: "tree", isLocal: false, isSmb: false }),
+    { target: "/var/log", switchToFlat: true },
+  );
+  assert.deepEqual(
+    planPathJump("", { view: "tree", isLocal: true, isSmb: false }),
+    { target: "", switchToFlat: true },
+  );
+  assert.deepEqual(
+    planPathJump("", { view: "flat", isLocal: false, isSmb: true }),
+    { target: "", switchToFlat: false },
+  );
+  assert.equal(
+    planPathJump("   ", { view: "flat", isLocal: false, isSmb: false }),
+    null,
+  );
+  assert.equal(
+    planPathJump("", { view: "tree", isLocal: false, isSmb: false }),
+    null,
+  );
 });
 
 test("bug10: splitting leaf creates empty pane instead of duplicating session sid", () => {

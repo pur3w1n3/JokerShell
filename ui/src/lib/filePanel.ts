@@ -66,3 +66,23 @@ export function isCurrentDirLoad(
     request.path === current.path
   );
 }
+
+export type PathJumpPlan = { target: string; switchToFlat: boolean };
+
+/**
+ * 手动路径跳转计划：
+ * - 目录树视图下树根固定为虚拟根，输入路径需要切到平铺视图才能直接展示目标目录；
+ * - 空输入在本地回到主目录、SMB 回到共享根，其它协议忽略；进入目录树跳转同样切平铺。
+ */
+export function planPathJump(
+  raw: string,
+  opts: { view: "flat" | "tree"; isLocal: boolean; isSmb: boolean },
+): PathJumpPlan | null {
+  const next = raw.trim();
+  const switchToFlat = opts.view === "tree";
+  if (!next) {
+    if (!opts.isLocal && !opts.isSmb) return null;
+    return { target: "", switchToFlat };
+  }
+  return { target: next, switchToFlat };
+}

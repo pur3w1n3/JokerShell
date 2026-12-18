@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use jsh_core::SessionId;
@@ -15,9 +16,8 @@ use crate::settings::{CleanupSettings, LoggingSettings};
 
 #[derive(Default, Clone, Copy)]
 struct Flags {
+    /// 全局总开关；分类开关的生效值由下方 AtomicBool 快判维护。
     enabled: bool,
-    transfer: bool,
-    command: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -30,6 +30,9 @@ pub struct AuditLogger {
     /// 程序目录下的 logs 根目录（打开日志目录时用）。
     dir: PathBuf,
     flags: Mutex<Flags>,
+    /// 热路径无锁快判：仅当「总开关 && 对应类别」都开启时才做字符串格式化/加锁/落盘。
+    command_active: AtomicBool,
+    transfer_active: AtomicBool,
     /// 会话结束清理开关（本机侧 purge；服务端自动清理由 server_mod 另行留档）。
     cleanup: Mutex<CleanupFlags>,
     /// sid → (hostname, ip)
@@ -51,6 +54,8 @@ impl AuditLogger {
         Self {
             dir,
             flags: Mutex::new(Flags::default()),
+            command_active: AtomicBool::new(false),
+            transfer_active: AtomicBool::new(false),
             cleanup: Mutex::new(CleanupFlags::default()),
             sessions: Mutex::new(HashMap::new()),
             cleanup_sessions: Mutex::new(HashMap::new()),
@@ -73,11 +78,12 @@ impl AuditLogger {
     }
 
     pub fn configure(&self, s: &LoggingSettings) {
-        *self.flags.lock().unwrap() = Flags {
-            enabled: s.enabled,
-            transfer: s.transfer_log,
-            command: s.command_log,
-        };
+        *self.flags.lock().unwrap() = Flags { enabled: s.enabled };
+        // 总开关关闭时，默认的 command_log=true 也不得让终端输入/回显进入解析与格式化热路径。
+        self.command_active
+            .store(s.enabled && s.command_log, Ordering::Relaxed);
+        self.transfer_active
+            .store(s.enabled && s.transfer_log, Ordering::Relaxed);
     }
 
     /// 更新会话结束清理开关（仅本机侧）。
@@ -264,7 +270,7 @@ impl AuditLogger {
 
     /// 记录一次上传/下载。direction 为 "UPLOAD" / "DOWNLOAD"。
     pub fn log_transfer(&self, sid: SessionId, direction: &str, local: &str, remote: &str) {
-        if self.is_closed(sid) || !self.flags.lock().unwrap().transfer {
+        if !self.transfer_active.load(Ordering::Relaxed) || self.is_closed(sid) {
             return;
         }
         let (host, ip) = self.who(sid);
@@ -282,7 +288,8 @@ impl AuditLogger {
 
     /// 累积终端输入；遇到回车/换行时把整行记为一次命令。
     pub fn log_input(&self, sid: SessionId, data: &[u8]) {
-        if self.is_closed(sid) || !self.flags.lock().unwrap().command {
+        // 默认关闭审计时必须在任何加锁/UTF-8 解析之前返回：每个按键都走这里。
+        if !self.command_active.load(Ordering::Relaxed) || self.is_closed(sid) {
             return;
         }
         // 先去整段 ANSI 序列：只丢 ESC 会让方向键残留 "[A"，污染命令审计。
@@ -405,7 +412,8 @@ impl AuditLogger {
 
     /// 记录终端回显（去除 ANSI 转义序列）。
     pub fn log_output(&self, sid: SessionId, bytes: &[u8]) {
-        if self.is_closed(sid) || !self.flags.lock().unwrap().command {
+        // 默认关闭审计时跳过整段输出副本、ANSI 清洗与格式化（此前每 16ms 都会白做一遍）。
+        if !self.command_active.load(Ordering::Relaxed) || self.is_closed(sid) {
             return;
         }
         let text = strip_ansi(&String::from_utf8_lossy(bytes));
@@ -801,6 +809,37 @@ mod tests {
         log.log_output(sid, b"echo RECONNECTED");
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         assert!(text.contains("RECONNECTED"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_logging_skips_command_and_transfer_hot_paths() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "jsh-audit-disabled-hot-{}-{stamp}",
+            std::process::id()
+        ));
+        let log = AuditLogger::new(dir.clone());
+        // Global switch off while per-kind switches remain at their defaults (true).
+        log.configure(&LoggingSettings {
+            enabled: false,
+            transfer_log: true,
+            command_log: true,
+        });
+        let sid = SessionId(91);
+        log.register_session(sid, "host".into(), "10.0.0.91:22".into(), false);
+        log.log_input(sid, b"echo secret\r");
+        log.log_output(sid, b"\x1b[31mhi\x1b[0m\r\n");
+        log.log_transfer(sid, "UPLOAD", "/a", "/b");
+        assert!(
+            log.inputs.lock().unwrap().is_empty(),
+            "disabled logging must not accumulate typed input"
+        );
+        assert!(!log.log_dir().join("commands.log").exists());
+        assert!(!log.log_dir().join("transfers.log").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -862,6 +862,7 @@ fn main() {
             commands::set_session_recording,
             commands::get_session_recording_enabled,
             commands::get_session_recording,
+            commands::set_metrics_watch,
             commands::set_agent_forwarding,
             commands::get_agent_forwarding,
             commands::list_agent_identities,

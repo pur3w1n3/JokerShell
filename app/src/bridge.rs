@@ -15,6 +15,25 @@ use crate::gfx_hub::GfxHub;
 use crate::runtime::AppRuntime;
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
+/// 没有待刷输出时的空闲等待（事件到达会立即唤醒，仅用于兜底让循环可退出/检查状态）。
+const IDLE_WAIT: Duration = Duration::from_secs(1);
+
+/// 下一次等待事件的最长时间：
+/// - 有待刷输出：只等到本批 16ms 截止点，保证高吞吐输出仍按帧批量发送；
+/// - 空闲：等下一事件，不在无输出时每 16ms 空转。
+fn next_event_wait(has_pending_output: bool, since_last_flush: Duration) -> Duration {
+    if has_pending_output {
+        FLUSH_INTERVAL.saturating_sub(since_last_flush)
+    } else {
+        IDLE_WAIT
+    }
+}
+
+/// 是否应立即刷出当前累积输出：空闲超过一个批次间隔后的首包立即发送，
+/// 避免旧逻辑「空闲超时重置计时器 → 每个首包都被额外拖延约 16ms」。
+fn can_flush_terminal(has_pending_output: bool, since_last_flush: Duration) -> bool {
+    has_pending_output && since_last_flush >= FLUSH_INTERVAL
+}
 
 /// 会话关闭时，仅当它正是当前活动会话才清空句柄；避免把后来激活的会话误清掉。
 fn clear_active_if_match(active_sid: &Arc<Mutex<Option<SessionId>>>, sid: SessionId) {
@@ -136,7 +155,8 @@ pub fn spawn_event_bridge(
             let mut frame_emit = std::time::Duration::ZERO;
             let mut frame_emit_max = std::time::Duration::ZERO;
             loop {
-                let ev = match tokio::time::timeout(FLUSH_INTERVAL, events.recv()).await {
+                let wait = next_event_wait(!pending_out.is_empty(), last_flush.elapsed());
+                let ev = match tokio::time::timeout(wait, events.recv()).await {
                     Ok(Ok(e)) => e,
                     Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
                         // 广播滞后会永久丢失被跳过的事件（其中可能有 SessionReady /
@@ -602,7 +622,7 @@ pub fn spawn_event_bridge(
                     }
                     Event::CommandBlock { .. } | Event::TransferProgress { .. } => {}
                 }
-                if last_flush.elapsed() >= FLUSH_INTERVAL {
+                if can_flush_terminal(!pending_out.is_empty(), last_flush.elapsed()) {
                     flush_terminal(&app, &mut pending_out, &mut last_flush, &audit);
                 }
             }
@@ -617,10 +637,12 @@ fn flush_terminal(
     last_flush: &mut Instant,
     audit: &AuditLogger,
 ) {
+    let mut flushed_any = false;
     for (sid, data) in pending.drain() {
         if data.is_empty() {
             continue;
         }
+        flushed_any = true;
         // 审计日志：记录该会话的终端回显（开关关闭时为空操作）。
         audit.log_output(sid, &data);
         let encoded = base64::engine::general_purpose::STANDARD.encode(&data);
@@ -630,13 +652,16 @@ fn flush_terminal(
         )
         .ok();
     }
-    *last_flush = Instant::now();
+    // 只有真正刷出数据才推进计时：空闲轮询不重置批次窗口，否则首个回显包总会被多拖 ~16ms。
+    if flushed_any {
+        *last_flush = Instant::now();
+    }
 }
 
-/// 监控采样入口：安装 AppHandle，并启动一条不带 sid 的全局兼容 fallback。
-/// 会话级（带 sid）指标由 `metrics` 模块在 start_local / start_ssh 中按会话启动。
+/// 监控采样入口：只安装 AppHandle。会话级指标由 `metrics` 模块按 sid 跟踪，
+/// 且仅当前端监控面板打开时才采集；旧的无 sid 全局 fallback 事件已被前端丢弃，不再启动。
 pub fn spawn_metrics_thread(app: AppHandle) {
-    crate::metrics::start_global_fallback(app);
+    crate::metrics::install(app);
 }
 
 #[cfg(test)]
@@ -720,5 +745,20 @@ mod tests {
         let bare = session_snapshot_payload(&sessions, None, None);
         assert!(bare["sessions"][0].get("profileId").is_none());
         assert_eq!(bare["sessions"][0]["proto"], "LOCAL");
+    }
+
+    #[test]
+    fn terminal_flush_sends_idle_burst_immediately_and_batches_busy_stream() {
+        // Idle longer than one batch: first chunk is flushed immediately (no fixed 16ms delay).
+        assert!(can_flush_terminal(true, FLUSH_INTERVAL));
+        assert!(can_flush_terminal(true, Duration::from_millis(500)));
+        assert!(!can_flush_terminal(false, Duration::from_secs(10)));
+        // Right after a flush, a second chunk waits only the remaining frame budget.
+        let wait = next_event_wait(true, Duration::from_millis(4));
+        assert_eq!(wait, Duration::from_millis(12));
+        assert!(!can_flush_terminal(true, Duration::from_millis(4)));
+        // With no pending output the loop does not spin every 16ms.
+        assert_eq!(next_event_wait(false, Duration::ZERO), IDLE_WAIT);
+        assert_eq!(next_event_wait(false, Duration::from_secs(8)), IDLE_WAIT);
     }
 }

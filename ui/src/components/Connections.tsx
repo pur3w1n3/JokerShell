@@ -10,6 +10,8 @@ import {
   CircleHelp,
   Copy,
   Ellipsis,
+  Eye,
+  EyeOff,
   FileKey2,
   Folder,
   FolderOpen,
@@ -35,8 +37,11 @@ import SettingsButton from "./SettingsButton";
 import TopBar from "./TopBar";
 import PromptDialog, { type PromptRequest } from "./PromptDialog";
 import {
+  CONNECTION_GROUP_SEL_KEY,
+  DEFAULT_GROUP_SEL,
   flattenVisibleConnections,
   nextFocusConnectionId,
+  parseStoredGroupSel,
   resolveCreateGroup,
   resolveGroupSelAfterCreate,
 } from "../lib/connectionsUi";
@@ -126,7 +131,21 @@ export default function ConnectionsPage({
 }) {
   const [search, setSearch] = useState("");
   // 内置视图用 "all"/"fav"/"recent"；自定义分组用 `g:<name>` 避免与保留字冲突。
-  const [groupSel, setGroupSel] = useState("all");
+  // 记忆上次所选分组：ConnectionsPage 进入工作区时会卸载，返回主页面/重启后需恢复。
+  const [groupSel, setGroupSel] = useState(() => {
+    try {
+      return parseStoredGroupSel(localStorage.getItem(CONNECTION_GROUP_SEL_KEY));
+    } catch {
+      return DEFAULT_GROUP_SEL;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(CONNECTION_GROUP_SEL_KEY, groupSel);
+    } catch {
+      // 隐私模式 / 存储不可用时只影响记忆，不影响当前列表。
+    }
+  }, [groupSel]);
   const [protoTab, setProtoTab] = useState(0); // 0 全部 1 SSH 2 RDP 3 VNC 4 Telnet 5 FTP 6 SMB 7 串口
   const [showDialog, setShowDialog] = useState(false);
   // 新建连接时默认选中的协议（跟随当前筛选分类）。
@@ -1940,6 +1959,46 @@ function NewConnectionDialog({
   } | null>(null);
   const [testLogOpen, setTestLogOpen] = useState(true);
 
+  /** 表单跳板机 → 提交 DTO：保存与测试连接共用同一份映射，避免测试路径漏传跳板机。 */
+  const buildJumpHostInputs = (): JumpHostInput[] =>
+    kind === 0
+      ? jumpHosts.map((jh): JumpHostInput => ({
+          // 引用模式只传 profileRef；后端据此展开地址与真实 credential_ref，
+          // 下面手填的 host/port/username/auth 会被展开结果覆盖。
+          profileRef: jh.profileRef.trim() || undefined,
+          host: jh.host.trim(),
+          port: Number(jh.port.trim() || "22"),
+          username: jh.username.trim(),
+          auth:
+            jh.authKind === "password"
+              ? { Password: jh.password }
+              : jh.authKind === "privateKey"
+                ? {
+                    PrivateKey: {
+                      content: jh.keyContent,
+                      passphrase: jh.keyPassphrase.trim() || null,
+                    },
+                  }
+                : jh.authKind === "ref"
+                  ? { Ref: jh.keyRef.trim() }
+                  : "Agent",
+          // 跳板机自身的代理当前 UI 不暴露；null → serde Option::None。
+          proxy: null,
+        }))
+      : [];
+
+  /** 表单代理 → 提交 DTO（保存与测试连接共用）。 */
+  const buildProxyInput = (): NewConnection["proxy"] => {
+    if (kind !== 0 || proxyKind < 0 || !proxyHost.trim()) return null;
+    return {
+      kind: proxyKind === 1 ? "http" : "socks5",
+      host: proxyHost.trim(),
+      port: proxyPort.trim() || (proxyKind === 1 ? "8080" : "1080"),
+      username: proxyUsername,
+      password: proxyPassword,
+    };
+  };
+
   const runTestConnection = async () => {
     setTestingConn(true);
     setTestResult(null);
@@ -1956,6 +2015,7 @@ function NewConnectionDialog({
           : (kind === 1 || kind === 5) && authMethod === 2
             ? "ntHash"
             : "password";
+      const proxyInput = buildProxyInput();
       const res = await api.testConnection({
         kind,
         profileId: editing?.id,
@@ -1971,6 +2031,10 @@ function NewConnectionDialog({
         vncUsernameAuth: vncUserAuth,
         vncTlsPolicy,
         legacyAlgorithms,
+        proxy: proxyInput,
+        disableProxy: !proxyInput,
+        jumpHosts: buildJumpHostInputs(),
+        clearJumpHosts: kind === 0 ? clearJumpHosts : false,
         ftps,
         ftpsAcceptInvalidCerts,
         serialPort: serialPort.trim(),
@@ -2310,16 +2374,7 @@ function NewConnectionDialog({
                   certificate: k.certificate ?? "",
                 }))
             : [],
-        proxy:
-          kind === 0 && proxyKind >= 0 && proxyHost.trim()
-            ? {
-                kind: proxyKind === 1 ? "http" : "socks5",
-                host: proxyHost.trim(),
-                port: proxyPort || (proxyKind === 1 ? "8080" : "1080"),
-                username: proxyUsername,
-                password: proxyPassword,
-              }
-            : null,
+        proxy: buildProxyInput(),
         initCommands:
           kind === 0
             ? initCommands.split("\n").map((l) => l.trim()).filter(Boolean)
@@ -2330,32 +2385,7 @@ function NewConnectionDialog({
         legacyAlgorithms: kind === 0 && legacyAlgorithms,
         // JumpAuth 必须按 Rust externally tagged 枚举外形构造：
         // Agent → "Agent"；Password → { Password }；PrivateKey → { PrivateKey }；Ref → { Ref }。
-        jumpHosts:
-          kind === 0
-            ? jumpHosts.map((jh): JumpHostInput => ({
-                // 引用模式只传 profileRef；后端据此展开地址与真实 credential_ref，
-                // 下面手填的 host/port/username/auth 会被展开结果覆盖。
-                profileRef: jh.profileRef.trim() || undefined,
-                host: jh.host.trim(),
-                port: Number(jh.port.trim() || "22"),
-                username: jh.username.trim(),
-                auth:
-                  jh.authKind === "password"
-                    ? { Password: jh.password }
-                    : jh.authKind === "privateKey"
-                      ? {
-                          PrivateKey: {
-                            content: jh.keyContent,
-                            passphrase: jh.keyPassphrase.trim() || null,
-                          },
-                        }
-                      : jh.authKind === "ref"
-                        ? { Ref: jh.keyRef.trim() }
-                        : "Agent",
-                // 跳板机自身的代理当前 UI 不暴露；null → serde Option::None。
-                proxy: null,
-              }))
-            : [],
+        jumpHosts: buildJumpHostInputs(),
         // 跳板秘密不回填：空列表默认保留已保存的链，勾选“清除”后才删除。
         clearJumpHosts: kind === 0 ? clearJumpHosts : false,
         vncTlsPolicy: kind === 2 ? vncTlsPolicy : "acceptAny",
@@ -2433,10 +2463,7 @@ function NewConnectionDialog({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-40 grid place-items-center jsh-overlay"
-      onMouseDown={(e) => e.target === e.currentTarget && !saving && onClose()}
-    >
+    <div className="fixed inset-0 z-40 grid place-items-center jsh-overlay">
       <div
         tabIndex={-1}
         className="animate-jsh-pop flex h-[min(680px,88vh)] w-[min(720px,calc(100vw-24px))] flex-col overflow-hidden rounded-2xl border border-linehi/60 bg-panel/95 shadow-2xl outline-none backdrop-blur"
@@ -2703,16 +2730,16 @@ function NewConnectionDialog({
                               className="h-16 w-full resize-none rounded bg-termbg p-1.5 font-mono text-2xs text-onterm outline-none placeholder:text-txt3"
                             />
                             <FieldError text={errFor("privateKey")} />
-                            <input
-                              type="password"
+                            <PasswordInput
+                              wrapperClassName="mt-1.5"
                               placeholder="私钥口令（可选）"
                               value={k.passphrase}
-                              onChange={(e) =>
+                              onChange={(next) =>
                                 setKeys((ks) =>
-                                  ks.map((x, j) => (j === i ? { ...x, passphrase: e.target.value } : x)),
+                                  ks.map((x, j) => (j === i ? { ...x, passphrase: next } : x)),
                                 )
                               }
-                              className="mt-1.5 h-7 w-full rounded border border-line bg-input px-2 text-xs outline-none placeholder:text-txt3 focus:border-accent"
+                              inputClassName="h-7 w-full rounded border border-line bg-input px-2 text-xs outline-none placeholder:text-txt3 focus:border-accent"
                             />
                             <button
                               type="button"
@@ -3279,13 +3306,11 @@ function NewConnectionDialog({
                           value={proxyUsername}
                           onChange={(e) => setProxyUsername(e.target.value)}
                         />
-                        <input
-                          type="password"
-                          className={`${inputCls} h-7`}
+                        <PasswordInput
+                          inputClassName={`${inputCls} h-7`}
                           placeholder="代理密码（可选）"
-                          autoComplete="new-password"
                           value={proxyPassword}
-                          onChange={(e) => setProxyPassword(e.target.value)}
+                          onChange={setProxyPassword}
                         />
                       </div>
                       <div className="text-2xs text-txt3">
@@ -3495,15 +3520,14 @@ function NewConnectionDialog({
                                 <option value="ref">引用凭证（keyring key）</option>
                               </select>
                               {jh.authKind === "password" && (
-                                <input
-                                  type="password"
-                                  autoComplete="new-password"
-                                  className={`${inputCls} mt-1.5 h-7`}
+                                <PasswordInput
+                                  wrapperClassName="mt-1.5"
+                                  inputClassName={`${inputCls} h-7`}
                                   placeholder="跳板机密码"
                                   value={jh.password}
-                                  onChange={(e) =>
+                                  onChange={(next) =>
                                     setJumpHosts((js) =>
-                                      js.map((x, j) => (j === i ? { ...x, password: e.target.value } : x)),
+                                      js.map((x, j) => (j === i ? { ...x, password: next } : x)),
                                     )
                                   }
                                 />
@@ -3522,16 +3546,15 @@ function NewConnectionDialog({
                                       )
                                     }
                                   />
-                                  <input
-                                    type="password"
-                                    autoComplete="new-password"
-                                    className={`${inputCls} mt-1.5 h-7`}
+                                  <PasswordInput
+                                    wrapperClassName="mt-1.5"
+                                    inputClassName={`${inputCls} h-7`}
                                     placeholder="私钥口令（可选）"
                                     value={jh.keyPassphrase}
-                                    onChange={(e) =>
+                                    onChange={(next) =>
                                       setJumpHosts((js) =>
                                         js.map((x, j) =>
-                                          j === i ? { ...x, keyPassphrase: e.target.value } : x,
+                                          j === i ? { ...x, keyPassphrase: next } : x,
                                         ),
                                       )
                                     }
@@ -3909,6 +3932,46 @@ function Label({ children, tight }: { children: React.ReactNode; tight?: boolean
   );
 }
 
+/** 带明文/隐藏切换的密码输入框：供非 Field 样式的内联密码项复用。 */
+function PasswordInput({
+  placeholder,
+  value,
+  onChange,
+  inputClassName,
+  wrapperClassName = "",
+}: {
+  placeholder: string;
+  value: string;
+  onChange: (v: string) => void;
+  inputClassName: string;
+  wrapperClassName?: string;
+}) {
+  const [revealed, setRevealed] = useState(false);
+  return (
+    <div className={`relative ${wrapperClassName}`}>
+      <input
+        type={revealed ? "text" : "password"}
+        autoComplete="new-password"
+        placeholder={placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className={`${inputClassName} pr-8`}
+      />
+      <button
+        type="button"
+        tabIndex={-1}
+        title={revealed ? "隐藏密码" : "显示密码"}
+        aria-label={revealed ? "隐藏密码" : "显示密码"}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => setRevealed((v) => !v)}
+        className="absolute right-1.5 top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded text-txt3 transition hover:bg-raised hover:text-txt1"
+      >
+        {revealed ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+      </button>
+    </div>
+  );
+}
+
 function Field({
   placeholder,
   value,
@@ -3926,18 +3989,39 @@ function Field({
   error?: string;
   onBlur?: () => void;
 }) {
+  const [revealed, setRevealed] = useState(false);
+  const input = (
+    <input
+      type={password && !revealed ? "password" : "text"}
+      placeholder={placeholder}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      onBlur={onBlur}
+      className={`h-8 w-full rounded-lg border bg-input px-2.5 text-xs outline-none transition placeholder:text-txt3 ${
+        error ? "border-danger focus:border-danger" : "border-line/80 focus:border-accent"
+      } ${mono ? "font-mono" : ""} ${password ? "pr-9" : ""}`}
+    />
+  );
   return (
     <>
-      <input
-        type={password ? "password" : "text"}
-        placeholder={placeholder}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        onBlur={onBlur}
-        className={`h-8 w-full rounded-lg border bg-input px-2.5 text-xs outline-none transition placeholder:text-txt3 ${
-          error ? "border-danger focus:border-danger" : "border-line/80 focus:border-accent"
-        } ${mono ? "font-mono" : ""}`}
-      />
+      {password ? (
+        <div className="relative">
+          {input}
+          <button
+            type="button"
+            tabIndex={-1}
+            title={revealed ? "隐藏密码" : "显示密码"}
+            aria-label={revealed ? "隐藏密码" : "显示密码"}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setRevealed((v) => !v)}
+            className="absolute right-2 top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded text-txt3 transition hover:bg-raised hover:text-txt1"
+          >
+            {revealed ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+          </button>
+        </div>
+      ) : (
+        input
+      )}
       <FieldError text={error} />
     </>
   );

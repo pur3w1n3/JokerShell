@@ -163,6 +163,7 @@ import {
   clearedFilePanelTransientState,
   isCurrentDirLoad,
   isFilePanelTargetCurrent,
+  planPathJump,
 } from "../lib/filePanel";
 import {
   completeVncPaste,
@@ -517,6 +518,17 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
     if (!canMonitor && rightPanel === "monitor") setRightPanel(null);
     if (proto !== "SSH" && rightPanel === "forward") setRightPanel(null);
   }, [canMonitor, proto, rightPanel, setRightPanel]);
+
+  // 监控面板采集按需开启：仅当前会话面板可见时通知后端采集，收起/切走即暂停，
+  // 避免后台每 3s 对远端执行命令拖慢 SSH 会话。
+  useEffect(() => {
+    if (!isTauri || activeSid <= 0 || !canMonitor) return;
+    const watching = view === "workspace" && rightPanel === "monitor";
+    void api.setMetricsWatch(activeSid, watching).catch(() => {});
+    return () => {
+      if (watching) void api.setMetricsWatch(activeSid, false).catch(() => {});
+    };
+  }, [activeSid, canMonitor, rightPanel, view]);
 
   const copyIp = (addr: string) => void navigator.clipboard.writeText(addr);
 
@@ -5598,30 +5610,46 @@ function FilePanel({
             }
           }
           const startEditPath = () => {
-            if (fileView !== "flat") return;
             setPathDraft(rawShown === DRIVES_PATH ? "" : rawShown || (isSmb ? "" : "/"));
             setPathEditing(true);
           };
           const commitEditPath = () => {
             setPathEditing(false);
-            const next = pathDraft.trim();
-            if (!next && isLocal) {
-              onPathChange("");
+            const plan = planPathJump(pathDraft, { view: fileView, isLocal, isSmb });
+            if (!plan) return;
+            if (plan.switchToFlat) {
+              onFileViewChange("flat");
+              onPathChange(plan.target);
               return;
             }
-            if (!next && isSmb) {
-              enterDir("");
+            if (!plan.target) {
+              if (isLocal) {
+                onPathChange("");
+                return;
+              }
+              if (isSmb) {
+                enterDir("");
+                return;
+              }
               return;
             }
-            if (next) enterDir(next);
+            enterDir(plan.target);
           };
-          return pathEditing && fileView === "flat" ? (
+          return pathEditing ? (
             <div className="flex h-7 min-w-0 flex-1 items-center gap-1 rounded-lg border border-accent/60 bg-input px-2 font-mono text-2xs">
               <input
                 autoFocus
                 type="text"
                 value={pathDraft}
-                placeholder={isLocal ? "输入本地路径后回车…" : "输入远端路径后回车…"}
+                placeholder={
+                  fileView === "tree"
+                    ? isLocal
+                      ? "输入本地路径后回车跳转（切换到平铺视图）…"
+                      : "输入远端路径后回车跳转（切换到平铺视图）…"
+                    : isLocal
+                      ? "输入本地路径后回车…"
+                      : "输入远端路径后回车…"
+                }
                 onChange={(ev) => setPathDraft(ev.target.value)}
                 onBlur={() => setPathEditing(false)}
                 onKeyDown={(ev) => {
@@ -5639,11 +5667,7 @@ function FilePanel({
           ) : (
             <div
               className="group/path flex h-7 min-w-0 flex-1 items-center gap-0.5 overflow-hidden rounded-lg border border-line/60 bg-input/75 px-2 font-mono text-2xs text-txt2"
-              title={
-                fileView === "flat"
-                  ? `${shownLabel}（双击可手动输入路径跳转）`
-                  : shownLabel
-              }
+              title={`${shownLabel}（双击可手动输入路径跳转）`}
               onDoubleClick={startEditPath}
             >
               <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -5670,16 +5694,14 @@ function FilePanel({
                   <span className="truncate">{shownLabel}</span>
                 )}
               </div>
-              {fileView === "flat" && (
-                <button
-                  type="button"
-                  className="grid size-5 shrink-0 place-items-center rounded text-txt3 opacity-0 transition hover:bg-raised hover:text-accent group-hover/path:opacity-100"
-                  title="手动输入路径跳转"
-                  onClick={startEditPath}
-                >
-                  <Pencil className="size-3" />
-                </button>
-              )}
+              <button
+                type="button"
+                className="grid size-5 shrink-0 place-items-center rounded text-txt3 opacity-0 transition hover:bg-raised hover:text-accent group-hover/path:opacity-100"
+                title="手动输入路径跳转"
+                onClick={startEditPath}
+              >
+                <Pencil className="size-3" />
+              </button>
               <button
                 type="button"
                 className="grid size-5 shrink-0 place-items-center rounded text-txt3 opacity-0 transition hover:bg-raised hover:text-accent group-hover/path:opacity-100"

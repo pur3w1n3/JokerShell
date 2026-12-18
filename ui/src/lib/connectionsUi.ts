@@ -1,5 +1,26 @@
 // 连接管理页纯逻辑：新建分组后自动带入当前分组、保存后分组切换、可见顺序导航。
 
+/** 连接页当前分组选择的本地持久化 key（返回主页面/重启后恢复上次所选分组）。 */
+export const CONNECTION_GROUP_SEL_KEY = "jokershell.connections.groupSel.v1";
+
+export const DEFAULT_GROUP_SEL = "all";
+
+/**
+ * 解析本地保存的分组选择；非法值一律回落到默认「全部连接」。
+ * - 内置视图：all / fav / recent
+ * - 自定义分组：g:<name>，name 为 1-40 字符且不含首尾空白（与后端分组校验一致）
+ */
+export function parseStoredGroupSel(raw: string | null | undefined): string {
+  if (raw === "all" || raw === "fav" || raw === "recent") return raw;
+  if (typeof raw === "string" && raw.startsWith("g:")) {
+    const name = raw.slice(2);
+    if (name.length > 0 && name.length <= 40 && name === name.trim()) {
+      return raw;
+    }
+  }
+  return DEFAULT_GROUP_SEL;
+}
+
 export function resolveCreateGroup(
   explicitGroup: string | null | undefined,
   groupSel: string,

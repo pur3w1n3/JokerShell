@@ -423,6 +423,7 @@ export default function FileEditor({
   const [viewMode, setViewMode] = useState<ViewMode>("edit");
   const [wrap, setWrap] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [pathCopied, setPathCopied] = useState(false);
 
   // 搜索状态
   const [showSearch, setShowSearch] = useState(false);
@@ -585,6 +586,14 @@ export default function FileEditor({
       setCopied(true);
       setStatusNote(note);
       setTimeout(() => setCopied(false), 1400);
+    });
+  };
+
+  const copyFilePath = () => {
+    void navigator.clipboard.writeText(target.path).then(() => {
+      setPathCopied(true);
+      setStatusNote("已复制文件地址");
+      setTimeout(() => setPathCopied(false), 1400);
     });
   };
 
@@ -810,9 +819,26 @@ export default function FileEditor({
                     : langLabel(lang)}
             </span>
           )}
-          <div className="min-w-0 flex-1 truncate font-mono text-2xs text-txt3">
+          <div
+            className="min-w-0 flex-1 truncate font-mono text-2xs text-txt3"
+            title={target.path}
+          >
             {target.path}
           </div>
+          <button
+            type="button"
+            className="flex h-7 shrink-0 items-center gap-1 rounded-md border border-line bg-raised px-2 text-2xs text-txt2 transition hover:border-accent/50 hover:text-txt1"
+            title="复制文件地址"
+            aria-label="复制文件地址"
+            onClick={copyFilePath}
+          >
+            {pathCopied ? (
+              <Check className="size-3 text-emerald-400" />
+            ) : (
+              <Copy className="size-3" />
+            )}
+            复制地址
+          </button>
           <button
             type="button"
             className="grid size-7 shrink-0 place-items-center rounded text-txt3 hover:bg-linehi hover:text-txt1"
