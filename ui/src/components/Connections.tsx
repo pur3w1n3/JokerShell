@@ -1279,6 +1279,7 @@ export default function ConnectionsPage({
           editing={editing ?? undefined}
           initialKind={createKind}
           initialGroup={createGroup ?? undefined}
+          groups={customGroups}
           onClose={closeDialog}
           onToast={onToast}
           onSaved={async (saved) => {
@@ -1765,6 +1766,7 @@ function NewConnectionDialog({
   editing,
   initialKind = 0,
   initialGroup,
+  groups = [],
 }: {
   onClose: () => void;
   onSaved: (saved: Profile) => Promise<void>;
@@ -1775,6 +1777,8 @@ function NewConnectionDialog({
   initialKind?: number;
   /** 新建时预填的分组（从分组右键「在此分组新建连接」进入）。 */
   initialGroup?: string;
+  /** 已有自定义分组：在会话信息区直接点选，也可继续输入新分组名。 */
+  groups?: string[];
 }) {
   // 编辑初值只取 DTO 摘要；凭证字段（password / keys / 代理密码）一律留空。
   const seed = editing
@@ -3575,6 +3579,31 @@ function NewConnectionDialog({
                 onChange={setName}
               />
               <Label tight>分组（可选）</Label>
+              {(() => {
+                const choices = buildGroupChoices(groups, group, "不分组");
+                if (choices.length === 0) return null;
+                return (
+                  <div className="mb-2 flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+                    {choices.map((c) => {
+                      const active = group === c.value;
+                      return (
+                        <button
+                          key={c.value || "__none"}
+                          type="button"
+                          onClick={() => setGroup(c.value)}
+                          className={`rounded-full border px-2.5 py-1 text-2xs transition ${
+                            active
+                              ? "border-accent/60 bg-accentdim font-semibold text-accent"
+                              : "border-line/80 bg-raised/40 text-txt2 hover:border-linehi hover:bg-raised hover:text-txt1"
+                          }`}
+                        >
+                          {c.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
               <Field
                 placeholder="例如：生产环境（最多 40 字符）"
                 value={group}

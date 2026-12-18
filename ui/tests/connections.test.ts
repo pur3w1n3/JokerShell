@@ -70,4 +70,12 @@ test("group picker offers existing groups, current marker and clear option", () 
   assert.equal(stale[1].description, "当前分组");
   // 没有任何分组时不显示无意义的清空列表项。
   assert.deepEqual(buildGroupChoices([]), []);
+  // 新建/编辑连接弹框可复用同一列表，仅自定义空选项文案。
+  assert.deepEqual(
+    buildGroupChoices(["Group A"], "Group A", "不分组").map((c) => [c.label, c.value]),
+    [
+      ["Group A", "Group A"],
+      ["不分组", ""],
+    ],
+  );
 });
