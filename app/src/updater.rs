@@ -276,8 +276,12 @@ fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*');
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next().map(|s| s.trim_start_matches('*')) else {
+            continue;
+        };
         if name.eq_ignore_ascii_case(asset_name)
             && hash.len() == 64
             && hash.bytes().all(|b| b.is_ascii_hexdigit())
@@ -521,8 +525,6 @@ pub fn install_downloaded_update(app: tauri::AppHandle, file_path: String) -> Re
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // 延迟 ~1 秒待当前进程退出释放 app.exe 文件锁后再启动 NSIS 安装程序：
         // 1) canonicalize 在 Windows 上会带 `\\?\` 扩展前缀，cmd `start` 不识别该前缀，必须剥离；
         // 2) 通过 `/P /UPDATE /R` 直接进入被动覆盖更新模式（跳过“先卸载再安装”向导、保留用户数据并在完成后自动重启）；
@@ -531,11 +533,7 @@ pub fn install_downloaded_update(app: tauri::AppHandle, file_path: String) -> Re
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()));
         let cmd_line = build_windows_update_command(&canon_target, install_dir.as_deref());
-        std::process::Command::new("cmd")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["/c", &cmd_line])
-            .spawn()
-            .map_err(|e| format!("启动安装程序失败: {e}"))?;
+        spawn_windows_update_command(&cmd_line).map_err(|e| format!("启动安装程序失败: {e}"))?;
     }
 
     #[cfg(target_os = "macos")]
@@ -573,7 +571,7 @@ pub fn open_external_url(url: String) -> Result<(), String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         std::process::Command::new("cmd")
             .creation_flags(CREATE_NO_WINDOW)
-            .args(["/c", "start", "", &url])
+            .raw_arg(build_windows_open_url_command(&url))
             .spawn()
             .map_err(|e| format!("打开链接失败: {e}"))?;
     }
@@ -592,6 +590,28 @@ pub fn open_external_url(url: String) -> Result<(), String> {
             .map_err(|e| format!("打开链接失败: {e}"))?;
     }
     Ok(())
+}
+
+/// 构造 Windows 打开外部链接的 cmd 命令；同样用 raw_arg 避免 `&` 等 URL 字符
+/// 被 cmd 当作命令分隔符，也避免 Rust 的反斜杠引号转义破坏 cmd 解析。
+#[cfg(any(windows, test))]
+fn build_windows_open_url_command(url: &str) -> String {
+    format!("/d /c start \"\" \"{}\"", url.replace('"', "%22"))
+}
+
+/// 启动 `cmd /c <cmd_line>`。
+///
+/// 必须用 `raw_arg` 原样传入，不能走 [`std::process::Command::args`]：Rust 会给包含
+/// 引号的参数做 CRT 反斜杠转义（如 `\"\"`），而 cmd.exe 不识别反斜杠转义，最终会把
+/// `start "" "setup.exe"` 解析坏并弹出「Windows 找不到 '\' 文件」。
+#[cfg(windows)]
+fn spawn_windows_update_command(cmd_line: &str) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("cmd")
+        .creation_flags(CREATE_NO_WINDOW)
+        .raw_arg(format!("/d /c {cmd_line}"))
+        .spawn()
 }
 
 /// 构造 Windows 覆盖更新启动命令：使用 `start ""`（走 ShellExecute 支持 UAC 提权）
@@ -650,6 +670,21 @@ mod tests {
         // 64 字符但不是十六进制（含非 hex 字符）必须视为无效校验值。
         let bad = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  app.exe\n";
         assert!(parse_sha256_for_asset(bad, "app.exe").is_none());
+        // 前面混入损坏/不完整行不能导致后续有效条目被提前放弃解析。
+        let mixed = format!("broken-single-column\n{sums}");
+        assert_eq!(
+            parse_sha256_for_asset(&mixed, "JokerShell-windows-x86_64-setup.exe").as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+    }
+
+    #[test]
+    fn windows_open_url_command_quotes_url_for_cmd() {
+        let cmd = build_windows_open_url_command("https://example.com/release?x=1&y=2");
+        assert_eq!(
+            cmd,
+            r#"/d /c start "" "https://example.com/release?x=1&y=2""#
+        );
     }
 
     #[test]
@@ -689,5 +724,30 @@ mod tests {
         assert!(cmd.contains(r#""C:\Temp\JokerShell-windows-x86_64-setup.exe""#));
         assert!(!cmd.contains(r"\\?\"));
         assert!(cmd.ends_with(r"/P /UPDATE /R /D=D:\JokerShell"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_update_command_runs_through_cmd_with_spaces_in_paths() {
+        use std::time::{Duration, Instant};
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("jsh updater cmd {}_{}", std::process::id(), stamp));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("JokerShell test setup.cmd");
+        std::fs::write(&script, "@echo off\r\n> \"%~dp0marker.txt\" echo ok\r\n").unwrap();
+        let cmd = build_windows_update_command(&script, Some(&dir));
+        let mut child = spawn_windows_update_command(&cmd).expect("spawn cmd failed");
+        let _ = child.wait();
+        let marker = dir.join("marker.txt");
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(marker.exists(), "cmd 未能正确解析更新命令: {cmd}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
