@@ -3601,6 +3601,34 @@ fn build_files(s: &Session, transfers: &[TransferRecord]) -> (Vec<FileRow>, Stri
     (rows, label)
 }
 
+/// 原地更新文件列表的选中高亮与底部提示，不替换 VecModel，确保 Slint 行的 TouchArea 不被重建，
+/// 从而保证双击文件（SFTP / 本地 / FTP / SMB）能稳定触发 `double-clicked` 打开内置编辑器。
+fn update_file_selection_in_place(
+    ui: &AppWindow,
+    st: &Inner,
+    old_sel: i32,
+    new_sel: i32,
+) -> bool {
+    let model_rc = ui.get_ws_files();
+    let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<FileRow>>() else {
+        return false;
+    };
+    let len = vec_model.row_count();
+    for pos in 0..len {
+        if let Some(mut row) = vec_model.row_data(pos) {
+            let want = row.index == new_sel;
+            if row.selected != want && (row.index == old_sel || row.index == new_sel || row.selected) {
+                row.selected = want;
+                vec_model.set_row_data(pos, row);
+            }
+        }
+    }
+    if let Some(s) = st.active_index().map(|i| &st.sessions[i]) {
+        ui.set_ws_file_hint(file_hint(s).into());
+    }
+    true
+}
+
 /// Project only the file-panel props (keeps the path/filter input bindings stable).
 fn push_file_panel(ui: &AppWindow, st: &Inner) {
     let (rows, label, tree, loading, error, hint) = match st.active_index().map(|i| &st.sessions[i])
@@ -13672,6 +13700,18 @@ fn handle_ui_event(
                         s.tree_errors.remove(&tree_path);
                         s.tree_children.insert(tree_path, items);
                         rebuild_tree_files(s);
+                        if s.file_view_tree && !s.last_synced_cwd.is_empty() {
+                            let target = s.last_synced_cwd.clone();
+                            if let Some(pos) = s.files.iter().position(|f| f.path == target) {
+                                s.tree_selected = pos as i32;
+                                if Some(idx) == st.active_index() {
+                                    ui.set_ws_file_reveal_index(pos as i32);
+                                    ui.set_ws_file_reveal_tick(
+                                        ui.get_ws_file_reveal_tick().wrapping_add(1),
+                                    );
+                                }
+                            }
+                        }
                         *need_ws = true;
                     }
                 }
@@ -19944,6 +19984,12 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
 
     // ── workspace ─────────────────────────────────────────────────────────
     on!(ui, inner, on_tab_selected, |ui, st, id: i32| {
+        // 在连接管理页（page == 0）点击任意会话标签（含当前已激活标签），直接返回工作区并切到该标签。
+        if st.page == 0 {
+            st.last_tab_click = None;
+            switch_to_tab(ui, st, id);
+            return;
+        }
         let now = Instant::now();
         let is_double_click = st.detached_window_id.is_none()
             && st
@@ -20340,6 +20386,66 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
                 s.tree_selected = found.map(|i| i as i32).unwrap_or(-1);
             }
             push_file_panel(ui, st);
+            if st.sessions[idx].tree_selected >= 0 {
+                ui.set_ws_file_reveal_index(st.sessions[idx].tree_selected);
+                ui.set_ws_file_reveal_tick(ui.get_ws_file_reveal_tick().wrapping_add(1));
+            }
+            return;
+        }
+
+        // 跨平台目录树跳转：远端（SSH/FTP/SMB）在树视图下同样保留根 `/`，自动展开祖先链并按需加载未缓存目录。
+        if proto != Protocol::Local && tree_view {
+            let clean = if normalized == "/" {
+                "/".to_string()
+            } else {
+                normalized.trim_end_matches('/').to_string()
+            };
+            let mut chain: Vec<String> = Vec::new();
+            let mut cur = clean.clone();
+            for _ in 0..64 {
+                chain.push(cur.clone());
+                if cur == "/" || cur.is_empty() {
+                    break;
+                }
+                let p = parent_path(proto, &cur);
+                if p == cur || p.is_empty() {
+                    if cur != "/" {
+                        chain.push("/".to_string());
+                    }
+                    break;
+                }
+                cur = p;
+            }
+            chain.reverse();
+
+            let backend = st.backend.clone();
+            let sid = st.sessions[idx].service_sid.clone();
+            {
+                let s = &mut st.sessions[idx];
+                s.file_path = "/".to_string();
+                s.file_error = None;
+                for anc in &chain {
+                    s.tree_expanded.insert(anc.clone());
+                }
+                if let Some(sid) = sid {
+                    for anc in &chain {
+                        if !s.tree_children.contains_key(anc) && !s.tree_loading.contains(anc) {
+                            let token = backend.next_token();
+                            s.tree_pending.insert(token, anc.clone());
+                            s.tree_loading.insert(anc.clone());
+                            backend.spawn_list_dir(sid.clone(), anc.clone(), token, proto);
+                        }
+                    }
+                }
+                rebuild_tree_files(s);
+                let found = s.files.iter().position(|f| f.path == clean);
+                s.tree_selected = found.map(|i| i as i32).unwrap_or(-1);
+            }
+            push_file_panel(ui, st);
+            if st.sessions[idx].tree_selected >= 0 {
+                ui.set_ws_file_reveal_index(st.sessions[idx].tree_selected);
+                ui.set_ws_file_reveal_tick(ui.get_ws_file_reveal_tick().wrapping_add(1));
+            }
             return;
         }
 
@@ -20408,8 +20514,11 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
             return;
         };
         if index < 0 {
+            let old_sel = st.sessions[idx].tree_selected;
             st.sessions[idx].tree_selected = -1;
-            push_file_panel(ui, st);
+            if !update_file_selection_in_place(ui, st, old_sel, -1) {
+                push_file_panel(ui, st);
+            }
             return;
         }
         let Some(item) = st.sessions[idx].files.get(index as usize).cloned() else {
@@ -20422,16 +20531,32 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
         } else if item.is_dir {
             load_active_dir(ui, st, Some(item.path));
         } else {
+            let old_sel = st.sessions[idx].tree_selected;
             st.sessions[idx].tree_selected = index;
-            push_file_panel(ui, st);
+            if !update_file_selection_in_place(ui, st, old_sel, index) {
+                push_file_panel(ui, st);
+            }
         }
     });
     on!(ui, inner, on_file_view_changed, |ui, st, tree: bool| {
         if let Some(idx) = st.active_index() {
+            let current_dir = file_operation_target_dir(&st.sessions[idx]);
             st.sessions[idx].file_view_tree = tree;
             st.sessions[idx].tree_selected = -1;
-            expand_ancestors_for_filter(&mut st.sessions[idx]);
-            rebuild_tree_files(&mut st.sessions[idx]);
+            if tree {
+                // 切回目录树模式：恢复顶级根（本地 Windows 为 @drives，其余为 /），并自动展开到当前目录。
+                commit_file_path(ui, st, current_dir.into());
+                return;
+            } else {
+                // 切到平铺列表模式：展示当前焦点目录内容。
+                st.sessions[idx].file_path = current_dir.clone();
+                if !st.sessions[idx].tree_children.contains_key(&current_dir) {
+                    load_dir_for_index(ui, st, idx, Some(current_dir));
+                    return;
+                }
+                expand_ancestors_for_filter(&mut st.sessions[idx]);
+                rebuild_tree_files(&mut st.sessions[idx]);
+            }
         }
         push_file_panel(ui, st);
     });
@@ -20452,12 +20577,17 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
         let Some(idx) = st.active_index() else {
             return;
         };
-        let enabled = {
+        let (enabled, cwd_now) = {
             let s = &mut st.sessions[idx];
             s.file_follow_cwd = !s.file_follow_cwd;
-            s.file_follow_cwd
+            (s.file_follow_cwd, s.cwd.clone())
         };
-        push_file_panel(ui, st);
+        if enabled && !cwd_now.is_empty() && (cwd_now.starts_with('/') || (cwd_now.len() >= 2 && cwd_now.as_bytes()[1] == b':')) {
+            st.sessions[idx].last_synced_cwd = cwd_now.clone();
+            commit_file_path(ui, st, cwd_now.into());
+        } else {
+            push_file_panel(ui, st);
+        }
         notify(
             ui,
             &st.toast_gen,
@@ -20507,11 +20637,10 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
             }
             {
                 let s = &mut st.sessions[idx];
-                s.file_view_tree = false;
                 s.file_filter.clear();
                 s.tree_selected = -1;
             }
-            load_dir_for_index(ui, st, idx, Some(target));
+            commit_file_path(ui, st, target.into());
         }
     );
     on!(ui, inner, on_file_props, |ui, st| {
@@ -20779,7 +20908,7 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
             notify(ui, &st.toast_gen, "已在根目录");
             return;
         }
-        load_dir_for_index(ui, st, idx, Some(parent));
+        commit_file_path(ui, st, parent.into());
     });
     on!(ui, inner, on_file_new_folder, |ui, st| {
         let Some(idx) = st.active_index() else {
@@ -21020,18 +21149,17 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
             push_workspace(ui, st);
             return;
         }
-        let tab_id = st.sessions[idx].id;
-        show_prompt(
-            ui,
-            st,
-            PromptMode::EnableSudo { tab_id, sid },
-            "启用 SUDO 提权",
-            "输入远程账号的 sudo 密码（仅用于本次 SFTP 提权，不记录明文、不写日志；留空则尝试会话凭证密码）。",
-            "sudo 密码（可留空）",
-            "启用",
-            "",
-        );
-        ui.set_prompt_password(true);
+        // 直接继承当前 SSH 会话的账号密码或私钥（NOPASSWD / 会话凭证密码），无需额外弹窗输入。
+        st.sessions[idx].sudo_state = 3;
+        push_workspace(ui, st);
+        match st.backend.service().enable_sudo(&sid, None) {
+            Ok(()) => notify(ui, &st.toast_gen, "正在使用当前会话凭证启用 SUDO 提权…"),
+            Err(e) => {
+                st.sessions[idx].sudo_state = 0;
+                push_workspace(ui, st);
+                notify(ui, &st.toast_gen, format!("启用 SUDO 提权失败：{e}"));
+            }
+        }
     });
     on!(ui, inner, on_file_smb_ram, |ui, st| {
         let Some(idx) = st.active_index() else {
@@ -21494,13 +21622,13 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
                 st.agent_forwarding = next;
                 push_workspace(ui, st);
                 let msg = if next {
-                    "Agent 转发已开启（对新建连接生效）"
+                    "端口转发已开启（对新建连接生效）"
                 } else {
-                    "Agent 转发已关闭（对新建连接生效）"
+                    "端口转发已关闭（对新建连接生效）"
                 };
                 notify(ui, &st.toast_gen, msg);
             }
-            Err(e) => notify(ui, &st.toast_gen, format!("切换 Agent 转发失败：{e}")),
+            Err(e) => notify(ui, &st.toast_gen, format!("切换端口转发失败：{e}")),
         }
     });
     on!(ui, inner, on_ws_toggle_recording, |ui, st| {

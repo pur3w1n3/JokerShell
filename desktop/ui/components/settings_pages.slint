@@ -1481,9 +1481,11 @@ export component SettingsOtherPages inherits VerticalLayout {
                     y: 5px;
                     width: parent.width - 16px;
                     height: parent.height - 10px;
+                    content-width: self.visible-width;
+                    content-height: Math.max(self.visible-height, mcp-audit-txt1.preferred-height + 8px);
                     vertical-scrollbar-policy: as-needed;
                     horizontal-scrollbar-policy: always-off;
-                    Text {
+                    mcp-audit-txt1 := Text {
                         width: parent.width;
                         text: root.mcp-form.audit-tail == "" ? "暂无可读审计记录（MCP 写入/调用审计后在此显示尾部 100 条，完整记录见日志目录）" : root.mcp-form.audit-tail;
                         font-family: "Consolas";
@@ -1845,9 +1847,11 @@ export component SettingsOtherPages inherits VerticalLayout {
                                 y: 5px;
                                 width: parent.width - 16px;
                                 height: parent.height - 10px;
+                                content-width: self.visible-width;
+                                content-height: Math.max(self.visible-height, kh-conflict-txt.preferred-height + 8px);
                                 vertical-scrollbar-policy: as-needed;
                                 horizontal-scrollbar-policy: always-off;
-                                Text {
+                                kh-conflict-txt := Text {
                                     width: parent.width;
                                     text: root.security-form.known-hosts-conflicts;
                                     font-family: "Consolas";
@@ -1957,9 +1961,11 @@ export component SettingsOtherPages inherits VerticalLayout {
                     y: 6px;
                     width: parent.width - 16px;
                     height: parent.height - 12px;
+                    content-width: self.visible-width;
+                    content-height: Math.max(self.visible-height, mcp-audit-txt2.preferred-height + 8px);
                     vertical-scrollbar-policy: as-needed;
                     horizontal-scrollbar-policy: always-off;
-                    Text {
+                    mcp-audit-txt2 := Text {
                         width: parent.width;
                         text: root.mcp-form.audit-tail == "" ? "暂无可读记录；MCP 调用工具后在此显示末尾 100 条。" : root.mcp-form.audit-tail;
                         font-family: "Consolas";

@@ -346,6 +346,8 @@ export component UpdateModal inherits Rectangle {
                             border-radius: 4px;
                             background: Theme.raised;
                             Rectangle {
+                                x: 0;
+                                y: 0;
                                 width: parent.width * Math.max(0.0, Math.min(1.0, root.view.progress-percent / 100.0));
                                 height: 100%;
                                 border-radius: 4px;

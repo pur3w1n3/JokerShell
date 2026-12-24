@@ -2210,7 +2210,11 @@ impl AppRuntime {
                                 {
                                     let mut g = grid_for_task.lock().await;
                                     g.advance(&bytes);
-                                    if let Some(cwd) = g.cwd.clone() {
+                                    let detected = g
+                                        .cwd
+                                        .clone()
+                                        .or_else(|| detect_cwd_from_prompt(&bytes));
+                                    if let Some(cwd) = detected {
                                         if last_cwd.as_deref() != Some(cwd.as_str()) {
                                             last_cwd = Some(cwd.clone());
                                             bus.publish(Event::ShellCwdChanged {
@@ -2411,7 +2415,11 @@ impl AppRuntime {
                                 {
                                     let mut g = grid_for_task.lock().await;
                                     g.advance(&data);
-                                    if let Some(cwd) = g.cwd.clone() {
+                                    let detected = g
+                                        .cwd
+                                        .clone()
+                                        .or_else(|| detect_cwd_from_prompt(&data));
+                                    if let Some(cwd) = detected {
                                         if last_cwd.as_deref() != Some(cwd.as_str()) {
                                             last_cwd = Some(cwd.clone());
                                             bus.publish(Event::ShellCwdChanged {
@@ -4547,4 +4555,118 @@ mod tests {
         audit.finish_session(sid);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// 当远端 Shell 未发送 OSC 7 时，从终端提示符行提取当前绝对工作目录：
+/// - POSIX 经典提示符：`root@host:/tmp# `、`ubuntu@vm:/var/log$ `、`root@host:~# `
+/// - 方括号提示符：`[root@host /tmp]# `、`[user@host /etc]$ `
+/// - Windows 提示符：`PS C:\Users\user> `、`C:\Users\user>`
+fn detect_cwd_from_prompt(chunk: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(chunk);
+    // 剥离 ANSI CSI / OSC / 单字符转义序列。
+    let mut clean = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else if i < bytes.len() && bytes[i] == b']' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            let ch = text[i..].chars().next()?;
+            clean.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    let line = clean
+        .rsplit(|c| c == '\n' || c == '\r')
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+
+    // 1) Windows 提示符：`PS C:\Users\user>` 或 `C:\Users\user>`
+    if let Some(body) = line.strip_suffix('>') {
+        let path = body.trim().strip_prefix("PS ").map(str::trim).unwrap_or(body.trim());
+        let pb = path.as_bytes();
+        if pb.len() >= 3
+            && pb[0].is_ascii_alphabetic()
+            && pb[1] == b':'
+            && (pb[2] == b'\\' || pb[2] == b'/')
+            && !path.contains('\t')
+        {
+            return Some(path.to_string());
+        }
+    }
+
+    // 2) POSIX 提示符末尾必须是 `#`、`$` 或 `%`
+    let body = line
+        .strip_suffix('#')
+        .or_else(|| line.strip_suffix('$'))
+        .or_else(|| line.strip_suffix('%'))?
+        .trim_end();
+
+    // 2a) `[user@host /abs/path]`
+    if let Some(inner) = body.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if let Some((who, path)) = inner.rsplit_once(' ') {
+            if who.contains('@') {
+                return normalize_prompt_posix_path(who, path.trim());
+            }
+        }
+    }
+
+    // 2b) `user@host:/abs/path` 或 `user@host:~`
+    if let Some((who, path)) = body.rsplit_once(':') {
+        if who.contains('@') && !who.contains(' ') {
+            return normalize_prompt_posix_path(who, path.trim());
+        }
+    }
+
+    None
+}
+
+fn normalize_prompt_posix_path(who: &str, raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains(' ') || raw.contains('\t') {
+        return None;
+    }
+    if raw.starts_with('/') {
+        let trimmed = raw.trim_end_matches('/');
+        return Some(if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        });
+    }
+    if raw == "~" || raw.starts_with("~/") {
+        let user = who.split('@').next().unwrap_or("").trim_start_matches('[');
+        if user == "root" {
+            return Some(if raw == "~" {
+                "/root".to_string()
+            } else {
+                format!("/root/{}", &raw[2..]).trim_end_matches('/').to_string()
+            });
+        }
+    }
+    None
 }

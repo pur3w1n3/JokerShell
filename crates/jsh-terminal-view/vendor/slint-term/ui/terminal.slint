@@ -29,7 +29,7 @@ export component TerminalView inherits Rectangle {
     }
     keys := FocusScope { changed has-focus => { root.focus-changed(self.has-focus); } }
     area := TouchArea {
-        width: parent.width - 8px;
+        width: parent.width - 12px;
         pointer-event(e) => {
             if e.kind == PointerEventKind.down { keys.focus(); }
             root.pointer(self.mouse-x / 1px,self.mouse-y / 1px,e);
@@ -38,14 +38,26 @@ export component TerminalView inherits Rectangle {
         scroll-event(e) => { root.wheel(self.mouse-x/1px,self.mouse-y/1px,e.delta-y/1px,e.modifiers); return accept; }
     }
     bar := Rectangle {
-        x: parent.width - 8px; width: 8px; height: parent.height;
-        property <length> thumb-height: max(12px, self.height * root.bands.length / max(1,root.bands.length+root.history-lines));
+        property <bool> hot: bar-ta.has-hover || bar-ta.pressed;
+        property <length> hit-w: self.hot ? 16px : 12px;
+        property <length> thumb-w: self.hot ? 10px : 5px;
+        x: parent.width - self.hit-w;
+        width: self.hit-w;
+        height: parent.height;
+        background: self.hot && root.history-lines > 0 ? #ffffff10 : transparent;
+        property <length> thumb-height: max(28px, self.height * root.bands.length / max(1,root.bands.length+root.history-lines));
         if root.history-lines > 0: Rectangle {
-            width: 6px; x: 1px; height: bar.thumb-height;
+            width: bar.thumb-w;
+            x: bar.width - self.width - 2px;
+            height: bar.thumb-height;
             y: (bar.height - self.height)*(1 - root.history-offset/max(1,root.history-lines));
-            border-radius: 3px; background: #80808088;
+            border-radius: self.width / 2;
+            background: bar-ta.pressed ? #c8d2dcdd : (bar-ta.has-hover ? #a8b4c0cc : #80808088);
+            animate width { duration: 120ms; easing: ease-out; }
+            animate x { duration: 120ms; easing: ease-out; }
         }
-        TouchArea {
+        bar-ta := TouchArea {
+            mouse-cursor: MouseCursor.pointer;
             pointer-event(e) => { if e.kind == PointerEventKind.down { root.scroll-to(clamp(1-(self.mouse-y - bar.thumb-height/2)/max(1px,bar.height - bar.thumb-height),0,1)); } }
             moved => { if self.pressed { root.scroll-to(clamp(1-(self.mouse-y - bar.thumb-height/2)/max(1px,bar.height - bar.thumb-height),0,1)); } }
         }

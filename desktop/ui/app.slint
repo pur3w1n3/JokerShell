@@ -143,6 +143,8 @@ export component AppWindow inherits Window {
     in-out property <bool> ws-file-tree: true;
     in-out property <bool> ws-file-show-hidden: true;
     in-out property <bool> ws-file-follow-cwd: true;
+    in-out property <int> ws-file-reveal-tick: 0;
+    in-out property <int> ws-file-reveal-index: -1;
     in-out property <int> ws-file-sort-mode: 0;
     in-out property <[PathCrumb]> ws-path-crumbs;
     // 文件属性弹框（文件面板工具栏/右键菜单）
@@ -1218,6 +1220,8 @@ export component AppWindow inherits Window {
                 file-tree-view: root.ws-file-tree;
                 file-show-hidden: root.ws-file-show-hidden;
                 file-follow-cwd: root.ws-file-follow-cwd;
+                file-reveal-tick: root.ws-file-reveal-tick;
+                file-reveal-index: root.ws-file-reveal-index;
                 file-sort-mode: root.ws-file-sort-mode;
                 path-crumbs: root.ws-path-crumbs;
                 term-lines: root.term-lines;
@@ -1467,92 +1471,6 @@ export component AppWindow inherits Window {
                 pick-term-theme(id) => { root.ws-pick-term-theme(id); }
                 session-dismiss-error => { root.ws-session-dismiss-error(); }
                 session-edit-connection => { root.ws-session-edit-connection(); }
-            }
-
-            // Toasts：底部居中堆叠，最新在下方，最多 5 条（同原版 slice(-4)+新）
-            if root.toast-items.length > 0 : VerticalLayout {
-                x: (parent.width - self.width) / 2;
-                y: parent.height - self.height - 14px;
-                width: Math.min(parent.width - 32px, 520px);
-                spacing: 8px;
-                alignment: end;
-
-                for t in root.toast-items : Rectangle {
-                    height: 38px;
-                    width: parent.width;
-                    border-radius: 12px;
-                    border-width: 1px;
-                    border-color: t.kind == 1 ? Theme.danger.with-alpha(0.45) : Theme.linehi.with-alpha(0.7);
-                    // 液态玻璃 Toast：半透明面板 + 毛玻璃 + 顶边高光 + 深度投影
-                    background: Theme.panel.with-alpha(0.95);
-                    backdrop-blur: Theme.blur-bar;
-                    inner-shadow-color: Theme.glass-highlight;
-                    inner-shadow-offset-y: 1px;
-                    inner-shadow-blur: 0px;
-                    inner-shadow-spread: 0px;
-                    drop-shadow-blur: 36px;
-                    drop-shadow-color: Theme.dialog-shadow;
-                    drop-shadow-offset-y: 10px;
-                    drop-shadow-spread: -4px;
-
-                    HorizontalLayout {
-                        x: 12px;
-                        width: parent.width - 24px;
-                        height: parent.height;
-                        spacing: 8px;
-                        cross-axis-alignment: center;
-                        Icon {
-                            name: t.kind == 1 ? "alert-triangle" : "dot";
-                            size: t.kind == 1 ? 13px : 9px;
-                            tint: t.kind == 1 ? Theme.danger : Theme.accent;
-                        }
-                        Text {
-                            text: t.text;
-                            font-size: 12px * Theme.text-scale;
-                            color: Theme.txt1;
-                            horizontal-stretch: 1;
-                            overflow: elide;
-                            vertical-alignment: center;
-                        }
-                        if t.action-label != "" : Rectangle {
-                            height: 24px;
-                            width: toast-action-text.width + 16px;
-                            border-radius: 6px;
-                            border-width: 1px;
-                            border-color: Theme.accent.with-alpha(0.45);
-                            background: action-ta.has-hover ? Theme.accent-dim : transparent;
-                            action-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.toast-item-action(t.id); }
-                            }
-                            toast-action-text := Text {
-                                x: 8px;
-                                y: (parent.height - self.height) / 2;
-                                text: t.action-label;
-                                font-size: 11px * Theme.text-scale;
-                                font-weight: 600;
-                                color: Theme.accent;
-                            }
-                        }
-                        Rectangle {
-                            width: 22px;
-                            height: 22px;
-                            border-radius: 6px;
-                            background: toast-close-ta.has-hover ? Theme.raised : transparent;
-                            toast-close-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.toast-item-dismiss(t.id); }
-                            }
-                            Icon {
-                                x: (parent.width - self.width) / 2;
-                                y: (parent.height - self.height) / 2;
-                                name: "close";
-                                size: 11px;
-                                tint: Theme.txt3;
-                            }
-                        }
-                    }
-                }
             }
 
             // 活动中心：错误/信息记录，不随 Toast 消失（可复制全部/单条、清空）
@@ -1893,6 +1811,76 @@ export component AppWindow inherits Window {
                 }
 
                 Rectangle { horizontal-stretch: 1; }
+
+                // 轻提示内嵌到状态栏「会话」左侧，不再悬浮遮挡终端底行
+                if root.toast-items.length > 0 : Rectangle {
+                    property <ToastItem> latest: root.toast-items[root.toast-items.length - 1];
+                    height: 19px;
+                    width: Math.min(toast-bar-row.preferred-width + 12px, 460px);
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: latest.kind == 1 ? Theme.danger.with-alpha(0.45) : Theme.accent.with-alpha(0.35);
+                    background: latest.kind == 1 ? Theme.danger.with-alpha(0.10) : Theme.raised.with-alpha(0.85);
+                    clip: true;
+
+                    toast-bar-row := HorizontalLayout {
+                        x: 6px;
+                        width: parent.width - 12px;
+                        height: parent.height;
+                        spacing: 5px;
+                        cross-axis-alignment: center;
+                        Icon {
+                            name: latest.kind == 1 ? "alert-triangle" : "dot";
+                            size: latest.kind == 1 ? 10px : 7px;
+                            tint: latest.kind == 1 ? Theme.danger : Theme.accent;
+                        }
+                        Text {
+                            text: latest.text;
+                            font-size: 10.5px * Theme.text-scale;
+                            color: Theme.txt1;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        if latest.action-label != "" : Rectangle {
+                            height: 15px;
+                            width: toast-bar-act.width + 8px;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: Theme.accent.with-alpha(0.45);
+                            background: toast-bar-act-ta.has-hover ? Theme.accent-dim : transparent;
+                            toast-bar-act-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toast-item-action(latest.id); }
+                            }
+                            toast-bar-act := Text {
+                                x: 4px;
+                                y: (parent.height - self.height) / 2;
+                                text: latest.action-label;
+                                font-size: 9.5px * Theme.text-scale;
+                                font-weight: 600;
+                                color: Theme.accent;
+                            }
+                        }
+                        Rectangle {
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 4px;
+                            background: toast-bar-close-ta.has-hover ? Theme.raised : transparent;
+                            toast-bar-close-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toast-item-dismiss(latest.id); }
+                            }
+                            Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: "close";
+                                size: 9px;
+                                tint: Theme.txt3;
+                            }
+                        }
+                    }
+                }
 
                 if root.activity-items.length > 0 : Rectangle {
                     height: 18px;

@@ -956,18 +956,64 @@ export component ConnectionEditor inherits Rectangle {
                                         Chip { label: "刷新设备列表"; clicked => { root.refresh-serial-ports(); } }
                                     }
                                     FormInput { value <=> root.host-text; placeholder: "COM3"; mono: true; }
-                                    if root.serial-ports.length > 0 : ScrollView {
+                                    if root.serial-ports.length > 0 : Rectangle {
                                         width: parent.width;
-                                        height: 28px;
-                                        vertical-scrollbar-policy: always-off;
-                                        horizontal-scrollbar-policy: as-needed;
-                                        HorizontalLayout {
-                                            alignment: start;
-                                            spacing: 4px;
-                                            for p in root.serial-ports : Chip {
-                                                label: p;
-                                                active: root.host-text == p;
-                                                clicked => { root.pick-serial-port(p); }
+                                        height: Math.min(110px, root.serial-ports.length * 26px + 10px);
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: Theme.line.with-alpha(0.75);
+                                        background: Theme.input.with-alpha(0.7);
+                                        clip: true;
+                                        serial-scroll := ScrollView {
+                                            x: 0;
+                                            y: 0;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            vertical-scrollbar-policy: as-needed;
+                                            horizontal-scrollbar-policy: always-off;
+                                            VerticalLayout {
+                                                alignment: start;
+                                                width: serial-scroll.visible-width;
+                                                padding: 4px;
+                                                spacing: 2px;
+                                                for p in root.serial-ports : Rectangle {
+                                                    height: 24px;
+                                                    border-radius: 5px;
+                                                    background: root.host-text == p
+                                                        ? Theme.accent-dim
+                                                        : (sp-ta.has-hover ? Theme.raised.with-alpha(0.7) : transparent);
+                                                    border-width: 1px;
+                                                    border-color: root.host-text == p
+                                                        ? Theme.accent.with-alpha(0.55)
+                                                        : transparent;
+                                                    sp-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.pick-serial-port(p); }
+                                                    }
+                                                    HorizontalLayout {
+                                                        x: 8px;
+                                                        width: parent.width - 16px;
+                                                        height: parent.height;
+                                                        spacing: 6px;
+                                                        cross-axis-alignment: center;
+                                                        Text {
+                                                            text: p;
+                                                            font-family: "Consolas";
+                                                            font-size: 10.5px * Theme.text-scale;
+                                                            font-weight: root.host-text == p ? 600 : 400;
+                                                            color: root.host-text == p ? Theme.accent : Theme.txt1;
+                                                            horizontal-stretch: 1;
+                                                            min-width: 0px;
+                                                            overflow: elide;
+                                                        }
+                                                        if root.host-text == p : Icon {
+                                                            name: "check";
+                                                            size: 11px;
+                                                            stroke-w: 1.5px;
+                                                            tint: Theme.accent;
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1084,15 +1130,78 @@ export component ConnectionEditor inherits Rectangle {
                                                 Text { text: "移除"; font-size: 10px; color: Theme.danger; horizontal-alignment: center; vertical-alignment: center; }
                                             }
                                         }
-                                        if root.jump-candidates.length > 0 : ScrollView {
-                                            width: parent.width; height: 26px;
-                                            vertical-scrollbar-policy: always-off; horizontal-scrollbar-policy: as-needed;
-                                            HorizontalLayout {
-                                                alignment: start; spacing: 4px;
-                                                for c in root.jump-candidates : Chip {
-                                                    label: c.label;
-                                                    active: j.profile-ref == c.profile-ref;
-                                                    clicked => { root.jump-edit(j.index, c.profile-ref, j.host, j.port, j.username, j.auth, j.secret); }
+                                        if root.jump-candidates.length > 0 : Rectangle {
+                                            width: parent.width;
+                                            height: Math.min(116px, root.jump-candidates.length * 28px + 10px);
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Theme.line.with-alpha(0.75);
+                                            background: Theme.input.with-alpha(0.7);
+                                            clip: true;
+                                            jump-cand-scroll := ScrollView {
+                                                x: 0;
+                                                y: 0;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                vertical-scrollbar-policy: as-needed;
+                                                horizontal-scrollbar-policy: always-off;
+                                                VerticalLayout {
+                                                    alignment: start;
+                                                    width: jump-cand-scroll.visible-width;
+                                                    padding: 4px;
+                                                    spacing: 2px;
+                                                    for c in root.jump-candidates : Rectangle {
+                                                        height: 26px;
+                                                        border-radius: 5px;
+                                                        background: j.profile-ref == c.profile-ref
+                                                            ? Theme.accent-dim
+                                                            : (jc-ta.has-hover ? Theme.raised.with-alpha(0.7) : transparent);
+                                                        border-width: 1px;
+                                                        border-color: j.profile-ref == c.profile-ref
+                                                            ? Theme.accent.with-alpha(0.55)
+                                                            : transparent;
+                                                        jc-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => {
+                                                                root.jump-edit(
+                                                                    j.index,
+                                                                    j.profile-ref == c.profile-ref ? "" : c.profile-ref,
+                                                                    j.host,
+                                                                    j.port,
+                                                                    j.username,
+                                                                    j.auth,
+                                                                    j.secret
+                                                                );
+                                                            }
+                                                        }
+                                                        HorizontalLayout {
+                                                            x: 8px;
+                                                            width: parent.width - 16px;
+                                                            height: parent.height;
+                                                            spacing: 6px;
+                                                            cross-axis-alignment: center;
+                                                            Icon {
+                                                                name: "server";
+                                                                size: 11px;
+                                                                tint: j.profile-ref == c.profile-ref ? Theme.accent : Theme.txt3;
+                                                            }
+                                                            Text {
+                                                                text: c.label;
+                                                                font-size: 10.5px * Theme.text-scale;
+                                                                font-weight: j.profile-ref == c.profile-ref ? 600 : 400;
+                                                                color: j.profile-ref == c.profile-ref ? Theme.accent : Theme.txt1;
+                                                                horizontal-stretch: 1;
+                                                                min-width: 0px;
+                                                                overflow: elide;
+                                                            }
+                                                            if j.profile-ref == c.profile-ref : Icon {
+                                                                name: "check";
+                                                                size: 11px;
+                                                                stroke-w: 1.5px;
+                                                                tint: Theme.accent;
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1350,6 +1459,8 @@ export component ConnectionEditor inherits Rectangle {
                 background: Theme.bg.with-alpha(0.65);
                 ScrollView {
                     x: 9px; y: 7px; width: parent.width - 18px; height: parent.height - 14px;
+                    content-width: self.visible-width;
+                    content-height: Math.max(self.visible-height, tlogs.preferred-height + 8px);
                     vertical-scrollbar-policy: as-needed;
                     horizontal-scrollbar-policy: always-off;
                     tlogs := Text {
@@ -1834,6 +1945,8 @@ export component ConfirmDialog inherits Rectangle {
             ScrollView {
                 width: parent.width;
                 height: Math.min(confirm-msg.preferred-height + 4px, 260px);
+                content-width: self.visible-width;
+                content-height: Math.max(self.visible-height, confirm-msg.preferred-height + 8px);
                 vertical-scrollbar-policy: as-needed;
                 horizontal-scrollbar-policy: always-off;
                 confirm-msg := Text {
@@ -2832,16 +2945,18 @@ export component FileEditorDialog inherits Rectangle {
                     }
                 }
             }
-            if !root.json-tree && root.view-mode == 1 && root.csv-preview && !root.svg-preview : ScrollView {
+            if !root.json-tree && root.view-mode == 1 && root.csv-preview && !root.svg-preview : csv-scroll := ScrollView {
                 x: 0;
                 y: root.csv-truncated-label != "" ? 28px : 0px;
                 width: parent.width;
                 height: parent.height - (root.csv-truncated-label != "" ? 28px : 0px);
+                content-width: Math.max(root.csv-width, self.visible-width);
+                content-height: Math.max(root.csv-height, self.visible-height);
                 vertical-scrollbar-policy: as-needed;
                 horizontal-scrollbar-policy: as-needed;
                 Rectangle {
-                    width: max(root.csv-width, parent.width);
-                    height: root.csv-height;
+                    width: csv-scroll.content-width;
+                    height: csv-scroll.content-height;
                     for c in root.csv-cells : Rectangle {
                         x: c.x;
                         y: c.y;
@@ -2928,16 +3043,21 @@ export component FileEditorDialog inherits Rectangle {
                         }
                     }
                 }
-                if !(root.markdown-preview && root.md-rows.length > 0) : Text {
-                    x: 16px;
-                    y: 12px;
-                    width: parent.width - 32px;
-                    text: root.render-content;
-                    font-family: "Consolas";
-                    font-size: 12px;
-                    line-height-factor: 1.6;
-                    color: Theme.txt1;
-                    wrap: root.wrap-on ? word-wrap : no-wrap;
+                if !(root.markdown-preview && root.md-rows.length > 0) : VerticalLayout {
+                    width: parent.width;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 12px;
+                    padding-bottom: 16px;
+                    Text {
+                        width: parent.width - 32px;
+                        text: root.render-content;
+                        font-family: "Consolas";
+                        font-size: 12px;
+                        line-height-factor: 1.6;
+                        color: Theme.txt1;
+                        wrap: root.wrap-on ? word-wrap : no-wrap;
+                    }
                 }
             }
 
@@ -2982,22 +3102,26 @@ export component FileEditorDialog inherits Rectangle {
                 }
             }
 
-            if !root.json-tree && root.view-mode == 0 : ScrollView {
+            if !root.json-tree && root.view-mode == 0 : editor-scroll := ScrollView {
                 x: 0;
                 y: 0;
                 width: parent.width;
                 height: parent.height;
+                content-width: root.wrap-on
+                    ? self.visible-width
+                    : Math.max(self.visible-width, editor-input.preferred-width + 64px);
+                content-height: Math.max(
+                    self.visible-height,
+                    Math.max(editor-input.preferred-height + 30px, root.line-count * 20px + 30px)
+                );
                 vertical-scrollbar-policy: as-needed;
-                horizontal-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: root.wrap-on ? always-off : as-needed;
 
-                // 固定行号列 + 全宽 TextInput（显式几何，不再依赖
-                // horizontal-stretch 推导输入框宽度；确保点击行尾/正文空白
-                // 都能命中输入框，插入光标位置与行号列一致）。
+                // 固定行号列 + 全宽 TextInput（显式 content-height 确保滚轮与滚动条
+                // 正常滑动，同时保证点击行尾/正文空白都能命中输入框）。
                 Rectangle {
-                    width: parent.width;
-                    // At least the full viewport height so Flickable keeps content
-                    // top-aligned and the whole body area is clickable.
-                    height: Math.max(parent.height, root.line-count * 20px + 30px);
+                    width: editor-scroll.content-width;
+                    height: editor-scroll.content-height;
                     background: transparent;
 
                     Text {
@@ -3013,7 +3137,7 @@ export component FileEditorDialog inherits Rectangle {
                         horizontal-alignment: right;
                         vertical-alignment: top;
                     }
-                    TextInput {
+                    editor-input := TextInput {
                         x: 48px;
                         y: 10px;
                         width: parent.width - 56px;
