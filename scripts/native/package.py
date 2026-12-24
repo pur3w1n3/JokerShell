@@ -371,6 +371,8 @@ def nsis_script(
 SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!insertmacro GetParameters
+!insertmacro GetOptions
 
 Var IsUpdateMode
 Var IsPassiveMode
@@ -381,9 +383,9 @@ OutFile {nsis_str(str(out_path))}
 InstallDir "$LOCALAPPDATA\\Programs\\JokerShell"
 InstallDirRegKey HKCU {nsis_str(app_key)} "InstallDir"
 RequestExecutionLevel user
-SetShellVarContext current
 
 Function .onInit
+  SetShellVarContext current
   StrCpy $IsUpdateMode "0"
   StrCpy $IsPassiveMode "0"
   StrCpy $ShouldRelaunch "0"
@@ -425,6 +427,7 @@ FunctionEnd
 !insertmacro MUI_LANGUAGE "English"
 
 Section "JokerShell" SecMain
+  SetShellVarContext current
   ; 原地覆盖安装：绝不先卸载旧版，完整保留用户数据目录。
   SetOverwrite on
   ; 等待正在运行的旧进程优雅退出，若仍占锁则结束旧进程以便原地覆盖（兼容旧版 0.0.4 的 app.exe）。
@@ -462,12 +465,17 @@ Section "JokerShell" SecMain
   CreateShortCut "$SMPROGRAMS\\JokerShell\\JokerShell.lnk" "$INSTDIR\\JokerShell.exe" '"--data-dir={WINDOWS_DATA_DIR_NSIS}"'
   CreateShortCut "$DESKTOP\\JokerShell.lnk" "$INSTDIR\\JokerShell.exe" '"--data-dir={WINDOWS_DATA_DIR_NSIS}"'
 
-  ; 在线覆盖更新带 /R 时自动拉起新版。
+  ; 在线覆盖更新带 /R 时自动拉起新版；/UPDATE 或 /P 时自动关闭安装窗口。
+  StrCmp $IsUpdateMode "1" 0 +2
+    SetAutoClose true
+  StrCmp $IsPassiveMode "1" 0 +2
+    SetAutoClose true
   StrCmp $ShouldRelaunch "1" 0 +2
     Exec '"$INSTDIR\\JokerShell.exe" "--data-dir={WINDOWS_DATA_DIR_NSIS}"'
 SectionEnd
 
 Section "Uninstall"
+  SetShellVarContext current
 {delete_lines}
   Delete "$INSTDIR\\Uninstall.exe"
   RMDir "$INSTDIR"
@@ -526,6 +534,7 @@ def build_dmg(
     bundle_id: str,
     icon_arg: Optional[str],
     signing: Dict[str, Any],
+    is_release: bool = False,
 ) -> Dict[str, Any]:
     hdiutil = shutil.which("hdiutil")
     if not hdiutil:
@@ -551,11 +560,11 @@ def build_dmg(
 
     plist: Dict[str, Any] = {
         "CFBundleDevelopmentRegion": "en",
-        "CFBundleDisplayName": "JokerShell Native (Test)",
+        "CFBundleDisplayName": "JokerShell" if is_release else "JokerShell Native (Test)",
         "CFBundleExecutable": "JokerShell",
         "CFBundleIdentifier": bundle_id,
         "CFBundleInfoDictionaryVersion": "6.0",
-        "CFBundleName": "JokerShell Native",
+        "CFBundleName": "JokerShell" if is_release else "JokerShell Native",
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": version,
         "CFBundleVersion": version,
@@ -622,7 +631,7 @@ def build_dmg(
             hdiutil,
             "create",
             "-volname",
-            "JokerShell Native Test",
+            "JokerShell" if is_release else "JokerShell Native Test",
             "-srcfolder",
             str(dmg_stage),
             "-ov",
@@ -700,6 +709,7 @@ def build_deb(
     out_path: Path,
     tmp_root: Path,
     icon_arg: Optional[str],
+    is_release: bool = False,
 ) -> Dict[str, Any]:
     dpkg_deb = shutil.which("dpkg-deb")
     if not dpkg_deb:
@@ -737,8 +747,10 @@ def build_deb(
     desktop_lines = [
         "[Desktop Entry]",
         "Type=Application",
-        "Name=JokerShell Native (Test)",
-        "Comment=JokerShell native test channel (Rust + Slint)",
+        "Name=JokerShell" if is_release else "Name=JokerShell Native (Test)",
+        "Comment=JokerShell cross-platform remote workspace (Rust + Slint)"
+        if is_release
+        else "Comment=JokerShell native test channel (Rust + Slint)",
         f"Exec={DEB_BINARY}",
     ]
     if icon_png:
@@ -875,9 +887,19 @@ def cmd_package(args: argparse.Namespace) -> int:
                     args.macos_bundle_id,
                     args.icon,
                     signing,
+                    is_release=(prefix == "JokerShell"),
                 )
             elif spec.platform == "linux":
-                info = build_deb(spec, binary, version, docs, installer_path, tmp_root, args.icon)
+                info = build_deb(
+                    spec,
+                    binary,
+                    version,
+                    docs,
+                    installer_path,
+                    tmp_root,
+                    args.icon,
+                    is_release=(prefix == "JokerShell"),
+                )
             else:  # pragma: no cover - get_target only returns the three platforms
                 raise NativeError(f"unsupported platform: {spec.platform}")
             installer_info = {"built": True, **info}

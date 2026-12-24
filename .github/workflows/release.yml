@@ -88,10 +88,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            build-essential pkg-config dpkg-dev \
-            libxkbcommon-dev libfontconfig1-dev libfreetype-dev \
-            libssl-dev libx11-dev libxcb1-dev
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config dpkg-dev file patchelf \
+            libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev \
+            libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-render0-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-composite0-dev \
+            libxi-dev libxcursor-dev libxrandr-dev libxrender-dev \
+            libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libssl-dev
 
       - name: Ensure NSIS on Windows
         if: runner.os == 'Windows'

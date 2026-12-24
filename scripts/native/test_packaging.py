@@ -193,6 +193,19 @@ class SixTargetManifestTests(unittest.TestCase):
         self.assertIn("MUI_PAGE_LICENSE", script)
         self.assertIn("WriteUninstaller", script)
         self.assertIn("User data under $LOCALAPPDATA\\JokerShellNative\\data is intentionally retained", script)
+        # SetShellVarContext is only valid inside Function / Section blocks in NSIS.
+        in_block = False
+        shell_ctx_count = 0
+        for raw_line in script.splitlines():
+            line = raw_line.strip()
+            if line.startswith(("Function ", "Section ")):
+                in_block = True
+            elif line in ("FunctionEnd", "SectionEnd"):
+                in_block = False
+            elif line.startswith("SetShellVarContext"):
+                self.assertTrue(in_block, f"SetShellVarContext outside Section/Function: {raw_line}")
+                shell_ctx_count += 1
+        self.assertGreaterEqual(shell_ctx_count, 3)
 
     def test_workflow_uploads_retention_and_names(self) -> None:
         wf = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "native-desktop.yml").read_text(encoding="utf-8")

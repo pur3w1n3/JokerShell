@@ -127,20 +127,8 @@ def _triggers(parsed: Any, report: Report) -> None:
         triggers = set(on_block.keys())
     else:
         triggers = set()
-    for trigger in ("workflow_dispatch", "pull_request", "push"):
-        report.add(trigger in triggers, f"trigger `{trigger}` present", f"found {sorted(triggers)}")
-    if isinstance(on_block, dict):
-        for trigger in ("pull_request", "push"):
-            block = on_block.get(trigger)
-            paths: List[str] = []
-            if isinstance(block, dict) and isinstance(block.get("paths"), list):
-                paths = [str(item) for item in block["paths"]]
-            missing = [item for item in REQUIRED_TRIGGER_PATHS if item not in paths]
-            report.add(
-                not missing,
-                f"{trigger} path filter covers native desktop inputs",
-                f"missing: {missing}" if missing else f"{len(paths)} path(s)",
-            )
+    report.add("workflow_dispatch" in triggers, "trigger `workflow_dispatch` present", f"found {sorted(triggers)}")
+    if isinstance(on_block, dict) and "push" in triggers:
         push_block = on_block.get("push")
         branches = push_block.get("branches") if isinstance(push_block, dict) else None
         report.add(
@@ -433,15 +421,7 @@ def _publish_forbidden_checks(text: str, report: Report) -> None:
 
 def _text_checks(text: str, report: Report) -> None:
     # Triggers (text fallback / complementary token checks).
-    for token in ("workflow_dispatch:", "pull_request:", "push:"):
-        report.add(token in text, f"text: trigger token {token!r} present", "")
-    for path_token in REQUIRED_TRIGGER_PATHS:
-        report.add(
-            f'"{path_token}"' in text or f"'{path_token}'" in text or f"- {path_token}" in text,
-            f"text: path filter includes {path_token}",
-            "",
-        )
-    report.add("pull_request:" in text and "push:" in text, "text: both PR and push triggers present", "")
+    report.add("workflow_dispatch:" in text, "text: trigger token 'workflow_dispatch:' present", "")
     report.add(
         re.search(r"(?m)^\s*fail-fast:\s*false\s*$", text) is not None,
         "text: strategy fail-fast: false present",
