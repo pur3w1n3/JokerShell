@@ -1,0 +1,297 @@
+name: Native Desktop (Rust + Slint) Test Channel
+
+# 独立于 .github/workflows/release.yml 的原生桌面测试渠道（不修改、不调用现版发布流程）：
+# - 同一提交在六个目标上并行执行（strategy.fail-fast: false），每个目标独立出包；
+# - 只产出 Actions workflow artifact 并显式设置 retention-days: 1，不创建 GitHub Release，
+#   不写入正式更新源；
+# - 所有资产使用独立测试前缀 JokerShell-native-<platform>-<arch>-...，与旧资产命名约定兼容
+#   但不会覆盖正式版 JokerShell-<platform>-<arch>-... / SHA256SUMS.txt；
+# - desktop/ 尚未落地时，build.py preflight 显式输出 ready=false 并写入 NOT_BUILT.txt 作为
+#   跳过标记（artifact 内容明确标注 NOT BUILT），不会伪造构建产物或验收通过；desktop/ 就绪后
+#   自动执行 fmt/clippy/test/Release build/打包/校验。
+#
+# 触发：workflow_dispatch / pull_request / push(main)，路径过滤见下。
+# 权限：仅 contents: read。
+#
+# Runner 约定（名称沿用 release.yml 的 GitHub 托管 runner；不可用时在 matrix.os 改为自托管标签）：
+#   windows-latest    -> [self-hosted, windows, x64]
+#   windows-11-arm    -> [self-hosted, windows, arm64]   # 私有仓库需 Teams/Enterprise 或自建 arm64 runner
+#   macos-15-intel    -> [self-hosted, macOS, x64]
+#   macos-15          -> [self-hosted, macOS, arm64]
+#   ubuntu-24.04      -> [self-hosted, linux, x64]
+#   ubuntu-24.04-arm  -> [self-hosted, linux, arm64]     # 私有仓库需 Teams/Enterprise 或自建 arm64 runner
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/native-desktop.yml"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "desktop/**"
+      - "scripts/native/**"
+      - "assets/**"
+      - "README.md"
+      - "LICENSE"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/native-desktop.yml"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "desktop/**"
+      - "scripts/native/**"
+      - "assets/**"
+      - "README.md"
+      - "LICENSE"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Release/CI diagnostics: full backtrace on panics (debug symbols controlled by Cargo profiles).
+  RUST_BACKTRACE: "1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "2"
+  PYTHONUTF8: "1"
+  # Test-channel builds are always preview channel: never auto-update from production releases.
+  JOKERSHELL_CHANNEL: "preview"
+
+jobs:
+  native:
+    name: native / ${{ matrix.platform }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            arch: x86_64
+            target: x86_64-pc-windows-msvc
+            bundle: nsis
+          - os: windows-11-arm
+            platform: windows
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+            bundle: nsis
+          - os: macos-15-intel
+            platform: macos
+            arch: x86_64
+            target: x86_64-apple-darwin
+            bundle: dmg
+            # 沿用现版下限，M0 需在目标机器复核实际最低系统。
+            macos_deployment_target: "10.15"
+          - os: macos-15
+            platform: macos
+            arch: arm64
+            target: aarch64-apple-darwin
+            bundle: dmg
+            macos_deployment_target: "11.0"
+          - os: ubuntu-24.04
+            platform: linux
+            arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            bundle: deb
+          - os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+            bundle: deb
+    env:
+      # macOS 签名/公证使用受保护的可选 secrets。GitHub 不允许在 if: 中直接引用 secrets，
+      # 因此映射到 job 级 env；fork 或未配置 secrets 时为空，下方步骤自动跳过，
+      # package.py 生成未签名测试包并在 build-info.json 中明确记录 signed=false。
+      MACOS_CERT_P12_B64: ${{ secrets.MACOS_CERT_P12_B64 }}
+      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+      MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+      MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+      MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+      MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: native-desktop-${{ matrix.target }}
+          workspaces: ". -> target"
+
+      - name: Install Linux build dependencies (Slint/Winit; no WebKitGTK/GTK)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config file patchelf \
+            libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev \
+            libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-render0-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-composite0-dev \
+            libxi-dev libxcursor-dev libxrandr-dev libxrender-dev \
+            libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libssl-dev
+          # 原生 Slint + winit + Skia CPU 不再需要 Tauri 的 WebKitGTK/GTK3 运行时依赖：
+          #   libwebkit2gtk-4.1-dev / libjavascriptcoregtk-4.1-dev / libsoup-3.0-dev /
+          #   libgtk-3-dev / libayatana-appindicator3-dev / librsvg2-dev / libxdo-dev
+          # 上面只安装原生构建所需依赖。deb 元数据依赖由 package.py 的 DEB_DEPENDS 声明，
+          # 并在 verify 阶段用 readelf/ldd 审计运行库不含 WebKitGTK/JavaScriptCore/libsoup/GTK。
+
+      - name: Configure macOS deployment target
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macos_deployment_target }}" >> "$GITHUB_ENV"
+
+      - name: Native packaging and data-dir wrapper static tests
+        shell: bash
+        run: python scripts/native/test_packaging.py
+
+      - name: Preflight, workflow self-check and desktop detection
+        id: detect
+        shell: bash
+        run: |
+          python scripts/native/check_workflow.py
+          python scripts/native/build.py preflight --target "${{ matrix.target }}" --out-dir dist-out/native --github-output
+
+      - name: Pending notice (desktop workspace not present yet)
+        if: steps.detect.outputs.ready != 'true'
+        shell: bash
+        env:
+          PENDING_REASON: ${{ steps.detect.outputs.reason }}
+        run: |
+          echo "::notice title=Native desktop pending::desktop/Cargo.toml is absent at this commit; native checks, Release build and packaging are skipped for ${{ matrix.target }} (see NOT_BUILT.txt artifact)."
+          {
+            echo "## Native desktop test channel: pending"
+            echo ""
+            echo "- target: \`${{ matrix.target }}\`"
+            echo "- status: \`skipped\` (\`desktop/Cargo.toml\` not present at this commit)"
+            echo "- reason: ${PENDING_REASON}"
+            echo "- artifact: explicit \`NOT_BUILT.txt\` marker; this is not a build or acceptance pass"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fetch locked dependencies (online)
+        if: steps.detect.outputs.ready == 'true'
+        shell: bash
+        run: python scripts/native/build.py fetch --target "${{ matrix.target }}" --locked
+
+      - name: Format, clippy and tests (native desktop, offline)
+        if: steps.detect.outputs.ready == 'true'
+        shell: bash
+        run: python scripts/native/build.py check --target "${{ matrix.target }}" --locked --offline
+
+      - name: Dependency tree audit (no Tauri/WebKit/GTK crates)
+        if: steps.detect.outputs.ready == 'true'
+        shell: bash
+        run: python scripts/native/build.py deps-check --target "${{ matrix.target }}" --locked --offline
+
+      - name: Release build (native desktop, offline)
+        if: steps.detect.outputs.ready == 'true'
+        shell: bash
+        run: python scripts/native/build.py build --target "${{ matrix.target }}" --locked --offline
+
+      - name: Ensure NSIS (Windows packaging tool)
+        if: runner.os == 'Windows' && steps.detect.outputs.ready == 'true'
+        shell: pwsh
+        run: |
+          $found = @(
+            (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+            "$env:ProgramFiles\NSIS\makensis.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          if (-not $found) {
+            if (Get-Command choco -ErrorAction SilentlyContinue) {
+              choco install nsis --no-progress -y
+            } elseif (Get-Command winget -ErrorAction SilentlyContinue) {
+              winget install --id NSIS.NSIS -e --silent --accept-package-agreements --accept-source-agreements
+            } else {
+              throw "makensis not found and neither choco nor winget is available; install NSIS 3.x or use a self-hosted runner"
+            }
+            $found = @(
+              "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+              "$env:ProgramFiles\NSIS\makensis.exe"
+            ) | Where-Object { Test-Path $_ }
+          }
+          if (-not $found) { throw "makensis not found after installing NSIS" }
+          $nsis = @($found)[0]
+          Write-Output "Using NSIS: $nsis"
+          Split-Path -Parent $nsis | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Import macOS signing certificate (optional, protected secrets)
+        if: runner.os == 'macOS' && env.MACOS_CERT_P12_B64 != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/native-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+          echo "$MACOS_CERT_P12_B64" | base64 --decode > "$RUNNER_TEMP/native-signing.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/native-signing.p12" -k "$KEYCHAIN" \
+            -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security list-keychains -d user -s "$KEYCHAIN" \
+            $(security list-keychains -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security find-identity -v -p codesigning "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/native-signing.p12"
+
+      - name: Report macOS signing/notarization mode (optional protected secrets)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
+            echo "macOS signing: enabled (MACOS_SIGN_IDENTITY is set)"
+          else
+            echo "macOS signing: skipped (MACOS_SIGN_IDENTITY unset; unsigned test-channel artifact)"
+          fi
+          if [ -n "${MACOS_NOTARY_APPLE_ID:-}" ] && [ -n "${MACOS_NOTARY_TEAM_ID:-}" ] && [ -n "${MACOS_NOTARY_PASSWORD:-}" ]; then
+            echo "macOS notarization: enabled (xcrun notarytool submit --wait + stapler staple)"
+          else
+            echo "macOS notarization: skipped (MACOS_NOTARY_* secrets absent; unsigned/not notarized)"
+          fi
+
+      - name: Package native test artifacts (installer + portable + SHA256SUMS)
+        if: steps.detect.outputs.ready == 'true'
+        shell: bash
+        run: |
+          # macOS: package.py runs codesign when MACOS_SIGN_IDENTITY is set and
+          # xcrun notarytool submit --wait + stapler staple only when all
+          # MACOS_NOTARY_* secrets are present; otherwise it builds unsigned and
+          # records signing status in build-info.json.
+          python scripts/native/package.py package --target "${{ matrix.target }}" --out-dir dist-out/native
+          python scripts/native/package.py verify --target "${{ matrix.target }}" --out-dir dist-out/native
+          python scripts/native/package.py verify-checksums --dir dist-out/native
+
+      - name: Cleanup macOS signing keychain (optional)
+        if: always() && runner.os == 'macOS' && env.MACOS_CERT_P12_B64 != ''
+        shell: bash
+        run: |
+          security delete-keychain "$RUNNER_TEMP/native-signing.keychain-db" 2>/dev/null || true
+
+      - name: "Upload native test artifact (retention-days: 1)"
+        uses: actions/upload-artifact@v4
+        with:
+          name: "JokerShell-native-${{ matrix.platform }}-${{ matrix.arch }}"
+          path: dist-out/native/*
+          if-no-files-found: error
+          retention-days: 1

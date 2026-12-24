@@ -1,0 +1,343 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { CommandItem } from "../types.slint";
+import { Icon } from "icon.slint";
+
+/// Global command palette overlay (Ctrl+K): search input + filtered command list.
+export component CommandPalette inherits Rectangle {
+    in property <[CommandItem]> items;
+    in-out property <string> query;
+    in property <int> selected: 0;
+    in property <int> focus-request: 0;
+    in property <float> scroll-y: 0.0;
+    // 入场动画状态：对应原版 animate-jsh-pop（淡入 + 轻微上滑）
+    property <bool> revealed: false;
+
+    callback close();
+    callback query-edited(string);
+    callback selection-moved(int);
+    callback selection-set(int);
+    callback execute(int);
+
+    init => {
+        command-input.focus();
+        revealed = true;
+    }
+    changed focus-request => {
+        command-input.focus();
+    }
+
+
+
+    background: Theme.scrim;
+    backdrop-blur: Theme.blur-scrim;
+    opacity: root.revealed ? 1.0 : 0.0;
+    animate opacity { duration: 160ms; easing: ease-out; }
+
+    // 点击遮罩关闭命令面板。
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    panel := Rectangle {
+        width: root.width - 48px > 560px ? 560px : root.width - 48px;
+        height: root.height - 96px > 430px ? 430px : root.height - 96px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (root.revealed ? 0px : 8px);
+        animate y { duration: 200ms; easing: ease-out; }
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: Theme.linehi.with-alpha(0.7);
+        // 液态玻璃面板：半透明面板 + 毛玻璃 + 顶部 1px 高光 + 柔和深度投影
+        background: Theme.panel.with-alpha(0.95);
+        backdrop-blur: Theme.blur-panel;
+        inner-shadow-color: Theme.glass-highlight;
+        inner-shadow-offset-y: 1px;
+        inner-shadow-blur: 0px;
+        inner-shadow-spread: 0px;
+        drop-shadow-blur: 54px;
+        drop-shadow-color: Theme.dialog-shadow;
+        drop-shadow-offset-y: 18px;
+        drop-shadow-spread: -6px;
+        clip: true;
+
+        // Swallow clicks inside the panel so backdrop click doesn't close it.
+        TouchArea { }
+
+        VerticalLayout {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            spacing: 0;
+
+            // Search header
+            Rectangle {
+                height: 54px;
+                width: parent.width;
+                background: Theme.panel.with-alpha(0.85);
+
+                Rectangle {
+                    x: 12px;
+                    y: 10px;
+                    width: parent.width - 24px;
+                    height: 34px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: command-input.has-focus
+                        ? Theme.accent.with-alpha(0.6)
+                        : Theme.line.with-alpha(0.8);
+                    background: Theme.input.with-alpha(0.85);
+
+                    HorizontalLayout {
+                        x: 10px;
+                        y: 0;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        spacing: 7px;
+                        cross-axis-alignment: center;
+
+                        Icon { name: "search"; size: 14px; stroke-w: 1.4px; tint: Theme.accent; }
+                        if root.query == "" : Text {
+                            text: "输入命令名称或关键词，例如：分屏 / 设置 / 主题 / 退出…";
+                            font-size: 12px * Theme.text-scale;
+                            color: Theme.txt3;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        command-input := TextInput {
+                            text <=> root.query;
+                            font-family: Theme.ui-font-family;
+                            font-size: 13px * Theme.text-scale;
+                            color: Theme.txt1;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            single-line: true;
+                            selection-background-color: Theme.accent.with-alpha(0.32);
+                            edited => { root.query-edited(command-input.text); }
+                            key-pressed(event) => {
+                                if (event.text == Key.Escape) {
+                                    root.close();
+                                    return accept;
+                                }
+                                if (event.text == Key.DownArrow) {
+                                    root.selection-moved(1);
+                                    return accept;
+                                }
+                                if (event.text == Key.UpArrow) {
+                                    root.selection-moved(-1);
+                                    return accept;
+                                }
+                                if (event.text == Key.Return) {
+                                    if (root.items.length > 0) {
+                                        root.execute(root.selected);
+                                    }
+                                    return accept;
+                                }
+                                // Tab 焦点陷阱：命令面板内仅输入框可获得焦点。
+                                if (event.text == Key.Tab) {
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+                        if root.query != "" : Rectangle {
+                            width: 22px;
+                            height: 22px;
+                            border-radius: 5px;
+                            background: clear-ta.has-hover ? Theme.raised : transparent;
+                            clear-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.query = ""; root.query-edited(""); }
+                            }
+                            Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: "close";
+                                size: 11px;
+                                stroke-w: 1.25px;
+                                tint: clear-ta.has-hover ? Theme.txt1 : Theme.txt3;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    width: 100%;
+                    background: Theme.line.with-alpha(0.7);
+                }
+            }
+
+            // Filtered command list / empty state
+            if root.items.length == 0 : VerticalLayout {
+                alignment: center;
+                cross-axis-alignment: center;
+                width: parent.width;
+                height: parent.height - 54px - 28px;
+                spacing: 8px;
+                Icon { name: "search"; size: 22px; tint: Theme.txt3; }
+                Text {
+                    text: root.query == "" ? "暂无可用命令" : "没有匹配的命令";
+                    font-size: 13px * Theme.text-scale;
+                    font-weight: 600;
+                    color: Theme.txt2;
+                }
+                Text {
+                    text: "试试：分屏、命令面板、设置、主题、工作区、偏好导入";
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.txt3;
+                }
+            }
+
+            if root.items.length > 0 : palette-scroll := ScrollView {
+                content-y: -root.scroll-y * 1px;
+                width: parent.width;
+                height: parent.height - 54px - 28px;
+                vertical-scrollbar-policy: as-needed;
+                horizontal-scrollbar-policy: always-off;
+
+                VerticalLayout {
+                    alignment: start;
+                    width: palette-scroll.visible-width;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 2px;
+
+                    for item in root.items : VerticalLayout {
+                        alignment: start;
+                        spacing: 0px;
+                        if item.show-group : Rectangle {
+                            height: 24px;
+                            background: transparent;
+                            Text {
+                                x: 6px;
+                                y: (parent.height - self.height) / 2;
+                                text: item.category;
+                                font-size: 9.5px * Theme.text-scale;
+                                font-weight: 600;
+                                color: Theme.txt3;
+                                letter-spacing: 1.2px;
+                            }
+                        }
+                        Rectangle {
+                            height: 46px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: item.index == root.selected
+                                ? Theme.accent.with-alpha(0.55)
+                                : transparent;
+                            background: item.index == root.selected
+                                ? Theme.accent-dim
+                                : (row-ta.has-hover ? Theme.raised.with-alpha(0.75) : transparent);
+
+                            row-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.execute(item.index); }
+                                moved => {
+                                    if (root.selected != item.index) {
+                                        root.selection-set(item.index);
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                x: 9px;
+                                y: 0;
+                                width: parent.width - 18px;
+                                height: parent.height;
+                                spacing: 9px;
+                                cross-axis-alignment: center;
+
+                                Rectangle {
+                                    width: 28px;
+                                    height: 28px;
+                                    border-radius: 8px;
+                                    background: item.index == root.selected
+                                        ? Theme.accent.with-alpha(0.18)
+                                        : Theme.input.with-alpha(0.7);
+                                    Icon {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        name: item.icon;
+                                        size: 14px;
+                                        tint: item.index == root.selected ? Theme.accent : Theme.txt2;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    vertical-stretch: 1;
+                                    width: parent.width - (item.shortcut != "" ? 118px : 56px);
+                                    spacing: 2px;
+                                    Text {
+                                        text: item.title;
+                                        font-size: 12px * Theme.text-scale;
+                                        font-weight: 600;
+                                        color: item.index == root.selected ? Theme.txt1 : Theme.txt2;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: item.category + " · " + item.subtitle;
+                                        font-size: 10px * Theme.text-scale;
+                                        color: Theme.txt3;
+                                        overflow: elide;
+                                    }
+                                }
+                                if item.shortcut != "" : Rectangle {
+                                    height: 20px;
+                                    width: key-txt.width + 12px;
+                                    border-radius: 5px;
+                                    border-width: 1px;
+                                    border-color: Theme.line.with-alpha(0.8);
+                                    background: Theme.input.with-alpha(0.65);
+                                    key-txt := Text {
+                                        x: 6px;
+                                        y: (parent.height - self.height) / 2;
+                                        text: item.shortcut;
+                                        font-family: "Consolas";
+                                        font-size: 9.5px * Theme.text-scale;
+                                        color: Theme.txt2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Footer hints
+            Rectangle {
+                height: 28px;
+                width: parent.width;
+                background: Theme.panel.with-alpha(0.55);
+                Rectangle {
+                    y: 0;
+                    height: 1px;
+                    width: 100%;
+                    background: Theme.line.with-alpha(0.6);
+                }
+                HorizontalLayout {
+                    x: 12px;
+                    y: 0;
+                    width: parent.width - 24px;
+                    height: parent.height;
+                    spacing: 10px;
+                    cross-axis-alignment: center;
+                    Text { text: "↑↓ 选择"; font-size: 10px * Theme.text-scale; color: Theme.txt3; }
+                    Text { text: "Enter 执行"; font-size: 10px * Theme.text-scale; color: Theme.txt3; }
+                    Text { text: "Esc 关闭"; font-size: 10px * Theme.text-scale; color: Theme.txt3; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: root.items.length + " 项命令";
+                        font-size: 10px * Theme.text-scale;
+                        color: Theme.txt3;
+                    }
+                }
+            }
+        }
+    }
+}

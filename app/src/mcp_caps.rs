@@ -1142,7 +1142,7 @@ fn file_target(state: &AppState, args: &Value, ctx: &CallContext) -> Result<File
             // 否则回退本机目录（与旧服务端行为一致）。
             let active = *state.active_sid.lock().unwrap();
             if let Some(sid) = active {
-                if state.runtime.sftp_of(sid).is_some()
+                if state.runtime.has_sftp(sid)
                     || state.smb_sessions.contains_key(&sid)
                     || state.ftp_sessions.contains_key(&sid)
                 {
@@ -1164,7 +1164,7 @@ fn ftp_handle(
 }
 
 /// 会话文件后端：SMB / SFTP（FTP 由 [`ftp_handle`] 单独处理）。
-fn remote_fs(
+async fn remote_fs(
     state: &AppState,
     sid: SessionId,
 ) -> Result<Option<std::sync::Arc<jsh_sftp::SftpFileSystem>>, String> {
@@ -1179,7 +1179,8 @@ fn remote_fs(
     }
     state
         .runtime
-        .sftp_of(sid)
+        .ensure_sftp(sid)
+        .await
         .map(Some)
         .ok_or_else(|| "该会话没有可用的文件后端（SFTP/SMB/FTP）；本地会话请省略 sid".to_string())
 }
@@ -1230,7 +1231,8 @@ async fn list_directory(
                     json!({ "path": path, "sid": sid_string(sid), "source": "ftp", "entries": items }),
                 );
             }
-            let fs = remote_fs(state, sid)?
+            let fs = remote_fs(state, sid)
+                .await?
                 .ok_or_else(|| "该会话没有 SFTP 文件后端；本地会话请省略 sid".to_string())?;
             let entries = fs.readdir(&path).await.map_err(|e| e.to_string())?;
             Ok(
@@ -1287,7 +1289,8 @@ async fn stat_path(state: &AppState, args: &Value, ctx: &CallContext) -> Result<
                     "size": st.size,
                 }));
             }
-            let fs = remote_fs(state, sid)?
+            let fs = remote_fs(state, sid)
+                .await?
                 .ok_or_else(|| "该会话没有 SFTP 文件后端；本地会话请省略 sid".to_string())?;
             let meta = fs.stat(&path).await.map_err(|e| e.to_string())?;
             Ok(json!({
@@ -1362,7 +1365,8 @@ async fn read_file(state: &AppState, args: &Value, ctx: &CallContext) -> Result<
                     "size": dto.size, "binary": dto.binary, "content": dto.content,
                 }));
             }
-            let fs = remote_fs(state, sid)?
+            let fs = remote_fs(state, sid)
+                .await?
                 .ok_or_else(|| "该会话没有 SFTP 文件后端；本地会话请省略 sid".to_string())?;
             let meta = fs.stat(&path).await.map_err(|e| e.to_string())?;
             if meta.is_dir {
@@ -1444,7 +1448,8 @@ async fn make_directory(
                 crate::smb::smb_mkdir_impl(state, sid.get().to_string(), path.clone()).await?;
                 return Ok(json!({ "path": path, "sid": sid_string(sid), "created": true }));
             }
-            let fs = remote_fs(state, sid)?
+            let fs = remote_fs(state, sid)
+                .await?
                 .ok_or_else(|| "该会话没有 SFTP 文件后端；本地会话请省略 sid".to_string())?;
             fs.mkdir(&path).await.map_err(|e| e.to_string())?;
             Ok(json!({ "path": path, "sid": sid_string(sid), "created": true }))
@@ -1472,7 +1477,8 @@ async fn rename_path(state: &AppState, args: &Value, ctx: &CallContext) -> Resul
                     .await?;
                 return Ok(json!({ "from": from, "to": to, "sid": sid_string(sid) }));
             }
-            let fs = remote_fs(state, sid)?
+            let fs = remote_fs(state, sid)
+                .await?
                 .ok_or_else(|| "该会话没有 SFTP 文件后端；本地会话请省略 sid".to_string())?;
             fs.rename(&from, &to).await.map_err(|e| e.to_string())?;
             Ok(json!({ "from": from, "to": to, "sid": sid_string(sid) }))
@@ -1504,7 +1510,8 @@ async fn delete_path(state: &AppState, args: &Value, ctx: &CallContext) -> Resul
                     "files": report.files, "directories": report.directories,
                 }));
             }
-            let fs = remote_fs(state, sid)?
+            let fs = remote_fs(state, sid)
+                .await?
                 .ok_or_else(|| "该会话没有 SFTP 文件后端；本地会话请省略 sid".to_string())?;
             fs.remove(&path).await.map_err(|e| e.to_string())?;
             Ok(json!({ "path": path, "sid": sid_string(sid), "deleted": true }))
@@ -1569,7 +1576,7 @@ async fn upload_file(state: &AppState, args: &Value, ctx: &CallContext) -> Resul
             "bytes": out.bytes,
         }));
     }
-    if state.runtime.sftp_of(sid).is_none() {
+    if state.runtime.ensure_sftp(sid).await.is_none() {
         return Err(format!(
             "会话 {raw_sid} 没有可用的传输后端（支持 SFTP / FTP / SMB）"
         ));
@@ -1629,7 +1636,7 @@ async fn download_file(state: &AppState, args: &Value, ctx: &CallContext) -> Res
             "bytes": out.bytes,
         }));
     }
-    if state.runtime.sftp_of(sid).is_none() {
+    if state.runtime.ensure_sftp(sid).await.is_none() {
         return Err(format!(
             "会话 {raw_sid} 没有可用的传输后端（支持 SFTP / FTP / SMB）"
         ));

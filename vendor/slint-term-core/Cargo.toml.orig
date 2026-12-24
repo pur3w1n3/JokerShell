@@ -1,0 +1,16 @@
+[package]
+name = "slint-term-core"
+description = "UI-independent terminal state and input protocol for Slint applications"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+alacritty_terminal = "0.26"
+base64 = "0.22"
+regex = "1"
+percent-encoding = "2"
+[dev-dependencies]
+serde_json = "1"

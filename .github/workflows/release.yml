@@ -1,15 +1,10 @@
 name: Release
 
-# 打 tag（v*）即构建 6 个平台的「安装版 + 免安装版」并发布到 GitHub Release：
-#   Windows x86_64 / arm64  -> NSIS 安装程序（可选安装目录/当前用户或所有用户） + portable.zip
+# 打 tag（v*）即构建 6 个平台的原生桌面「安装版 + 免安装版」并发布到 GitHub Release：
+#   Windows x86_64 / arm64  -> NSIS 原地覆盖安装程序 + portable.zip
 #   macOS   x86_64 / arm64  -> .dmg 安装镜像 + portable.tar.gz
 #   Linux   x86_64 / arm64  -> .deb 安装包   + portable.tar.gz
-# 安装版支持在「设置 → 关于」与启动提示中在线检查、完整下载并退出更新。
-# 也可在 Actions 页手动触发（只产出 workflow artifact，不创建 Release）。
-#
-# 注意：windows-11-arm / ubuntu-24.04-arm 是 GitHub 公共仓库的 arm64 runner；
-# 私有仓库需要 Teams/Enterprise 的 arm64 runner（或改成自建 runner 标签）。
-# macOS 产物未签名/未公证，首次运行见 Release 说明。
+# 与旧版 0.0.4 在线更新器完全兼容（正式命名 JokerShell-<platform>-<arch>... + SHA256SUMS.txt + /P /UPDATE /R）。
 
 on:
   push:
@@ -51,14 +46,12 @@ jobs:
             arch: x86_64
             target: x86_64-apple-darwin
             bundle: dmg
-            # Tauri 2 的最低支持版本（Intel）。
             macos_deployment_target: "10.15"
           - os: macos-15
             platform: macos
             arch: arm64
             target: aarch64-apple-darwin
             bundle: dmg
-            # Apple Silicon 从 macOS 11.0 开始，低于此值的 arm64 产物无效。
             macos_deployment_target: "11.0"
           - os: ubuntu-24.04
             platform: linux
@@ -75,12 +68,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
+          python-version: "3.12"
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -90,17 +81,27 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          workspaces: desktop -> target
+          key: native-release-${{ matrix.target }}
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential pkg-config patchelf \
-            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
-            libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev \
-            librsvg2-dev libssl-dev libxdo-dev libx11-dev libxcb1-dev
+            build-essential pkg-config dpkg-dev \
+            libxkbcommon-dev libfontconfig1-dev libfreetype-dev \
+            libssl-dev libx11-dev libxcb1-dev
+
+      - name: Ensure NSIS on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install -y nsis --no-progress
+            $nsisDir = "C:\Program Files (x86)\NSIS"
+            if (Test-Path $nsisDir) { "$nsisDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+          }
 
       - name: Configure macOS deployment target
         if: runner.os == 'macOS'
@@ -111,80 +112,31 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: node scripts/set-version.mjs "${{ github.ref_name }}"
 
-      - name: Install frontend dependencies
-        run: npm --prefix ui ci
-
-      - name: Build installer and release binary (Tauri 2)
-        working-directory: app
+      - name: Build native release binary (Rust + Slint)
         env:
-          # 注入 GitHub 仓库名，供安装版在线更新模块请求 Releases API。
           JSH_UPDATE_REPO: ${{ github.repository }}
-        run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} --features custom-protocol
+          JSH_RELEASE_CHANNEL: stable
+        run: cargo build --release --manifest-path desktop/Cargo.toml --target ${{ matrix.target }}
 
-      - name: Package (Windows installer + portable)
-        if: runner.os == 'Windows'
-        shell: pwsh
+      - name: Package installer + portable
         run: |
-          New-Item -ItemType Directory -Force -Path dist-out | Out-Null
-
-          # 1) 安装版（NSIS：支持自由选择安装目录与安装范围）
-          $nsis = Get-ChildItem "target/${{ matrix.target }}/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
-          if (-not $nsis) { throw "未找到 NSIS 安装包" }
-          Copy-Item $nsis.FullName "dist-out/JokerShell-${{ matrix.platform }}-${{ matrix.arch }}-setup.exe"
-
-          # 2) 免安装版（内含 .portable 标记文件，与安装版区分）
-          $staging = "staging"
-          New-Item -ItemType Directory -Force -Path $staging | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/app.exe" "$staging/JokerShell.exe"
-          Copy-Item README.md, LICENSE "$staging"
-          New-Item -ItemType File -Force -Path "$staging/.portable" | Out-Null
-          Compress-Archive -Path "$staging/*" -DestinationPath "dist-out/JokerShell-${{ matrix.platform }}-${{ matrix.arch }}-portable.zip" -Force
-
-      - name: Package (macOS installer + portable)
-        if: runner.os == 'macOS'
+          python3 scripts/native/package.py package \
+            --target ${{ matrix.target }} \
+            --asset-prefix JokerShell \
+            --out-dir dist-out \
+            --formats installer,portable
         shell: bash
-        run: |
-          mkdir -p dist-out
-
-          # 1) 安装版（.dmg）
-          dmg=$(ls target/${{ matrix.target }}/release/bundle/dmg/*.dmg | head -n 1)
-          test -n "$dmg"
-          cp "$dmg" "dist-out/JokerShell-${{ matrix.platform }}-${{ matrix.arch }}.dmg"
-
-          # 2) 免安装版（.tar.gz，内含 .portable 标记）
-          staging=staging
-          mkdir -p "$staging"
-          cp "target/${{ matrix.target }}/release/app" "$staging/JokerShell"
-          chmod +x "$staging/JokerShell"
-          cp README.md LICENSE "$staging"
-          touch "$staging/.portable"
-          tar -czf "dist-out/JokerShell-${{ matrix.platform }}-${{ matrix.arch }}-portable.tar.gz" -C "$staging" JokerShell README.md LICENSE .portable
-
-      - name: Package (Linux installer + portable)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          mkdir -p dist-out
-
-          # 1) 安装版（.deb）
-          deb=$(ls target/${{ matrix.target }}/release/bundle/deb/*.deb | head -n 1)
-          test -n "$deb"
-          cp "$deb" "dist-out/JokerShell-${{ matrix.platform }}-${{ matrix.arch }}.deb"
-
-          # 2) 免安装版（.tar.gz，内含 .portable 标记）
-          staging=staging
-          mkdir -p "$staging"
-          cp "target/${{ matrix.target }}/release/app" "$staging/JokerShell"
-          chmod +x "$staging/JokerShell"
-          cp README.md LICENSE "$staging"
-          touch "$staging/.portable"
-          tar -czf "dist-out/JokerShell-${{ matrix.platform }}-${{ matrix.arch }}-portable.tar.gz" -C "$staging" JokerShell README.md LICENSE .portable
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: JokerShell-${{ matrix.platform }}-${{ matrix.arch }}
-          path: dist-out/*
+          path: |
+            dist-out/JokerShell-${{ matrix.platform }}-${{ matrix.arch }}-setup.exe
+            dist-out/JokerShell-${{ matrix.platform }}-${{ matrix.arch }}.dmg
+            dist-out/JokerShell-${{ matrix.platform }}-${{ matrix.arch }}.deb
+            dist-out/JokerShell-${{ matrix.platform }}-${{ matrix.arch }}-portable.zip
+            dist-out/JokerShell-${{ matrix.platform }}-${{ matrix.arch }}-portable.tar.gz
           if-no-files-found: error
           retention-days: 1
 
@@ -217,14 +169,14 @@ jobs:
           if [ -n "$prev_tag" ]; then
             changes=$(git log "${prev_tag}..HEAD" --no-merges --pretty=format:"- %s (%h)" || true)
           else
-            changes=$(git log -n 30 --no-merges --pretty=format:"- %s (%h)" || true)
+            changes="- 原生 Rust + Slint 架构升级与稳定性改进"
           fi
           if [ -z "$changes" ]; then
             changes="- 常规维护与稳定性改进"
           fi
 
           cat > release-body.md <<EOF
-          JokerShell ${{ github.ref_name }} — 本地优先的远程连接工作台（Rust + Tauri 2）。
+          JokerShell ${{ github.ref_name }} — 本地优先的原生跨平台远程连接工作台（Rust + Slint，无需 WebView2 / WebKitGTK）。
 
           ## 更新内容
 
@@ -232,7 +184,7 @@ jobs:
 
           ## 下载
 
-          | 平台 | 架构 | 安装版（支持在线更新） | 免安装版（解压即用） |
+          | 平台 | 架构 | 安装版（支持原地覆盖在线更新） | 免安装版（解压即用） |
           |---|---|---|---|
           | Windows | x86_64 | \`JokerShell-windows-x86_64-setup.exe\` | \`JokerShell-windows-x86_64-portable.zip\` |
           | Windows | arm64 | \`JokerShell-windows-arm64-setup.exe\` | \`JokerShell-windows-arm64-portable.zip\` |
@@ -241,18 +193,16 @@ jobs:
           | Linux | x86_64 | \`JokerShell-linux-x86_64.deb\` | \`JokerShell-linux-x86_64-portable.tar.gz\` |
           | Linux | arm64 | \`JokerShell-linux-arm64.deb\` | \`JokerShell-linux-arm64-portable.tar.gz\` |
 
-          - **安装版**：Windows 安装程序支持自由选择安装目录与安装范围（当前用户 / 所有用户），并在「设置 → 关于」及首次启动时支持在线检查更新、先完整下载并校验后再退出安装更新。
+          - **安装版**：Windows 安装程序支持原地覆盖更新（无需先卸载，自动保留并迁移旧版 0.0.4 的连接与凭证保险库），并在「设置 → 关于」支持在线检查更新与 SHA-256 校验。
           - **免安装版**：单文件便携包，解压后直接运行。
           - **校验文件**：\`SHA256SUMS.txt\` 为全部产物的 SHA-256 校验值，可用 \`sha256sum -c SHA256SUMS.txt\`（Windows：\`Get-FileHash\`）核对。
 
           ## 运行要求
 
-          - **Windows**：Windows 10 1803+，需要 WebView2 运行时（Win10/11 通常已预装）。
-          - **macOS**：Intel 需 macOS 10.15+，Apple Silicon 需 macOS 11.0+。产物未签名/未公证，首次运行可能需要：
+          - **Windows**：Windows 10 / Windows 11（原生渲染，不再依赖 WebView2）。
+          - **macOS**：Intel 需 macOS 10.15+，Apple Silicon 需 macOS 11.0+。未签名产物首次运行可能需要：
             \`xattr -d com.apple.quarantine ./JokerShell\`，或在 Finder 中右键 → 打开。
-          - **Linux**：需要 WebKitGTK 4.1 / GTK3，以及 libayatana-appindicator3、librsvg2。
-            例如 Ubuntu 24.04：
-            \`sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 librsvg2-2\`
+          - **Linux**：仅需标准桌面图形库（\`libxkbcommon0\` / \`libfontconfig1\` / \`libfreetype6\`），不再依赖 WebKitGTK / GTK3。
           EOF
 
       - name: Create / update Release

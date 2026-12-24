@@ -1,0 +1,657 @@
+// Shared data-transfer structs between the Rust controller (src/app.rs) and Slint.
+
+/// One row of the home connection list (protocol section header or card).
+export struct ListRow {
+    /// 0 = section header, 1 = connection card.
+    kind: int,
+    id: int,
+    /// Header: "SSH 区". Card: connection name.
+    name: string,
+    protocol: string,
+    address: string,
+    username: string,
+    auth: string,
+    group: string,
+    domain: string,
+    /// "linux" | "windows" | "local" | "mac" | "unknown".
+    os: string,
+    fav: bool,
+    privacy: bool,
+    section-count: int,
+}
+
+/// Sidebar group entry (builtin "全部连接/收藏/最近连接" or custom group).
+export struct GroupItem {
+    key: string,
+    name: string,
+    count: int,
+    builtin: bool,
+    active: bool,
+}
+
+/// Workspace tab.
+export struct TabItem {
+    id: int,
+    name: string,
+    protocol: string,
+    active: bool,
+    /// 0 = connecting, 1 = ready, 2 = failed, 3 = disconnected.
+    state: int,
+    /// 主机 OS 类型（linux / windows / mac / local / unknown），用于标签 OS 图标。
+    os: string,
+    /// 后台有新输出（未查看）。
+    has-output: bool,
+    /// shell 通过 OSC 133 明确报告正在等待输入。
+    waiting: bool,
+}
+
+/// One command row in the global command palette overlay.
+export struct CommandItem {
+    index: int,
+    id: string,
+    title: string,
+    subtitle: string,
+    icon: string,
+    shortcut: string,
+    category: string,
+    /// 是否在该项前显示分组标题（同一分组仅首项为 true）。
+    show-group: bool,
+}
+
+/// AI 输入区的一张图片附件（预览图由原生端解码 data URL 得到）。
+export struct AiImageRow {
+    index: int,
+    name: string,
+    preview: image,
+}
+
+/// One choice shown in an empty split pane (move an existing tab session).
+export struct PaneChoice {
+    id: int,
+    name: string,
+    protocol: string,
+    user-host: string,
+    /// 0 = connecting, 1 = ready, 2 = failed, 3 = disconnected.
+    state: int,
+    disabled: bool,
+    reason: string,
+}
+
+/// One saved connection profile offered for an empty terminal pane.
+export struct PaneProfileChoice {
+    id: int,
+    name: string,
+    protocol: string,
+    user-host: string,
+    disabled: bool,
+    reason: string,
+}
+
+/// One draggable split divider in the recursive pane tree.
+export struct PaneDivider {
+    split-id: int,
+    /// 0 = horizontal split (vertical divider bar), 1 = vertical split.
+    direction: int,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    ratio: float,
+}
+
+/// File tree row in the workspace file panel.
+export struct FileRow {
+    index: int,
+    name: string,
+    is-dir: bool,
+    size: string,
+    depth: int,
+    selected: bool,
+    /// 目录树视图中该目录是否已展开（扁平列表视图恒为 false）。
+    expanded: bool,
+    /// 文件/系统目录语义图标名称（与 icon.slint 对应）。
+    icon: string,
+    /// 图标色调：0=默认灰 1=琥珀(目录/归档/配置) 2=主题青绿 3=绿色(脚本/图片/安全) 4=蓝色(代码/文档/home) 5=橙色(前端/Java/系统) 6=紫色(媒体/AI) 7=红色(密钥/Rust/PDF)。
+    icon-tone: int,
+    /// 当前文件关联的传输任务摘要（无任务时 has-task=false）。
+    has-task: bool,
+    task-label: string,
+    task-percent: float,
+    /// 0 queued, 1 running, 2 paused, 3 completed, 4 failed, 5 cancelled.
+    task-kind: int,
+}
+
+/// Demo terminal line rendered until slint-term is attached.
+export struct TermLine {
+    text: string,
+    color: color,
+    bold: bool,
+}
+
+/// Unified transfer-center task row.
+export struct TransferRow {
+    id: int,
+    name: string,
+    protocol: string,
+    direction: string,
+    /// 0 queued, 1 running, 2 paused, 3 completed, 4 failed, 5 cancelled.
+    state-kind: int,
+    state-label: string,
+    subtitle: string,
+    percent: float,
+    percent-label: string,
+    done-label: string,
+    speed-label: string,
+    eta-label: string,
+    paths-label: string,
+    error: string,
+    resumable: bool,
+    can-pause: bool,
+    can-resume: bool,
+    can-cancel: bool,
+    can-retry: bool,
+    terminal: bool,
+    /// 分组：0 进行中 / 1 已暂停 / 2 历史。
+    group: int,
+    group-label: string,
+    show-group: bool,
+}
+
+/// Live session metrics snapshot for the monitor panel.
+export struct MetricsView {
+    has-data: bool,
+    loading: bool,
+    error: string,
+    source-label: string,
+    proto: string,
+    host: string,
+    os: string,
+    kernel: string,
+    uptime: string,
+    timezone: string,
+    cpu-text: string,
+    cpu-pct: float,
+    cpu-core-count: int,
+    mem-pct-label: string,
+    mem-ratio: float,
+    mem-text: string,
+    mem-used: string,
+    mem-cached: string,
+    mem-free: string,
+    disk-pct-label: string,
+    disk-ratio: float,
+    disk-text: string,
+    disk-read: string,
+    disk-write: string,
+    disk-fs: string,
+    net-up: string,
+    net-down: string,
+    net-up-total: string,
+    net-down-total: string,
+    updated-label: string,
+}
+
+/// One row of the AI assistant conversation timeline.
+export struct AiItemRow {
+    index: int,
+    /// 0 user, 1 assistant, 2 thinking, 3 tool call, 4 error.
+    kind: int,
+    text: string,
+    streaming: bool,
+    thinking-expanded: bool,
+    thinking-chars: int,
+    request-id: int,
+    call-id: string,
+    tool-server: string,
+    tool-name: string,
+    tool-risk: string,
+    risk-kind: int,
+    tool-status: string,
+    status-kind: int,
+    args-summary: string,
+    result-summary: string,
+    pending-confirm: bool,
+    /// 工具结果摘要是否展开（默认折叠）。
+    result-expanded: bool,
+}
+
+/// Port-forwarding rule row.
+export struct ForwardRow {
+    id: int,
+    kind: string,
+    desc: string,
+}
+
+/// 文件面板路径面包屑的一段。
+export struct PathCrumb {
+    label: string,
+    target: string,
+}
+
+/// 连接编辑器里的 ssh-agent 身份行。
+export struct AgentIdentityRow {
+    fingerprint: string,
+    algorithm: string,
+    detail: string,
+    selected: bool,
+}
+
+/// 连接编辑器里的附加私钥草稿（按顺序尝试；内容不回显已保存秘密）。
+export struct ExtraKeyRow {
+    index: int,
+    content: string,
+    passphrase: string,
+    certificate: string,
+}
+
+/// 连接编辑器里的跳板机链草稿（可按 profileRef 引用已保存 SSH 连接或手填）。
+export struct JumpHostRow {
+    index: int,
+    profile-ref: string,
+    host: string,
+    port: string,
+    username: string,
+    auth: string,
+    secret: string,
+}
+
+/// 跳板机 profileRef 下拉/快捷选择项（显示名称 → 实际 profile id）。
+export struct JumpCandidateRow {
+    profile-ref: string,
+    label: string,
+}
+
+/// 彩色语法高亮的一行（最多 8 个 token 段；kind: 0 普通 / 1 关键字 / 2 字符串 / 3 注释 / 4 数字 / 5 标点）。
+export struct SyntaxLineRow {
+    number: int,
+    t0: string, k0: int,
+    t1: string, k1: int,
+    t2: string, k2: int,
+    t3: string, k3: int,
+    t4: string, k4: int,
+    t5: string, k5: int,
+    t6: string, k6: int,
+    t7: string, k7: int,
+}
+
+/// 压缩包浏览中的一行条目。
+export struct ArchiveEntryRow {
+    index: int,
+    name: string,
+    path: string,
+    size: string,
+    compressed: string,
+    ratio: string,
+    is-dir: bool,
+    is-archive: bool,
+}
+
+/// 十六进制查看器的一行（偏移 / 十六进制 / ASCII）。
+export struct HexRow {
+    offset: string,
+    hex: string,
+    ascii: string,
+}
+
+/// CSV 表格预览的一个单元格（绝对定位，支持横向滚动）。
+export struct CsvCellRow {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    text: string,
+    header: bool,
+    zebra: bool,
+}
+
+/// Markdown 行内富文本片段（kind: 0 普通 / 1 行内代码 / 2 粗体 / 3 斜体 / 4 链接）。
+export struct MarkdownSpan {
+    text: string,
+    kind: int,
+}
+
+/// Markdown 富预览的一行（kind: 0 普通 / 1 H1 / 2 H2 / 3 H3 / 4 列表 / 5 有序列表 / 6 代码 / 7 引用 / 8 分隔线 / 9 空行）。
+export struct MarkdownPreviewRow {
+    kind: int,
+    text: string,
+    spans: [MarkdownSpan],
+}
+
+/// 可折叠 JSON 树的一行（path 形如 $ / $.a / $.arr[0]）。
+export struct JsonTreeRow {
+    path: string,
+    key: string,
+    preview: string,
+    depth: int,
+    /// 0 object / 1 array / 2 string / 3 number / 4 bool / 5 null。
+    kind: int,
+    has-children: bool,
+    expanded: bool,
+}
+
+/// 在线更新状态快照（关于页 / 状态栏 / 更新弹框 / 启动横幅共用）。
+export struct UpdateView {
+    has-result: bool,
+    current-version: string,
+    latest-version: string,
+    has-update: bool,
+    release-notes: string,
+    published-at: string,
+    release-url: string,
+    asset-name: string,
+    asset-size-label: string,
+    install-mode: string,
+    can-auto-update: bool,
+    checking: bool,
+    updating: bool,
+    error: string,
+    progress-active: bool,
+    progress-percent: float,
+    progress-message: string,
+    progress-size-label: string,
+    banner-dismissed: bool,
+    repo: string,
+}
+
+/// 一条 Toast 提示（右下角/底部堆叠，最多保留 5 条）。
+export struct ToastItem {
+    id: int,
+    kind: int,
+    text: string,
+    action-label: string,
+}
+
+/// 活动中心的一条记录（错误/信息，持久保留，可复制/清空）。
+export struct ActivityItem {
+    id: int,
+    kind: int,
+    time: string,
+    sid: string,
+    text: string,
+}
+
+/// One row of a native context menu (right click menu).
+export struct MenuItem {
+    id: string,
+    label: string,
+    hint: string,
+    icon: string,
+    danger: bool,
+    disabled: bool,
+    reason: string,
+    separator: bool,
+}
+
+/// One row of the keyboard shortcuts overview / settings editor.
+export struct ShortcutRow {
+    scope: string,
+    keys: string,
+    label: string,
+    action-id: string,
+    editable: bool,
+    recording: bool,
+}
+
+/// Settings → AI assistant form snapshot (API key is never echoed back).
+export struct AiFormView {
+    enabled: bool,
+    provider: string,
+    base-url: string,
+    model: string,
+    key-input: string,
+    key-placeholder: string,
+    key-status: string,
+    key-clear-pending: bool,
+    key-can-clear: bool,
+    show-base-url: bool,
+    show-key: bool,
+    show-model: bool,
+    show-max-tokens: bool,
+    max-tokens: string,
+    system-prompt: string,
+    prompt-preset: string,
+    thinking: string,
+    allowed-hosts: string,
+    allow-read-terminal: bool,
+    allow-write-terminal: bool,
+    allow-list-sessions: bool,
+    allow-file-list: bool,
+    allow-file-read: bool,
+    require-confirm-write: bool,
+    auto-tools: bool,
+    max-rounds: string,
+    max-calls: string,
+    test-busy: bool,
+    test-status: string,
+    status-text: string,
+    /// 最近一次「获取模型」返回的模型 id 列表（用于下拉选择）。
+    fetched-models: [string],
+}
+
+/// One configured external MCP server row in settings.
+export struct McpRow {
+    id: string,
+    name: string,
+    command: string,
+    args-label: string,
+    enabled: bool,
+    auto-start: bool,
+    connected: bool,
+    status: string,
+    busy: bool,
+    tools-count: int,
+    tools-expanded: bool,
+    tools-text: string,
+    scope-label: string,
+}
+
+/// Settings → Graphics form snapshot.
+export struct GraphicsFormView {
+    resolution: string,
+    fps: string,
+    decode: string,
+    effective: string,
+    rdp-share-enabled: bool,
+    rdp-share-directory: string,
+    rdp-share-read-only: bool,
+    rdp-share-confirm: string,
+    gfx-error: string,
+}
+
+/// Settings → MCP form snapshot (external servers + built-in stdio/HTTP server + audit).
+/// MCP 授权范围可勾选的已有连接。
+export struct McpScopeProfile {
+    id: int,
+    name: string,
+    address: string,
+    protocol: string,
+    group: string,
+    selected: bool,
+}
+
+/// MCP 授权范围可批量选择的连接分组/标签。
+export struct McpScopeTag {
+    name: string,
+    selected: bool,
+}
+
+export struct McpFormView {
+    rows: [McpRow],
+    editor-open: bool,
+    editor-title: string,
+    edit-id: string,
+    edit-name: string,
+    edit-command: string,
+    edit-args: string,
+    edit-env: string,
+    edit-enabled: bool,
+    edit-auto-start: bool,
+    editor-error: string,
+    server-version: string,
+    server-exe: string,
+    server-transport: string,
+    server-running: bool,
+    server-tools-count: int,
+    server-tools-text: string,
+    server-auth-note: string,
+    server-allow-flags: string,
+    client-kind: int,
+    config-mode: int,
+    client-config-path: string,
+    config-json: string,
+    call-servers: [McpRow],
+    call-server: string,
+    call-tool: string,
+    call-args: string,
+    call-result: string,
+    calling: bool,
+    edit-limit-scope: bool,
+    edit-scope-hosts: string,
+    edit-scope-tools: string,
+    edit-scope-denied: string,
+    edit-scope-risk: int,
+    http-running: bool,
+    http-enabled: bool,
+    http-host: string,
+    http-port: string,
+    http-grant-level: string,
+    http-allow-local-fs: bool,
+    http-allowed-tags: string,
+    http-allowed-hosts: string,
+    http-busy: bool,
+    http-error: string,
+    http-status-label: string,
+    http-bind-addr: string,
+    http-url: string,
+    http-has-token: bool,
+    http-token-mask: string,
+    http-auth-requires-pass: bool,
+    http-visible-token: string,
+    audit-tail: string,
+    audit-path: string,
+    mcp-error: string,
+    scope-query: string,
+    scope-profiles: [McpScopeProfile],
+    scope-tags: [McpScopeTag],
+}
+
+/// Settings → security/data pages form snapshot (vault extra, known_hosts, logging, cleanup).
+export struct SecurityFormView {
+    vault-old-pass: string,
+    vault-new-pass: string,
+    vault-new-confirm: string,
+    vault-export-pass: string,
+    vault-change-error: string,
+    vault-export-status: string,
+    vault-aux-busy: bool,
+    known-hosts-text: string,
+    known-hosts-summary: string,
+    known-hosts-conflicts: string,
+    known-hosts-has-result: bool,
+    known-hosts-has-conflicts: bool,
+    known-hosts-error: string,
+    logging-enabled: bool,
+    logging-transfer: bool,
+    logging-command: bool,
+    cleanup-enabled: bool,
+    cleanup-purge-audit: bool,
+    cleanup-server: bool,
+    cleanup-confirm: string,
+}
+
+/// Settings → About/update snapshot.
+export struct AboutFormView {
+    version: string,
+    build-info: string,
+    data-dir: string,
+    licenses: string,
+    update-status: string,
+    update-channel: string,
+    update-channel-note: string,
+    close-action: string,
+    close-action-note: string,
+    prefs-status: string,
+    prefs-protected: bool,
+    prefs-can-retry: bool,
+    prefs-attention: bool,
+    data-migration-note: string,
+}
+
+/// Quick theme combo card.
+export struct ComboItem {
+    index: int,
+    name: string,
+    tag: string,
+    bg: color,
+    accent: color,
+    active: bool,
+}
+
+/// Background preset card (mini window preview).
+export struct BgItem {
+    id: string,
+    name: string,
+    light: bool,
+    bg: color,
+    panel: color,
+    raised: color,
+    line: color,
+    linehi: color,
+    txt1: color,
+    dot: color,
+    active: bool,
+}
+
+/// Accent color card.
+export struct AccentItem {
+    id: string,
+    name: string,
+    accent: color,
+    on-accent: color,
+    active: bool,
+}
+
+/// Terminal color scheme card.
+export struct TermThemeItem {
+    id: string,
+    name: string,
+    bg: color,
+    fg: color,
+    cursor: color,
+    dark: bool,
+    active: bool,
+    /// 非空 = 分组标题行（工作区配色面板），此时不渲染为可点击主题。
+    section: string,
+}
+
+/// Terminal cursor style option (block / bar / underline).
+export struct CursorMode {
+    id: string,
+    name: string,
+}
+
+/// Draft copy of settings edited inside the settings dialog.
+export struct SettingsDraft {
+    background: string,
+    background-name: string,
+    accent: string,
+    accent-name: string,
+    accent-hex: string,
+    accent-light: bool,
+    bg-filter: int,
+    term-theme: string,
+    term-theme-name: string,
+    ui-scale: int,
+    ui-font: int,
+    compact: bool,
+    term-font-size: int,
+    /// Line height in percent (125 = 1.25).
+    term-line-height: int,
+    /// Preformatted line height (e.g. "1.25").
+    line-height-label: string,
+    term-cursor: string,
+    term-scrollback: string,
+    term-font: string,
+    confirm-multiline: bool,
+    term-font-bytes: int,
+}

@@ -1,0 +1,41 @@
+[package]
+name = "jsh-terminal-view"
+description = "Reusable Slint terminal view wrapper around slint-term for JokerShell"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = "build.rs"
+links = "jsh_terminal_view"
+
+# Independent workspace so this crate does not alter the main JokerShell workspace/lock.
+[workspace]
+
+[lib]
+name = "jsh_terminal_view"
+path = "src/lib.rs"
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia-software"] }
+slint-term = "=0.1.0-alpha.3"
+jsh-pty = { path = "../../crates/jsh-pty", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+
+[features]
+default = []
+pty = ["dep:jsh-pty"]
+serde = ["dep:serde"]
+
+[build-dependencies]
+slint-build = "=1.19.1"
+
+[dev-dependencies]
+png = "0.18"
+
+[profile.release]
+opt-level = 2
+debug = false
+strip = true
+
+[patch.crates-io]
+slint-term = { path = "vendor/slint-term" }
+slint-term-core = { path = "../../vendor/slint-term-core" }

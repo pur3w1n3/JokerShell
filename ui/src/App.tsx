@@ -15,6 +15,8 @@ import {
   type VaultStatus,
 } from "./lib/bridge";
 import ConnectionsPage from "./components/Connections";
+import { terminalOutput } from "./lib/terminalOutput";
+import ConnectingWorkspace from "./components/ConnectingWorkspace";
 import TitleBar from "./components/TitleBar";
 import TopBar from "./components/TopBar";
 import WorkspacePage, {
@@ -203,6 +205,54 @@ export default function App() {
   const [view, setView] = useState<"connections" | "workspace">(
     detached ? "workspace" : "connections",
   );
+  // SSH 请求在获得真实 sid 之前只显示标签，不允许向上一个会话发送输入。
+  const [opening, setOpening] = useState<Profile[]>([]);
+  const openingRef = useRef(new Map<string, Profile>());
+  const [selectedOpening, selectOpening] = useState<string | null>(null);
+  const openingIdRef = useRef(selectedOpening);
+  openingIdRef.current = selectedOpening;
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const focusOpening = useCallback((id: string) => {
+    selectOpening(id);
+    setActiveSid(null);
+    setView("workspace");
+  }, []);
+  const finishOpening = useCallback((id: string) => {
+    openingRef.current.delete(id);
+    setOpening([...openingRef.current.values()]);
+    selectOpening((cur) => cur === id ? null : cur);
+  }, []);
+  // 其他协议继续使用独立的连接等待页。
+  const [pendingConnect, setPendingConnect] = useState<Profile | null>(null);
+  const pendingConnectRef = useRef<Profile | null>(pendingConnect);
+  pendingConnectRef.current = pendingConnect;
+  const startPendingConnect = useCallback((profile: Profile) => {
+    if (profile.protocol === "SSH") {
+      focusOpening(profile.id);
+      if (openingRef.current.has(profile.id)) return false;
+      openingRef.current.set(profile.id, profile);
+      setOpening([...openingRef.current.values()]);
+      return true;
+    }
+    setPendingConnect(profile);
+    setView("workspace");
+    return true;
+  }, [focusOpening]);
+  const failConnect = useCallback((profile: Profile) => {
+    if (profile.protocol === "SSH") {
+      finishOpening(profile.id);
+      if (openingIdRef.current !== profile.id || activeSidRef.current != null) return;
+      setActiveSid(sessionsRef.current.at(-1)?.sid ?? null);
+    } else {
+      setPendingConnect(null);
+    }
+    setView("connections");
+  }, [finishOpening]);
+  const cancelPendingConnect = useCallback(() => {
+    setPendingConnect(null);
+    setView("connections");
+  }, []);
   // 命令面板 / 快捷键总览与工作区命令句柄（分屏 / 面板开关）。
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -791,6 +841,13 @@ export default function App() {
     };
 
     void (async () => {
+      // 在 ready 之前监听，保留首包，直到对应的终端窗格挂载。
+      await reg("term:out", (p: { sid: number; data: string }) => {
+        if (typeof p?.sid !== "number" || typeof p.data !== "string") return;
+        terminalOutput.publish(p.sid, p.data);
+        if (p.sid === activeSidRef.current) return;
+        setOutputTabs((cur) => (cur[p.sid] ? cur : { ...cur, [p.sid]: true }));
+      });
       // OS 探测回写后后端发布 ProfileList → 桥转成此事件，前端重新拉取列表以刷新 OS 图标。
       await reg("profiles:changed", () => {
         void refreshProfiles();
@@ -803,7 +860,11 @@ export default function App() {
         if (!detached && detachedSidsRef.current.has(p.sid)) return;
         // 标签正在关闭（含撤销窗口与等待后端确认）：不要再加回来。
         if (closingRef.current.has(p.sid)) return;
-        const known = sessionsRef.current.some((s) => s.sid === p.sid);
+        const known = sessionsRef.current.find((s) => s.sid === p.sid);
+        const openingSsh = p.proto === "SSH" && openingRef.current.has(p.profileId) &&
+          !reconnectingRef.current.has(p.sid) && !known?.tabId;
+        if (openingSsh) finishOpening(p.profileId);
+        if (!known && !detached && p.proto === "SSH") terminalOutput.prepare(p.sid);
         setSessions((cur) => {
           const idx = cur.findIndex((s) => s.sid === p.sid);
           if (idx < 0) {
@@ -832,18 +893,33 @@ export default function App() {
         if (p.profileId) {
           void api
             .markProfileUsed(p.profileId)
-            .then(() => refreshProfiles())
+            .then((lastUsed) => setProfiles((cur) => cur.map((profile) =>
+              profile.id === p.profileId ? { ...profile, recent: true, lastUsed } : profile,
+            )))
             .catch(() => {});
         }
+        // 若这是刚刚点击连接的目标，结束占位等待页（后台其它会话 ready 不干扰）。
+        setPendingConnect((cur) => {
+          if (!cur) return cur;
+          return !p.profileId || p.profileId === cur.id ? null : cur;
+        });
         // 只有新会话才抢焦点 / 切到工作区；后台标签的重连完成不打断当前操作。
-        if (!known) {
-          setActiveSid(p.sid);
-          setView("workspace");
+        if (!known || openingSsh) {
+          if (openingSsh && (openingIdRef.current !== p.profileId || activeSidRef.current != null || viewRef.current === "connections")) {
+            // 用户已切走。后端 ready 会自动激活新会话，恢复用户实际选中的标签。
+            const current = activeSidRef.current ?? (openingIdRef.current === p.profileId ? p.sid : null);
+            setActiveSid(current);
+            void api.setActiveSession(current).catch(() => {});
+          } else {
+            setActiveSid(p.sid);
+            setView("workspace");
+          }
           setCwdBySid((cur) => (cur[p.sid] === "~" ? cur : { ...cur, [p.sid]: "~" }));
           setAuthBySid((cur) => (cur[p.sid] ? { ...cur, [p.sid]: "" } : cur));
         }
       });
       await reg("session:closed", (p: { sid: number }) => {
+        terminalOutput.discard(p.sid);
         // 已拆分到独立窗口的会话：独立窗口原地刷新/重连也会先发 session:closed 再发
         // 同 sid 的 session:ready；主窗口不能在此清除 detachedSidsRef（只有独立窗口
         // 真正关闭触发 session:reattached 或拖回触发 session:adopt 时才交回主窗口）。
@@ -897,6 +973,8 @@ export default function App() {
       // 后端会话状态（Connecting/Active/Failed/Disconnected…）：标签徽标用。
       await reg("session:state", (p: { sid?: number; state?: string }) => {
         if (typeof p?.sid !== "number" || typeof p?.state !== "string") return;
+        if (p.state === "Connecting" && !detached && openingRef.current.size &&
+            !sessionsRef.current.some((s) => s.sid === p.sid)) terminalOutput.prepare(p.sid);
         setSessionStates((cur) => ({ ...cur, [p.sid as number]: p.state as string }));
       });
       // 事件总线 Lagged 后后端会重发会话快照；用它校对本地标签，避免丢失的
@@ -1127,6 +1205,11 @@ export default function App() {
         setAuthBySid((cur) => ({ ...cur, [sid]: `${p.method} · ${p.detail}` }));
       });
       await reg("app:error", (p: { message: string }) => {
+        // 连接异步失败时退出占位等待页并返回连接管理（错误由 toast 展示）。
+        if (pendingConnectRef.current) {
+          setPendingConnect(null);
+          setView("connections");
+        }
         // pushToast 会把错误同时记入活动中心。
         pushToast("error", p.message);
       });
@@ -1164,11 +1247,6 @@ export default function App() {
           );
         },
       );
-      // 后台标签有输出时点亮标签圆点（只做提醒，不复制终端数据）。
-      await reg("term:out", (p: { sid: number }) => {
-        if (typeof p?.sid !== "number" || p.sid === activeSidRef.current) return;
-        setOutputTabs((cur) => (cur[p.sid] ? cur : { ...cur, [p.sid]: true }));
-      });
       // 后端 EventBus Lagged 后要求前端重新拉取快照（事件可能已经丢失）。
       await reg("app:resync", () => resync());
       await reg(
@@ -1249,7 +1327,7 @@ export default function App() {
       cancelled = true;
       unlisteners.forEach((u) => u());
     };
-  }, [pushToast, pushActivity, refreshProfiles, refreshVault, loadSettings, resync, removeSession, finalizeSession]);
+  }, [pushToast, pushActivity, refreshProfiles, refreshVault, loadSettings, resync, removeSession, finalizeSession, finishOpening]);
 
   const [closePromptOpen, setClosePromptOpen] = useState(false);
   const [closeRemember, setCloseRemember] = useState(false);
@@ -1347,6 +1425,8 @@ export default function App() {
   }, [activeSid]);
 
   const activeSession = sessions.find((s) => s.sid === activeSid) ?? null;
+  const openingTab = activeSession ? undefined : opening.find((p) => p.id === selectedOpening) ?? opening[0];
+  const connecting = view === "workspace" ? pendingConnect ?? openingTab : null;
   const activeMetrics = metrics[activeSid ?? -1] ?? null;
   // 状态栏只汇总进行中的任务；历史保留在传输面板里。
   const activeTransfers = Array.from(transferTasks.values()).filter(
@@ -1786,13 +1866,31 @@ export default function App() {
   return (
     <div className="flex h-full flex-col">
       <TitleBar onClose={detached ? undefined : requestMainClose} />
-      {activeSession && sessions.length > 0 ? (
+      {pendingConnect && view === "workspace" ? (
+        <ConnectingWorkspace
+          profile={pendingConnect}
+          themeLight={isLightBackground(settings?.background)}
+          onBack={cancelPendingConnect}
+        />
+      ) : activeSession || openingTab ? (
         <WorkspacePage
           ref={workspaceRef}
           view={view}
+          opening={opening}
+          openingTab={openingTab}
+          onFocusOpening={focusOpening}
+          onDuplicate={(s) => {
+            const profile = profiles.find((p) => p.id === s.profileId);
+            const track = profile?.protocol === "SSH" && !detached;
+            if (track && !startPendingConnect(profile)) return;
+            void api.connect(s.profileId).catch((e) => {
+              if (track) failConnect(profile);
+              pushToast("error", String(e));
+            });
+          }}
           onGoWorkspace={() => setView("workspace")}
           sessions={sessions}
-          activeSid={activeSid!}
+          activeSid={activeSession?.sid ?? 0}
           onSwitch={(sid) => setActiveSid(sid)}
           onClose={closeSession}
           metrics={activeMetrics}
@@ -1932,7 +2030,7 @@ export default function App() {
           </button>
         </div>
       )}
-      {!detached && (view === "connections" || !activeSession) && (
+      {!detached && (view === "connections" || (!activeSession && !pendingConnect && !openingTab)) && (
         <ConnectionsPage
           profiles={profiles}
           onRefresh={refreshProfiles}
@@ -1943,6 +2041,8 @@ export default function App() {
           createRequest={createRequest}
           onCreateHandled={() => setCreateRequest(0)}
           themeLight={!!settings && isLightBackground(settings.background)}
+          onConnectStart={startPendingConnect}
+          onConnectFail={failConnect}
         />
       )}
 
@@ -1950,19 +2050,29 @@ export default function App() {
       <div className="flex h-7 shrink-0 items-center gap-2.5 border-t border-line/70 bg-panel/70 px-3 text-2xs">
         <span
           className={`size-2 rounded-full ${
-            activeSession ? "bg-ok ring-2 ring-ok/20" : "bg-txt3"
+            connecting
+              ? "bg-accent ring-2 ring-accent/20"
+              : activeSession
+                ? "bg-ok ring-2 ring-ok/20"
+                : "bg-txt3"
           }`}
         />
         <span
           className={
-            activeSession ? "font-semibold text-ok" : "font-semibold text-txt2"
+            connecting
+              ? "font-semibold text-accent"
+              : activeSession
+                ? "font-semibold text-ok"
+                : "font-semibold text-txt2"
           }
         >
-          {view === "connections" && sessions.length > 0
-            ? `连接管理 · 后台 ${sessions.length} 个会话`
-            : activeSession
-              ? "已连接"
-              : "就绪"}
+          {connecting
+            ? `正在连接 ${connecting.name}…`
+            : view === "connections" && sessions.length > 0
+              ? `连接管理 · 后台 ${sessions.length} 个会话`
+              : activeSession
+                ? "已连接"
+                : "就绪"}
         </span>
         <span className="h-3 w-px bg-line" />
         <span className="truncate font-mono text-txt3">
@@ -1994,7 +2104,9 @@ export default function App() {
             <span className="h-3 w-px bg-line" />
           </>
         )}
-        <span className="font-mono text-txt3">会话 {sessions.length}</span>
+        <span className="font-mono text-txt3">
+          会话 {sessions.length}{opening.length > 0 && ` · 连接中 ${opening.length}`}
+        </span>
         <span className="h-3 w-px bg-line" />
         <button
           type="button"

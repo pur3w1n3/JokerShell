@@ -1,0 +1,1693 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { ListRow, GroupItem } from "../types.slint";
+import { Mascot } from "mascot.slint";
+import { LogoMark, BrandBadge, Icon } from "icon.slint";
+import { TextField } from "primitives.slint";
+
+// ── small building blocks ────────────────────────────────────────────────
+
+component ProtoTab inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <int> count;
+    in property <bool> active: false;
+    callback selected();
+
+    height: 28px;
+    width: tab-row.width + 14px;
+    border-radius: 8px;
+    background: root.active ? Theme.raised : (ta.has-hover ? Theme.raised.with-alpha(0.5) : transparent);
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.selected(); }
+    }
+
+    tab-row := HorizontalLayout {
+        alignment: start;
+        width: tab-row.preferred-width;
+        x: 7px;
+        height: parent.height;
+        spacing: 5px;
+        cross-axis-alignment: center;
+
+        Icon {
+            name: root.icon;
+            size: 14px;
+            tint: root.active ? Theme.accent : Theme.txt3;
+        }
+        Text {
+            text: root.label;
+            font-size: 12px * Theme.text-scale;
+            font-weight: root.active ? 600 : 400;
+            color: root.active ? Theme.accent : Theme.txt2;
+        }
+        Rectangle {
+            height: 17px;
+            width: count-text.width + 10px;
+            border-radius: 9px;
+            background: root.active
+                ? Theme.accent.with-alpha(0.15)
+                : (root.count > 0 ? Theme.raised.with-alpha(0.8) : transparent);
+            count-text := Text {
+                x: 5px;
+                y: (parent.height - self.height) / 2;
+                text: root.count;
+                font-family: "Consolas";
+                font-size: 11px * Theme.text-scale;
+                color: root.active
+                    ? Theme.accent
+                    : (root.count > 0 ? Theme.txt3 : Theme.txt3.with-alpha(0.5));
+            }
+        }
+    }
+}
+
+/// Horizontal scroll container with a slim draggable scrollbar. Children keep
+/// direct pointer events (interactive: false); wheel and Shift+wheel scroll.
+component HStrip inherits Rectangle {
+    in property <length> bar-h: 4px;
+    property <length> content-w: max(flick.width, flick.content-width);
+    property <length> max-x: max(0px, root.content-w - flick.width);
+    property <length> thumb-w: min(root.width, max(24px, root.width * root.width / max(1px, root.content-w)));
+    property <length> thumb-x: root.max-x > 0px
+        ? max(0px, min(root.width - root.thumb-w, (-flick.content-x / root.max-x) * (root.width - root.thumb-w)))
+        : 0px;
+
+    function scroll-from-thumb(tx: length) {
+        let available = max(1px, root.width - root.thumb-w);
+        let pos = max(0px, min(available, tx));
+        flick.content-x = -(pos / available) * root.max-x;
+    }
+
+    function scroll-from-pointer(px: length) {
+        root.scroll-from-thumb(px - root.thumb-w / 2);
+    }
+
+    background: transparent;
+
+    TouchArea {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        // Map plain vertical wheel to horizontal scroll when the strip overflows;
+        // Shift+wheel / horizontal wheel are already handled by Flickable.
+        scroll-event(e) => {
+            if (root.max-x > 0px && e.delta-y != 0px) {
+                flick.content-x = max(-root.max-x, min(0px, flick.content-x + e.delta-y));
+                return accept;
+            }
+            reject
+        }
+
+        flick := Flickable {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            interactive: false;
+            mouse-drag-pan-enabled: false;
+
+            @children
+        }
+    }
+
+    if root.max-x > 0px : Rectangle {
+        x: 0;
+        y: parent.height - root.bar-h;
+        width: parent.width;
+        height: root.bar-h;
+        border-radius: root.bar-h / 2;
+        background: Theme.raised.with-alpha(0.55);
+
+        Rectangle {
+            x: root.thumb-x;
+            width: root.thumb-w;
+            height: parent.height;
+            border-radius: root.bar-h / 2;
+            background: hbar-ta.pressed
+                ? Theme.accent
+                : (hbar-ta.has-hover ? Theme.accent.with-alpha(0.85) : Theme.txt3.with-alpha(0.55));
+        }
+
+        hbar-ta := TouchArea {
+            width: parent.width;
+            height: parent.height;
+            mouse-cursor: pointer;
+            property <bool> dragging: false;
+            property <length> grab-offset: 0px;
+
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                    self.dragging = true;
+                    if (self.mouse-x < root.thumb-x || self.mouse-x > root.thumb-x + root.thumb-w) {
+                        root.scroll-from-pointer(self.mouse-x);
+                        self.grab-offset = root.thumb-w / 2;
+                    } else {
+                        self.grab-offset = self.mouse-x - root.thumb-x;
+                    }
+                }
+                if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                    self.dragging = false;
+                }
+            }
+            moved => {
+                if (self.dragging) {
+                    root.scroll-from-thumb(self.mouse-x - self.grab-offset);
+                }
+            }
+        }
+    }
+}
+
+component GroupButton inherits Rectangle {
+    in property <GroupItem> item;
+    callback selected();
+    callback rename();
+    callback remove();
+    callback context(float, float);
+
+    height: 32px;
+    border-radius: 8px;
+    background: item.active ? Theme.accent-dim : (ta.has-hover ? Theme.raised.with-alpha(0.6) : transparent);
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.selected(); }
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                root.context((self.absolute-position.x + self.mouse-x) / 1px, (self.absolute-position.y + self.mouse-y) / 1px);
+            }
+        }
+    }
+
+    if item.active : Rectangle {
+        x: 0;
+        y: (parent.height - 16px) / 2;
+        width: 2px;
+        height: 16px;
+        border-radius: 1px;
+        background: Theme.accent;
+    }
+
+    HorizontalLayout {
+        x: 10px;
+        width: parent.width - 18px;
+        height: parent.height;
+        spacing: 8px;
+        cross-axis-alignment: center;
+
+        if item.key == "all" : Icon { name: "grid"; size: 14px; tint: item.active ? Theme.accent : Theme.txt3; }
+        if item.key == "fav" : Icon { name: "star"; size: 14px; tint: item.active ? Theme.accent : Theme.txt3; }
+        if item.key == "recent" : Icon { name: "bolt"; size: 14px; tint: item.active ? Theme.accent : Theme.txt3; }
+        if !item.builtin : Icon { name: "folder"; size: 14px; tint: item.active ? Theme.accent : Theme.txt3; }
+
+        Text {
+            text: item.name;
+            font-size: 12px * Theme.text-scale;
+            font-weight: item.active ? 600 : 400;
+            color: item.active ? Theme.accent : Theme.txt2;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        if !item.builtin && ta.has-hover : HorizontalLayout {
+            alignment: start;
+            spacing: 2px;
+            cross-axis-alignment: center;
+
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: 5px;
+                background: rename-ta.has-hover ? Theme.raised : transparent;
+                rename-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.rename(); }
+                }
+                Icon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    name: "pencil";
+                    size: 12px;
+                    stroke-w: 1.2px;
+                    tint: rename-ta.has-hover ? Theme.accent : Theme.txt3;
+                }
+            }
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: 5px;
+                background: del-ta.has-hover ? Theme.raised : transparent;
+                del-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.remove(); }
+                }
+                Icon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    name: "trash";
+                    size: 12px;
+                    stroke-w: 1.2px;
+                    tint: del-ta.has-hover ? Theme.danger : Theme.txt3;
+                }
+            }
+        }
+
+        if item.builtin || !ta.has-hover : Rectangle {
+            height: 18px;
+            width: gcount.width + 12px;
+            border-radius: 9px;
+            background: item.active ? Theme.accent.with-alpha(0.15) : Theme.raised.with-alpha(0.7);
+            gcount := Text {
+                x: 6px;
+                y: (parent.height - self.height) / 2;
+                text: item.count;
+                font-family: "Consolas";
+                font-size: 11px * Theme.text-scale;
+                color: item.active ? Theme.accent : Theme.txt3;
+            }
+        }
+    }
+}
+
+// ── Home page ─────────────────────────────────────────────────────────────
+export component HomePage inherits Rectangle {
+    in-out property <string> search-text: "";
+    in property <[ListRow]> rows;
+    /// Builtin groups (全部连接 / 收藏 / 最近连接).
+    in property <[GroupItem]> groups;
+    /// User-defined groups shown under "独立分组".
+    in property <[GroupItem]> custom-groups;
+    in property <[int]> proto-counts: [0, 0, 0, 0, 0, 0, 0, 0];
+    in property <int> proto-tab: 0;
+    in property <int> sort-mode: 0;
+    in property <bool> list-compact: false;
+    in property <string> current-group-name: "全部连接";
+    in property <int> result-count: 0;
+    in property <int> session-count: 0;
+    in property <bool> has-any: true;
+    in property <[string]> workspaces;
+
+    callback search-edited(string);
+    callback search-focus-changed(bool);
+    callback card-context(int, float, float);
+    callback group-context(string, float, float);
+    callback blank-context(float, float);
+    /// 键盘导航当前焦点连接（↑↓ 选择 / Enter 连接 / F2 编辑 / Delete 删除 / Shift+F10 菜单）。
+    in property <int> focused-id: -1;
+    /// 由 Rust 导航计算的纵向滚动位置（保证焦点卡片进入视口）。
+    in property <float> scroll-y: 0.0;
+    callback clear-search();
+    callback group-selected(string);
+    callback new-group();
+    callback rename-group(string);
+    callback delete-group(string);
+    callback proto-changed(int);
+    callback sort-changed(int);
+    callback density-changed(bool);
+    callback connect(int);
+    callback toggle-fav(int);
+    callback edit-connection(int);
+    callback set-connection-group(int);
+    callback delete-connection(int);
+    callback new-connection();
+    callback open-settings();
+    callback goto-workspace();
+    callback more-action(int);
+    callback load-workspace(string);
+    callback open-local-terminal();
+    callback reset-filters();
+
+    property <bool> more-open: false;
+    property <int> armed-id: -1;
+
+    // card height: toolbar density toggle + global compact setting
+    property <length> card-h: (list-compact ? 52px : (Theme.compact ? 56px : 64px)) * Theme.layout-scale;
+    property <length> topbar-h: 50px * Theme.layout-scale;
+
+    function sort-label(mode: int) -> string {
+        if (mode == 1) { return "按名称"; }
+        if (mode == 2) { return "最近使用"; }
+        return "按协议";
+    }
+
+    background: transparent;
+
+    // ════════════ 左侧分组栏（240px，与原版 w-60 一致） ════════════
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 240px;
+        height: parent.height;
+        background: Theme.panel.with-alpha(0.3);
+
+        Rectangle {
+            x: parent.width - 1px;
+            width: 1px;
+            height: parent.height;
+            background: Theme.line.with-alpha(0.8);
+        }
+
+        // groups list (scrollable; bottom brand card stays fixed)
+        ScrollView {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: max(0px, parent.height - 78px);
+            vertical-scrollbar-policy: as-needed;
+            horizontal-scrollbar-policy: always-off;
+
+            VerticalLayout {
+                alignment: start;
+                width: parent.width;
+                padding-left: 8px;
+                padding-right: 18px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 0px;
+
+            Rectangle {
+                height: 24px;
+                Text {
+                    x: 8px;
+                    y: (parent.height - self.height) / 2;
+                    text: "分组";
+                    font-size: 11px * Theme.text-scale;
+                    font-weight: 600;
+                    letter-spacing: 1.2px;
+                    color: Theme.txt3;
+                }
+            }
+
+            Rectangle { height: 2px; }
+
+            for g in root.groups : GroupButton {
+                item: g;
+                selected => { root.group-selected(g.key); }
+                rename => { root.rename-group(g.name); }
+                remove => { root.delete-group(g.name); }
+                context(x, y) => {
+                    if (!g.builtin) { root.group-context(g.name, x, y); }
+                }
+            }
+
+            Rectangle { height: 16px; }
+
+            // "独立分组" heading + plus button
+            Rectangle {
+                height: 24px;
+                HorizontalLayout {
+                    x: 8px;
+                    width: parent.width - 8px;
+                    height: parent.height;
+                    spacing: 4px;
+                    cross-axis-alignment: center;
+
+                    Text {
+                        text: "独立分组";
+                        horizontal-stretch: 1;
+                        font-size: 11px * Theme.text-scale;
+                        font-weight: 600;
+                        letter-spacing: 1.2px;
+                        color: Theme.txt3;
+                    }
+                    Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 6px;
+                        background: gp-ta.has-hover ? Theme.raised : transparent;
+                        gp-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.new-group(); }
+                        }
+                        Icon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            name: "plus";
+                            size: 12px;
+                            tint: gp-ta.has-hover ? Theme.accent : Theme.txt3;
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 4px; }
+
+            for g in root.custom-groups : GroupButton {
+                item: g;
+                selected => { root.group-selected(g.key); }
+                rename => { root.rename-group(g.name); }
+                remove => { root.delete-group(g.name); }
+                context(x, y) => { root.group-context(g.name, x, y); }
+            }
+
+            Rectangle { height: 8px; }
+
+            // dashed "新建分组" button
+            Rectangle {
+                height: 32px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: ng-ta.has-hover ? Theme.accent.with-alpha(0.6) : Theme.linehi.with-alpha(0.7);
+                background: ng-ta.has-hover ? Theme.accent.with-alpha(0.08) : transparent;
+
+                ng-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.new-group(); }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    x: 10px;
+                    y: 0;
+                    width: parent.width - 20px;
+                    height: parent.height;
+                    cross-axis-alignment: center;
+                    spacing: 6px;
+                    Icon {
+                        name: "folder-plus";
+                        size: 14px;
+                        tint: ng-ta.has-hover ? Theme.accent : Theme.txt3;
+                    }
+                    Text {
+                        text: "新建分组";
+                        font-size: 11px * Theme.text-scale;
+                        color: ng-ta.has-hover ? Theme.accent : Theme.txt3;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+        }
+
+        // bottom brand card
+        Rectangle {
+            y: parent.height - self.height;
+            width: parent.width;
+            height: 78px;
+
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 1px;
+                background: Theme.line.with-alpha(0.6);
+            }
+
+            Rectangle {
+                x: 10px;
+                y: 10px;
+                width: parent.width - 20px;
+                height: 58px;
+                border-radius: 12px;
+                background: Theme.panel.with-alpha(0.6);
+                border-width: 1px;
+                border-color: Theme.line.with-alpha(0.6);
+
+                BrandBadge {
+                    x: 10px;
+                    y: (parent.height - self.height) / 2;
+                    size: 36px;
+                }
+
+                VerticalLayout {
+                    x: 56px;
+                    y: 0;
+                    height: parent.height;
+                    width: parent.width - 62px;
+                    alignment: center;
+                    spacing: 1px;
+
+                    Text {
+                        text: "本地优先 · 凭证加密";
+                        font-size: 11px * Theme.text-scale;
+                        color: Theme.txt3;
+                    }
+                    Text {
+                        text: "保存于本机，不上传";
+                        font-size: 11px * Theme.text-scale;
+                        color: Theme.txt3;
+                    }
+                }
+            }
+        }
+    }
+
+    // ════════════════ right column ════════════════
+    Rectangle {
+        x: 240px;
+        y: 0;
+        width: parent.width - 240px;
+        height: parent.height;
+        background: transparent;
+
+        // ── Top bar ───────────────────────────────────────────────────────
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: root.topbar-h;
+            // 半透明顶栏 + 毛玻璃（原版 bg-panel/80 backdrop-blur）
+            background: Theme.panel.with-alpha(0.8);
+            backdrop-blur: Theme.blur-bar;
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                width: 100%;
+                background: Theme.line.with-alpha(0.8);
+            }
+
+            HorizontalLayout {
+                x: 16px;
+                width: parent.width - 32px;
+                height: parent.height;
+                spacing: 10px;
+                cross-axis-alignment: center;
+
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 8px;
+                    background: @linear-gradient(135deg, Theme.accent-bright 0%, Theme.accent 100%);
+
+                    LogoMark {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 16px;
+                        height: 16px;
+                        tint: Theme.on-accent;
+                    }
+                }
+
+                Text {
+                    text: "连接管理";
+                    font-size: 12px * Theme.text-scale;
+                    color: Theme.txt3;
+                }
+                Text {
+                    text: "/";
+                    font-size: 12px * Theme.text-scale;
+                    color: Theme.txt3.with-alpha(0.5);
+                }
+                Text {
+                    text: root.current-group-name;
+                    font-size: 12px * Theme.text-scale;
+                    font-weight: 600;
+                    color: Theme.txt1;
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                if root.session-count > 0 : Rectangle {
+                    height: 28px;
+                    width: ws-btn.width + 20px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: ws-ta.has-hover ? Theme.accent.with-alpha(0.5) : Theme.line.with-alpha(0.8);
+                    background: ws-ta.has-hover ? Theme.raised : Theme.raised.with-alpha(0.6);
+
+                    ws-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.goto-workspace(); }
+                    }
+
+                    ws-btn := HorizontalLayout {
+                        alignment: start;
+                        width: ws-btn.preferred-width;
+                        x: 10px;
+                        height: parent.height;
+                        spacing: 6px;
+                        cross-axis-alignment: center;
+                        Icon { name: "monitor"; size: 13px; tint: Theme.accent; }
+                        Text {
+                            text: "返回工作区 (" + root.session-count + ")";
+                            font-size: 11px * Theme.text-scale;
+                            font-weight: 600;
+                            color: Theme.txt1;
+                        }
+                    }
+                }
+
+                // settings icon
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 8px;
+                    background: set-ta.has-hover ? Theme.raised : transparent;
+
+                    set-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-settings(); }
+                    }
+                    Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: "settings";
+                        size: 15px;
+                        stroke-w: 1.3px;
+                        tint: set-ta.has-hover ? Theme.txt1 : Theme.txt3;
+                    }
+                }
+            }
+        }
+
+        // ── Content area (clipped) ────────────────────────────────────────
+        content := Rectangle {
+            x: 0;
+            y: root.topbar-h;
+            width: parent.width;
+            height: parent.height - root.topbar-h;
+            clip: true;
+
+            // header: title + pills + subtitle
+            HorizontalLayout {
+                alignment: start;
+                x: 24px;
+                y: 9px;
+                height: 30px;
+                spacing: 10px;
+                cross-axis-alignment: center;
+
+                Text {
+                    text: "连接";
+                    font-size: 20px * Theme.text-scale;
+                    font-weight: 700;
+                    color: Theme.txt1;
+                    letter-spacing: -0.3px;
+                }
+
+                Rectangle {
+                    height: 20px;
+                    width: group-pill.width + 16px;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.line.with-alpha(0.8);
+                    background: Theme.raised.with-alpha(0.7);
+
+                    group-pill := Text {
+                        x: 8px;
+                        y: (parent.height - self.height) / 2;
+                        text: root.current-group-name;
+                        font-size: 11px * Theme.text-scale;
+                        color: Theme.txt2;
+                    }
+                }
+
+                if root.result-count > 0 : Rectangle {
+                    height: 20px;
+                    width: count-pill.width + 16px;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.line.with-alpha(0.8);
+                    background: Theme.raised.with-alpha(0.7);
+
+                    count-pill := Text {
+                        x: 8px;
+                        y: (parent.height - self.height) / 2;
+                        text: root.result-count;
+                        font-family: "Consolas";
+                        font-size: 11px * Theme.text-scale;
+                        color: Theme.txt2;
+                    }
+                }
+            }
+
+            Text {
+                x: 24px;
+                y: 42px;
+                text: "点击行连接 · ↑↓ 选择 · Enter 连接 · F2 编辑 · Delete 删除（二次确认）";
+                font-size: 11px * Theme.text-scale;
+                color: Theme.txt3;
+            }
+
+            // header actions: 更多 / + 新建连接
+            actions-row := HorizontalLayout {
+                alignment: start;
+                width: actions-row.preferred-width;
+                x: content.width - 24px - actions-row.width;
+                y: 14px;
+                height: 32px;
+                spacing: 6px;
+                cross-axis-alignment: center;
+
+                Rectangle {
+                    height: 32px;
+                    width: more-row.width + 20px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: root.more-open
+                        ? Theme.accent.with-alpha(0.5)
+                        : (more-ta.has-hover ? Theme.linehi : Theme.line.with-alpha(0.8));
+                    background: root.more-open
+                        ? Theme.accent-dim
+                        : (more-ta.has-hover ? Theme.raised : Theme.raised.with-alpha(0.4));
+
+                    more-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.more-open = !root.more-open; }
+                    }
+
+                    more-row := HorizontalLayout {
+                        alignment: start;
+                        width: more-row.preferred-width;
+                        x: 10px;
+                        height: parent.height;
+                        spacing: 5px;
+                        cross-axis-alignment: center;
+                        Icon { name: "dots"; size: 14px; tint: root.more-open ? Theme.accent : Theme.txt2; }
+                        Text {
+                            text: "更多";
+                            font-size: 12px * Theme.text-scale;
+                            font-weight: 500;
+                            color: root.more-open ? Theme.accent : Theme.txt2;
+                        }
+                        Icon { name: "chevron-down"; size: 12px; tint: Theme.txt3; }
+                    }
+                }
+
+                Rectangle {
+                    height: 32px;
+                    width: new-row.width + 28px;
+                    border-radius: 8px;
+                    background: new-ta.has-hover ? Theme.accent-bright : Theme.accent;
+                    // 原版主按钮：强调色柔光 + 顶部高光
+                    drop-shadow-blur: 14px;
+                    drop-shadow-color: Theme.accent-glow;
+                    drop-shadow-offset-y: 4px;
+                    drop-shadow-spread: -4px;
+                    inner-shadow-color: #ffffff38;
+                    inner-shadow-offset-y: 1px;
+                    inner-shadow-blur: 0px;
+                    inner-shadow-spread: 0px;
+
+                    new-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.new-connection(); }
+                    }
+
+                    new-row := HorizontalLayout {
+                        alignment: start;
+                        width: new-row.preferred-width;
+                        x: 14px;
+                        height: parent.height;
+                        spacing: 6px;
+                        cross-axis-alignment: center;
+                        Icon { name: "plus"; size: 14px; stroke-w: 1.7px; tint: Theme.on-accent; }
+                        Text {
+                            text: "新建连接";
+                            font-size: 12px * Theme.text-scale;
+                            font-weight: 600;
+                            color: Theme.on-accent;
+                        }
+                    }
+                }
+            }
+
+            // search + sort + density row
+            HorizontalLayout {
+                x: 24px;
+                y: 68px;
+                width: content.width - 48px;
+                height: 32px;
+                spacing: 8px;
+                cross-axis-alignment: center;
+
+                // search input
+                Rectangle {
+                    height: 32px;
+                    horizontal-stretch: 1;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: search-input.has-focus ? Theme.accent.with-alpha(0.6) : Theme.line.with-alpha(0.8);
+                    background: Theme.input.with-alpha(0.7);
+
+                    HorizontalLayout {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        spacing: 8px;
+                        cross-axis-alignment: center;
+
+                        Icon { name: "search"; size: 14px; tint: Theme.txt3; }
+
+                        search-input := TextField {
+                            text <=> root.search-text;
+                            placeholder: "搜索名称 / 地址 / 用户 / 分组";
+                            framed: false;
+                            horizontal-stretch: 1;
+                            height: 28px;
+                            font-size: 12;
+                            edited(t) => { root.search-edited(t); }
+                            focus-changed(f) => { root.search-focus-changed(f); }
+                        }
+
+                        if root.search-text != "" : Rectangle {
+                            width: 20px;
+                            height: 20px;
+                            border-radius: 5px;
+                            background: clr-ta.has-hover ? Theme.raised : transparent;
+                            clr-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.clear-search(); }
+                            }
+                            Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: "close";
+                                size: 12px;
+                                tint: clr-ta.has-hover ? Theme.txt1 : Theme.txt3;
+                            }
+                        }
+                    }
+                }
+
+                // sort select
+                Rectangle {
+                    height: 32px;
+                    width: sort-row.width + 20px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: sort-ta.has-hover ? Theme.linehi : Theme.line.with-alpha(0.8);
+                    background: sort-ta.has-hover ? Theme.raised : Theme.raised.with-alpha(0.4);
+
+                    sort-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.sort-changed(Math.mod(root.sort-mode + 1, 3)); }
+                    }
+
+                    sort-row := HorizontalLayout {
+                        alignment: start;
+                        width: sort-row.preferred-width;
+                        x: 10px;
+                        height: parent.height;
+                        spacing: 6px;
+                        cross-axis-alignment: center;
+                        Icon { name: "arrow-up-down"; size: 13px; tint: Theme.txt3; }
+                        Text {
+                            text: root.sort-label(root.sort-mode);
+                            font-size: 12px * Theme.text-scale;
+                            color: sort-ta.has-hover ? Theme.txt1 : Theme.txt2;
+                        }
+                        Icon { name: "chevron-down"; size: 12px; tint: Theme.txt3; }
+                    }
+                }
+
+                // density segmented
+                Rectangle {
+                    height: 32px;
+                    width: 62px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.line.with-alpha(0.8);
+                    background: Theme.raised.with-alpha(0.4);
+
+                    HorizontalLayout {
+                        alignment: start;
+                        x: 3px;
+                        y: 3px;
+                        width: parent.width - 6px;
+                        height: parent.height - 6px;
+                        spacing: 0px;
+
+                        Rectangle {
+                            width: 28px;
+                            height: 26px;
+                            border-radius: 6px;
+                            background: !root.list-compact ? Theme.accent-dim : (c1.has-hover ? Theme.raised.with-alpha(0.7) : transparent);
+                            c1 := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.density-changed(false); }
+                            }
+                            Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: "rows3";
+                                size: 14px;
+                                tint: !root.list-compact ? Theme.accent : Theme.txt3;
+                            }
+                        }
+                        Rectangle {
+                            width: 28px;
+                            height: 26px;
+                            border-radius: 6px;
+                            background: root.list-compact ? Theme.accent-dim : (c2.has-hover ? Theme.raised.with-alpha(0.7) : transparent);
+                            c2 := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.density-changed(true); }
+                            }
+                            Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: "rows4";
+                                size: 14px;
+                                tint: root.list-compact ? Theme.accent : Theme.txt3;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // protocol tabs (horizontally scrollable at narrow widths / large text)
+            HStrip {
+                x: 24px;
+                y: 108px;
+                width: content.width - 48px;
+                height: 34px;
+                bar-h: 6px;
+
+                proto-row := HorizontalLayout {
+                    alignment: start;
+                    x: 0;
+                    y: 0;
+                    width: proto-row.preferred-width;
+                    height: 28px;
+                    spacing: 2px;
+                    cross-axis-alignment: center;
+
+                    ProtoTab { label: "全部"; icon: "grid"; count: root.proto-counts[0]; active: root.proto-tab == 0; selected => { root.proto-changed(0); } }
+                    ProtoTab { label: "SSH"; icon: "terminal"; count: root.proto-counts[1]; active: root.proto-tab == 1; selected => { root.proto-changed(1); } }
+                    ProtoTab { label: "RDP"; icon: "monitor"; count: root.proto-counts[2]; active: root.proto-tab == 2; selected => { root.proto-changed(2); } }
+                    ProtoTab { label: "VNC"; icon: "eye"; count: root.proto-counts[3]; active: root.proto-tab == 3; selected => { root.proto-changed(3); } }
+                    ProtoTab { label: "Telnet"; icon: "telnet"; count: root.proto-counts[4]; active: root.proto-tab == 4; selected => { root.proto-changed(4); } }
+                    ProtoTab { label: "FTP"; icon: "folder-search"; count: root.proto-counts[5]; active: root.proto-tab == 5; selected => { root.proto-changed(5); } }
+                    ProtoTab { label: "SMB"; icon: "folder-search"; count: root.proto-counts[6]; active: root.proto-tab == 6; selected => { root.proto-changed(6); } }
+                    ProtoTab { label: "串口"; icon: "cable"; count: root.proto-counts[7]; active: root.proto-tab == 7; selected => { root.proto-changed(7); } }
+                }
+            }
+
+            // ── list area ─────────────────────────────────────────────────
+            list-area := Rectangle {
+                x: 24px;
+                y: 148px;
+                width: content.width - 48px;
+                height: content.height - 148px - 32px;
+                background: transparent;
+
+                if root.rows.length > 0 : ScrollView {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    content-y: -root.scroll-y * 1px;
+                    vertical-scrollbar-policy: as-needed;
+                    horizontal-scrollbar-policy: always-off;
+
+                    VerticalLayout {
+                        alignment: start;
+                        width: list-area.width - 6px;
+                        spacing: 8px;
+                        padding-bottom: 12px;
+
+                        for row[i] in root.rows : Rectangle {
+                            height: row.kind == 0 ? (i == 0 ? 22px : 30px) : root.card-h;
+                            background: transparent;
+
+                            if row.kind == 0 : Rectangle {
+                                y: parent.height - 22px;
+                                height: 22px;
+                                width: parent.width;
+                                background: transparent;
+
+                                HorizontalLayout {
+                                    x: 0;
+                                    y: 0;
+                                    height: parent.height;
+                                    spacing: 8px;
+                                    cross-axis-alignment: center;
+
+                                    Rectangle {
+                                        width: 20px;
+                                        height: 20px;
+                                        border-radius: 6px;
+                                        background: Theme.proto-color(row.protocol).with-alpha(0.12);
+                                        Icon {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            name: Theme.proto-icon(row.protocol);
+                                            size: 12px;
+                                            tint: Theme.proto-color(row.protocol);
+                                        }
+                                    }
+                                    Text {
+                                        text: row.name;
+                                        font-size: 12px * Theme.text-scale;
+                                        font-weight: 600;
+                                        color: Theme.txt1;
+                                    }
+                                    Rectangle {
+                                        height: 17px;
+                                        width: sec-count.width + 10px;
+                                        border-radius: 9px;
+                                        background: Theme.raised.with-alpha(0.8);
+                                        sec-count := Text {
+                                            x: 5px;
+                                            y: (parent.height - self.height) / 2;
+                                            text: row.section-count;
+                                            font-family: "Consolas";
+                                            font-size: 11px * Theme.text-scale;
+                                            color: Theme.txt3;
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: 1px;
+                                        horizontal-stretch: 1;
+                                        background: @linear-gradient(90deg, Theme.line 0%, Theme.line.with-alpha(0.0) 100%);
+                                    }
+                                }
+                            }
+
+                            if row.kind == 1 : Rectangle {
+                                width: parent.width;
+                                height: parent.height;
+                                border-radius: 12px;
+                                background: card-ta.has-hover
+                                    ? (Theme.light ? #ffffff : Theme.panel)
+                                    : (Theme.light ? #ffffff : Theme.panel.with-alpha(0.8));
+                                border-width: 1px;
+                                border-color: (card-ta.has-hover || root.focused-id == row.id) ? Theme.accent.with-alpha(0.65) : Theme.line.with-alpha(0.8);
+                                // 原版连接卡片悬停：150ms 背景/描边过渡 + 柔和深阴影
+                                animate background { duration: 150ms; easing: ease-out; }
+                                animate border-color { duration: 150ms; easing: ease-out; }
+                                drop-shadow-blur: card-ta.has-hover ? 28px : 0px;
+                                drop-shadow-color: Theme.card-shadow;
+                                drop-shadow-offset-y: card-ta.has-hover ? 10px : 0px;
+                                drop-shadow-spread: card-ta.has-hover ? -8px : 0px;
+
+                                // whole-card click target (sits behind the action buttons)
+                                card-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.connect(row.id); }
+                                    pointer-event(e) => {
+                                        if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                                            root.card-context(row.id, (self.absolute-position.x + self.mouse-x) / 1px, (self.absolute-position.y + self.mouse-y) / 1px);
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    x: 16px;
+                                    width: parent.width - 28px;
+                                    height: parent.height;
+                                    spacing: 12px;
+                                    cross-axis-alignment: center;
+
+                                    // protocol icon tile (36×36)
+                                    Rectangle {
+                                        width: 36px;
+                                        height: 36px;
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: #ffffff0a;
+                                        background: Theme.proto-color(row.protocol).with-alpha(0.12);
+
+                                        Icon {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            name: Theme.proto-icon(row.protocol);
+                                            size: 18px;
+                                            tint: Theme.proto-color(row.protocol);
+                                        }
+                                    }
+
+                                    // name + meta
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 3px;
+
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
+
+                                            Text {
+                                                text: row.name;
+                                                font-size: 14px * Theme.text-scale;
+                                                font-weight: 600;
+                                                color: Theme.txt1;
+                                            }
+
+                                            if row.os == "linux" : Icon { name: "os-linux"; size: 14px; }
+                                            if row.os == "windows" : Icon { name: "os-windows"; size: 13px; }
+                                            if row.os == "local" : Icon { name: "os-local"; size: 13px; }
+                                            if row.os == "mac" : Icon { name: "os-mac"; size: 13px; tint: Theme.txt2; }
+
+                                            if row.privacy : Rectangle {
+                                                height: 18px;
+                                                width: priv-row.width + 10px;
+                                                border-radius: 5px;
+                                                border-width: 1px;
+                                                border-color: Theme.accent.with-alpha(0.45);
+                                                background: Theme.accent-dim;
+                                                priv-row := HorizontalLayout {
+                                                    alignment: start;
+                                                    width: priv-row.preferred-width;
+                                                    x: 5px;
+                                                    height: parent.height;
+                                                    spacing: 3px;
+                                                    cross-axis-alignment: center;
+                                                    Icon { name: "shield"; size: 10px; stroke-w: 1.3px; tint: Theme.accent; }
+                                                    Text {
+                                                        text: "隐私";
+                                                        font-size: 10.5px * Theme.text-scale;
+                                                        font-weight: 600;
+                                                        color: Theme.accent;
+                                                    }
+                                                }
+                                            }
+
+                                            if row.domain != "" : Rectangle {
+                                                height: 18px;
+                                                width: dom-text.width + 10px;
+                                                border-radius: 5px;
+                                                border-width: 1px;
+                                                border-color: Theme.line.with-alpha(0.7);
+                                                background: transparent;
+                                                dom-text := Text {
+                                                    x: 5px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    text: row.domain;
+                                                    font-family: "Consolas";
+                                                    font-size: 11px * Theme.text-scale;
+                                                    color: Theme.txt3;
+                                                }
+                                            }
+
+                                            if row.group != "" : Rectangle {
+                                                height: 18px;
+                                                width: grp-row.width + 12px;
+                                                border-radius: 5px;
+                                                border-width: 1px;
+                                                border-color: Theme.line.with-alpha(0.7);
+                                                background: Theme.light ? Theme.bg : Theme.raised.with-alpha(0.8);
+                                                grp-row := HorizontalLayout {
+                                                    alignment: start;
+                                                    width: grp-row.preferred-width;
+                                                    x: 6px;
+                                                    height: parent.height;
+                                                    spacing: 4px;
+                                                    cross-axis-alignment: center;
+                                                    Icon { name: "folder"; size: 10px; stroke-w: 1.2px; tint: Theme.txt2; }
+                                                    Text {
+                                                        text: row.group;
+                                                        font-size: 11px * Theme.text-scale;
+                                                        color: Theme.txt2;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
+
+                                            Text {
+                                                text: row.address;
+                                                font-family: "Consolas";
+                                                font-size: 11px * Theme.text-scale;
+                                                color: Theme.txt3;
+                                            }
+                                            Icon { name: "dot"; size: 8px; tint: Theme.txt3.with-alpha(0.6); }
+                                            Text {
+                                                text: row.username;
+                                                font-size: 11px * Theme.text-scale;
+                                                color: Theme.txt3;
+                                            }
+                                            Icon { name: "dot"; size: 8px; tint: Theme.txt3.with-alpha(0.6); }
+                                            Text {
+                                                text: row.auth;
+                                                font-size: 11px * Theme.text-scale;
+                                                color: Theme.txt3;
+                                            }
+                                        }
+                                    }
+
+                                    // hover-only edit / group / delete actions
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        spacing: 2px;
+                                        cross-axis-alignment: center;
+                                        opacity: card-ta.has-hover ? 1 : 0;
+
+                                        Rectangle {
+                                            width: 28px;
+                                            height: 28px;
+                                            border-radius: 7px;
+                                            background: edit-ta.has-hover ? Theme.raised : transparent;
+                                            edit-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.edit-connection(row.id); }
+                                            }
+                                            Icon {
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                name: "pencil";
+                                                size: 14px;
+                                                tint: edit-ta.has-hover ? Theme.accent : Theme.txt3;
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 28px;
+                                            height: 28px;
+                                            border-radius: 7px;
+                                            background: grp-ta.has-hover ? Theme.raised : transparent;
+                                            grp-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.set-connection-group(row.id); }
+                                            }
+                                            Icon {
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                name: "folder-plus";
+                                                size: 14px;
+                                                tint: grp-ta.has-hover ? Theme.accent : Theme.txt3;
+                                            }
+                                        }
+                                        if root.armed-id != row.id : Rectangle {
+                                            width: 28px;
+                                            height: 28px;
+                                            border-radius: 7px;
+                                            background: del-ta.has-hover ? Theme.raised : transparent;
+                                            del-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.armed-id = row.id; }
+                                            }
+                                            Icon {
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                name: "trash";
+                                                size: 14px;
+                                                tint: del-ta.has-hover ? Theme.danger : Theme.txt3;
+                                            }
+                                        }
+                                    }
+
+                                    if root.armed-id == row.id : Rectangle {
+                                        height: 28px;
+                                        width: armed-text.width + 16px;
+                                        border-radius: 7px;
+                                        background: armed-ta.has-hover ? Theme.danger.with-alpha(0.25) : Theme.danger.with-alpha(0.15);
+                                        border-width: 1px;
+                                        border-color: Theme.danger.with-alpha(0.3);
+
+                                        armed-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.armed-id = -1; root.delete-connection(row.id); }
+                                        }
+                                        armed-text := Text {
+                                            x: 8px;
+                                            y: (parent.height - self.height) / 2;
+                                            text: "确认删除";
+                                            font-size: 11px * Theme.text-scale;
+                                            font-weight: 600;
+                                            color: Theme.danger;
+                                        }
+                                    }
+
+                                    // favorite star
+                                    Rectangle {
+                                        width: 28px;
+                                        height: 28px;
+                                        border-radius: 7px;
+                                        background: star-ta.has-hover ? Theme.raised : transparent;
+                                        star-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.toggle-fav(row.id); }
+                                        }
+                                        Icon {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            name: "star";
+                                            filled: row.fav;
+                                            size: 16px;
+                                            tint: row.fav ? Theme.warn : (star-ta.has-hover ? Theme.txt2 : Theme.txt3);
+                                        }
+                                    }
+
+                                    // connect button
+                                    Rectangle {
+                                        height: 32px;
+                                        width: conn-row.width + 24px;
+                                        border-radius: 8px;
+                                        background: conn-ta.has-hover ? Theme.accent-bright : Theme.accent;
+                                        // 原版连接按钮：强调色柔光 + 顶部高光
+                                        drop-shadow-blur: 14px;
+                                        drop-shadow-color: Theme.accent-glow;
+                                        drop-shadow-offset-y: 4px;
+                                        drop-shadow-spread: -4px;
+                                        inner-shadow-color: #ffffff38;
+                                        inner-shadow-offset-y: 1px;
+                                        inner-shadow-blur: 0px;
+                                        inner-shadow-spread: 0px;
+
+                                        conn-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.connect(row.id); }
+                                        }
+                                        conn-row := HorizontalLayout {
+                                            alignment: start;
+                                            width: conn-row.preferred-width;
+                                            x: 12px;
+                                            height: parent.height;
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
+                                            Icon { name: "connect"; size: 14px; stroke-w: 1.5px; tint: Theme.on-accent; }
+                                            Text {
+                                                text: "连接";
+                                                font-size: 12px * Theme.text-scale;
+                                                font-weight: 600;
+                                                color: Theme.on-accent;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // empty state
+                if root.rows.length == 0 : Rectangle {
+                    x: 0;
+                    y: 4px;
+                    width: parent.width;
+                    height: 256px;
+                    border-radius: 16px;
+                    border-width: 1px;
+                    border-color: Theme.linehi.with-alpha(0.6);
+                    background: Theme.panel.with-alpha(0.4);
+                    clip: true;
+
+                    // 空白处右键菜单（新建连接 / 导入连接… / 刷新）
+                    TouchArea {
+                        pointer-event(e) => {
+                            if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                                root.blank-context((self.absolute-position.x + self.mouse-x) / 1px, (self.absolute-position.y + self.mouse-y) / 1px);
+                            }
+                        }
+                    }
+
+                    // 顶部柔光：对应原版空状态面板顶部的强调色模糊光晕
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: -128px;
+                        width: 288px;
+                        height: 288px;
+                        background: @radial-gradient(circle, Theme.accent.with-alpha(0.10) 0%, Theme.accent.with-alpha(0.0) 70%);
+                    }
+
+                    VerticalLayout {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        alignment: center;
+                        cross-axis-alignment: center;
+                        spacing: 4px;
+
+                        // 欢迎吉祥物：原版 Mascot state="welcome" size=96
+                        Mascot {
+                            state: "welcome";
+                            size: 96px;
+                        }
+                        Rectangle { height: 4px; }
+                        Text {
+                            text: root.has-any ? "没有匹配的连接" : "还没有连接";
+                            font-size: 14px * Theme.text-scale;
+                            font-weight: 600;
+                            color: Theme.txt1;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: root.has-any ? "调整搜索关键词，或切换分组 / 协议筛选" : "新建一个连接，或直接打开本地终端开始操作";
+                            font-size: 12px * Theme.text-scale;
+                            color: Theme.txt3;
+                            horizontal-alignment: center;
+                        }
+                        Rectangle { height: 14px; }
+                        HorizontalLayout {
+                            alignment: center;
+                            cross-axis-alignment: center;
+                            spacing: 8px;
+                            Rectangle {
+                                height: 32px;
+                                width: e1.width + 24px;
+                                border-radius: 8px;
+                                background: e1-ta.has-hover ? Theme.accent-bright : Theme.accent;
+                                drop-shadow-blur: 14px;
+                                drop-shadow-color: Theme.accent-glow;
+                                drop-shadow-offset-y: 4px;
+                                drop-shadow-spread: -4px;
+                                inner-shadow-color: #ffffff38;
+                                inner-shadow-offset-y: 1px;
+                                inner-shadow-blur: 0px;
+                                inner-shadow-spread: 0px;
+                                e1-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.new-connection(); }
+                                }
+                                e1 := HorizontalLayout {
+                                    alignment: start;
+                                    width: e1.preferred-width;
+                                    x: 12px;
+                                    height: parent.height;
+                                    spacing: 6px;
+                                    cross-axis-alignment: center;
+                                    Icon { name: "plus"; size: 14px; tint: Theme.on-accent; }
+                                    Text { text: "新建连接"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.on-accent; }
+                                }
+                            }
+                            Rectangle {
+                                height: 32px;
+                                width: e2.width + 24px;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: e2-ta.has-hover ? Theme.linehi : Theme.line.with-alpha(0.8);
+                                background: e2-ta.has-hover ? Theme.raised : Theme.raised.with-alpha(0.4);
+                                e2-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        if (root.has-any) { root.reset-filters(); }
+                                        else { root.open-local-terminal(); }
+                                    }
+                                }
+                                e2 := HorizontalLayout {
+                                    alignment: start;
+                                    width: e2.preferred-width;
+                                    x: 12px;
+                                    height: parent.height;
+                                    spacing: 6px;
+                                    cross-axis-alignment: center;
+                                    Icon {
+                                        name: root.has-any ? "refresh" : "folder";
+                                        size: 14px;
+                                        tint: Theme.txt2;
+                                    }
+                                    Text {
+                                        text: root.has-any ? "清除筛选" : "本地终端";
+                                        font-size: 12px * Theme.text-scale;
+                                        font-weight: 500;
+                                        color: Theme.txt2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // "更多" dropdown (declared last so it floats over the list)
+            if root.more-open : Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                background: transparent;
+
+                TouchArea {
+                    clicked => { root.more-open = false; }
+                }
+            }
+            if root.more-open : Rectangle {
+                x: content.width - 24px - 256px;
+                y: 52px;
+                width: 256px;
+                height: drop-col.preferred-height + 16px;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.linehi.with-alpha(0.7);
+                // 液态玻璃下拉菜单：半透明面板 + 毛玻璃 + 顶边高光 + 深度投影
+                background: Theme.panel.with-alpha(0.95);
+                backdrop-blur: Theme.blur-panel;
+                inner-shadow-color: Theme.glass-highlight;
+                inner-shadow-offset-y: 1px;
+                inner-shadow-blur: 0px;
+                inner-shadow-spread: 0px;
+                drop-shadow-blur: 36px;
+                drop-shadow-color: Theme.dialog-shadow;
+                drop-shadow-offset-y: 12px;
+
+                drop-col := VerticalLayout {
+                    alignment: start;
+                    x: 8px;
+                    y: 8px;
+                    width: parent.width - 16px;
+                    height: drop-col.preferred-height;
+                    spacing: 2px;
+
+                    Rectangle {
+                        height: 32px;
+                        border-radius: 8px;
+                        background: m1-ta.has-hover ? Theme.raised : transparent;
+                        m1-ta := TouchArea { mouse-cursor: pointer; clicked => { root.more-open = false; root.more-action(0); } }
+                        HorizontalLayout {
+                            alignment: start;
+                            x: 8px;
+                            height: parent.height;
+                            spacing: 8px;
+                            cross-axis-alignment: center;
+                            Icon { name: "download"; size: 14px; tint: Theme.txt2; }
+                            Text { text: "导出连接（JSON）"; font-size: 12px * Theme.text-scale; color: Theme.txt2; }
+                        }
+                    }
+                    Rectangle {
+                        height: 32px;
+                        border-radius: 8px;
+                        background: m2-ta.has-hover ? Theme.raised : transparent;
+                        m2-ta := TouchArea { mouse-cursor: pointer; clicked => { root.more-open = false; root.more-action(1); } }
+                        HorizontalLayout {
+                            alignment: start;
+                            x: 8px;
+                            height: parent.height;
+                            spacing: 8px;
+                            cross-axis-alignment: center;
+                            Icon { name: "upload"; size: 14px; tint: Theme.txt2; }
+                            Text { text: "导入连接…"; font-size: 12px * Theme.text-scale; color: Theme.txt2; }
+                        }
+                    }
+                    Rectangle {
+                        height: 9px;
+                        HorizontalLayout {
+                            height: 9px;
+                            padding-top: 4px;
+                            padding-bottom: 4px;
+                            Rectangle { height: 1px; horizontal-stretch: 1; background: Theme.line.with-alpha(0.7); }
+                        }
+                    }
+                    Rectangle {
+                        height: 22px;
+                        HorizontalLayout {
+                            alignment: start;
+                            height: parent.height;
+                            padding-left: 8px;
+                            cross-axis-alignment: center;
+                            Text {
+                                text: "工作区";
+                                font-size: 11px * Theme.text-scale;
+                                font-weight: 600;
+                                letter-spacing: 1px;
+                                color: Theme.txt3;
+                            }
+                        }
+                    }
+                    Rectangle {
+                        height: 32px;
+                        border-radius: 8px;
+                        background: m3-ta.has-hover ? Theme.raised : transparent;
+                        m3-ta := TouchArea { mouse-cursor: pointer; clicked => { root.more-open = false; root.more-action(2); } }
+                        HorizontalLayout {
+                            alignment: start;
+                            x: 8px;
+                            height: parent.height;
+                            spacing: 8px;
+                            cross-axis-alignment: center;
+                            Icon { name: "clock"; size: 14px; tint: Theme.txt2; }
+                            Text { text: "保存当前布局…"; font-size: 12px * Theme.text-scale; color: Theme.txt2; }
+                        }
+                    }
+                    if root.workspaces.length == 0 : Rectangle {
+                        height: 22px;
+                        HorizontalLayout {
+                            alignment: start;
+                            height: parent.height;
+                            padding-left: 8px;
+                            cross-axis-alignment: center;
+                            Text {
+                                text: "暂无已保存工作区";
+                                font-size: 11px * Theme.text-scale;
+                                color: Theme.txt3;
+                            }
+                        }
+                    }
+                    for ws in root.workspaces : Rectangle {
+                        height: 30px;
+                        border-radius: 7px;
+                        background: ws-item-ta.has-hover ? Theme.raised : transparent;
+                        ws-item-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.more-open = false; root.load-workspace(ws); }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            x: 8px;
+                            height: parent.height;
+                            spacing: 8px;
+                            cross-axis-alignment: center;
+                            Icon { name: "folder"; size: 13px; tint: Theme.txt2; }
+                            Text {
+                                text: ws;
+                                font-size: 12px * Theme.text-scale;
+                                color: ws-item-ta.has-hover ? Theme.accent : Theme.txt2;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // footer status bar (32px) of the home page
+            Rectangle {
+                y: content.height - 32px;
+                height: 32px;
+                width: parent.width;
+                background: transparent;
+
+                Rectangle {
+                    y: 0;
+                    height: 1px;
+                    width: parent.width;
+                    background: Theme.line.with-alpha(0.6);
+                }
+
+                HorizontalLayout {
+                    x: 24px;
+                    y: 0;
+                    width: parent.width - 48px;
+                    height: parent.height;
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+
+                    Icon { name: "shield"; size: 12px; tint: Theme.accent.with-alpha(0.7); }
+                    Text {
+                        text: "本地优先 · 主口令保险库（vault.key 按需解密）";
+                        font-size: 11px * Theme.text-scale;
+                        color: Theme.txt3;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: "连接会进入终端工作区";
+                        font-size: 11px * Theme.text-scale;
+                        color: Theme.txt3;
+                    }
+                }
+            }
+        }
+    }
+}

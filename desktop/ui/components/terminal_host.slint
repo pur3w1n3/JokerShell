@@ -1,0 +1,763 @@
+import { Theme } from "../theme.slint";
+import { TermLine } from "../types.slint";
+import { Icon } from "icon.slint";
+import { TerminalView, SearchHighlight } from "terminal_view.slint";
+
+component SearchIconButton inherits Rectangle {
+    in property <string> icon-name;
+    in property <color> tint: Theme.txt2;
+    callback clicked();
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    background: touch.pressed ? Theme.accent-dim : (touch.has-hover ? Theme.raised : transparent);
+
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: root.icon-name;
+        size: 11px;
+        stroke-w: 1.35px;
+        tint: touch.has-hover ? Theme.accent : root.tint;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PaneIconButton inherits Rectangle {
+    in property <string> icon-name;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    in property <color> base-tint: Theme.term-fg;
+    callback clicked();
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    opacity: root.enabled ? 1.0 : 0.35;
+    background: touch.pressed ? Theme.raised : (touch.has-hover && root.enabled ? Theme.raised : transparent);
+
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: root.icon-name;
+        size: 12px;
+        stroke-w: 1.3px;
+        tint: touch.has-hover && root.enabled
+            ? (root.danger ? Theme.danger : Theme.accent)
+            : root.base-tint.with-alpha(0.55);
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// Compact terminal search bar overlay (search text / count / prev / next / close).
+component TermSearchBar inherits Rectangle {
+    in-out property <string> text;
+    in property <string> result: "";
+    in property <color> term-bg: #0a0e13;
+    in property <color> term-fg: #d8e2ec;
+    in property <bool> open: false;
+    in property <int> focus-request: 0;
+
+    callback edited(string);
+    callback next();
+    callback prev();
+    callback close();
+
+    width: 292px;
+    height: 30px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.linehi.with-alpha(0.85);
+    // 玻璃搜索条：半透明面板 + 毛玻璃 + 顶边高光 + 柔和投影
+    background: Theme.panel.with-alpha(0.93);
+    backdrop-blur: Theme.blur-panel;
+    inner-shadow-color: Theme.glass-highlight;
+    inner-shadow-offset-y: 1px;
+    inner-shadow-blur: 0px;
+    inner-shadow-spread: 0px;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: Theme.dialog-shadow;
+    drop-shadow-offset-y: 6px;
+
+    changed open => {
+        if (self.open) {
+            search-input.focus();
+        }
+    }
+    changed focus-request => {
+        if (self.open) {
+            search-input.focus();
+        }
+    }
+
+    HorizontalLayout {
+        x: 7px;
+        y: 0;
+        width: parent.width - 14px;
+        height: parent.height;
+        spacing: 4px;
+        cross-axis-alignment: center;
+
+        Icon {
+            name: "search";
+            size: 12px;
+            stroke-w: 1.35px;
+            tint: Theme.accent;
+        }
+
+        Rectangle {
+            width: 132px;
+            height: 22px;
+            border-radius: 5px;
+            border-width: 1px;
+            border-color: search-input.has-focus
+                ? Theme.accent.with-alpha(0.55)
+                : Theme.line.with-alpha(0.75);
+            background: Theme.input.with-alpha(0.9);
+
+            if root.text == "" : Text {
+                x: 6px;
+                y: 0;
+                width: parent.width - 12px;
+                height: parent.height;
+                text: "搜索终端…";
+                font-family: Theme.ui-font-family;
+                font-size: 10px * Theme.text-scale;
+                color: root.term-fg.with-alpha(0.42);
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            search-input := TextInput {
+                x: 6px;
+                y: 0;
+                width: parent.width - 12px;
+                height: parent.height;
+                text <=> root.text;
+                color: root.term-fg;
+                font-family: Theme.ui-font-family;
+                font-size: 11px * Theme.text-scale;
+                vertical-alignment: center;
+                single-line: true;
+                selection-background-color: Theme.accent.with-alpha(0.32);
+                edited => { root.edited(search-input.text); }
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        root.close();
+                        return accept;
+                    }
+                    if (event.text == Key.Return) {
+                        if (event.modifiers.shift) {
+                            root.prev();
+                        } else {
+                            root.next();
+                        }
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+        }
+
+        Text {
+            text: root.result;
+            width: 64px;
+            height: parent.height;
+            color: Theme.txt2;
+            font-family: "Consolas";
+            font-size: 10px * Theme.text-scale;
+            vertical-alignment: center;
+            horizontal-alignment: left;
+            overflow: elide;
+        }
+
+        SearchIconButton { icon-name: "chevron-up"; clicked => { root.prev(); } }
+        SearchIconButton { icon-name: "chevron-down"; clicked => { root.next(); } }
+        SearchIconButton { icon-name: "close"; clicked => { root.close(); } }
+    }
+}
+
+/// Terminal host: 28px inner title strip + real slint-term TerminalView body.
+/// Graphics sessions keep a placeholder branch for jsh-frame-view.
+export component TerminalHost inherits Rectangle {
+    in property <string> session-name;
+    in property <string> protocol;
+    in property <string> user-host;
+    in property <[TermLine]> lines;
+    in property <string> prompt;
+    in property <color> prompt-color: Theme.accent;
+    in property <color> term-bg: Theme.term-bg;
+    in property <color> term-fg: Theme.term-fg;
+    in property <color> term-cursor: Theme.term-cursor;
+    in property <float> font-size: 13;
+    in property <float> line-height: 1.25;
+    in property <string> font-family: "Cascadia Code";
+    in property <string> cursor-style: "block";
+    in property <bool> graphics: false;
+    /// Show the placeholder prompt + block cursor (placeholder states only).
+    in property <bool> show-cursor: true;
+
+    // Real slint-term TerminalView props.
+    in property <bool> term-ready: false;
+    in property <[image]> term-rows;
+    in property <length> term-cell-width: 8px;
+    in property <length> term-cell-height: 18px;
+    in property <int> history-lines: 0;
+    in property <int> history-offset: 0;
+    in property <string> term-preedit: "";
+    in property <int> cursor-col: 0;
+    in property <int> cursor-row: 0;
+    in property <[SearchHighlight]> search-highlights;
+
+    // Search bar state.
+    in property <bool> search-open: false;
+    in-out property <string> search-text;
+    in property <string> search-result: "";
+    in property <int> search-focus-request: 0;
+    in property <int> focus-request: 0;
+
+    // Split pane chrome / title strip state.
+    in property <bool> split-mode: false;
+    in property <bool> pane-active: true;
+    /// 0 = connecting, 1 = ready, 2 = failed, 3 = disconnected.
+    in property <int> pane-state: 1;
+    in property <bool> pane-closable: false;
+    in property <bool> pane-splittable: false;
+    in property <bool> pane-detachable: false;
+    in property <bool> can-split: true;
+    in property <bool> can-detach: true;
+    callback pane-focus-requested();
+    callback pane-close-requested();
+    callback pane-split-requested(int);
+    callback pane-detach-requested();
+
+    // Native RDP/VNC graphics surface (jsh-frame-view FrameSurface → Slint Image).
+    in property <image> gfx-image;
+    in property <bool> gfx-has-frame: false;
+    in property <int> gfx-fb-width: 0;
+    in property <int> gfx-fb-height: 0;
+    in property <string> gfx-status: "";
+    in property <int> gfx-focus-request: 0;
+    in property <int> gfx-unfocus-request: 0;
+    in property <int> gfx-files-count: 0;
+
+    callback gfx-sync-clipboard();
+    callback gfx-drag-out-files();
+    callback term-pointer(float, float, PointerEvent);
+    callback term-motion(float, float);
+    callback term-wheel(float, float, float, KeyboardModifiers);
+    callback term-scroll-to(float);
+    callback term-focus-changed(bool);
+    callback term-geometry(length, length, length, length);
+    callback gfx-pointer(float, float, int, int);
+    callback gfx-motion(float, float);
+    callback gfx-wheel(float, float, float);
+    callback gfx-pointer-leave();
+    callback gfx-key(string, bool, bool, bool, bool, bool, bool);
+    callback gfx-focus-changed(bool);
+    callback gfx-geometry(length, length, length, length);
+    callback search-changed(string);
+    callback search-next();
+    callback search-prev();
+    callback search-close();
+
+    border-radius: 10px;
+    border-width: root.split-mode && root.pane-active ? 2px : 1px;
+    border-color: root.split-mode && root.pane-active
+        ? Theme.accent.with-alpha(0.9)
+        : Theme.line.with-alpha(0.8);
+    background: root.term-bg;
+    clip: true;
+
+    pure function pane-state-label() -> string {
+        if (root.pane-state == 0) { return "连接中"; }
+        if (root.pane-state == 1) { return "已连接"; }
+        if (root.pane-state == 2) { return "连接失败"; }
+        return "已断开";
+    }
+
+    pure function pane-state-color() -> color {
+        if (root.pane-state == 0) { return Theme.warn; }
+        if (root.pane-state == 1) { return Theme.ok; }
+        return Theme.danger;
+    }
+
+    function notify-geometry() {
+        if (root.term-ready && !root.graphics) {
+            root.term-geometry(
+                term-view.width,
+                term-view.height,
+                term-view.absolute-position.x,
+                term-view.absolute-position.y
+            );
+        }
+    }
+
+    function focus-terminal() {
+        if (root.term-ready && !root.graphics) {
+            term-view.focus();
+        }
+    }
+
+    function notify-gfx-geometry() {
+        if (root.graphics && body.width > 0px && body.height > 0px) {
+            root.gfx-geometry(
+                body.width,
+                body.height,
+                body.absolute-position.x,
+                body.absolute-position.y
+            );
+        }
+    }
+
+    pure function pointer-kind-code(kind: PointerEventKind) -> int {
+        if (kind == PointerEventKind.down) { return 0; }
+        if (kind == PointerEventKind.up) { return 1; }
+        if (kind == PointerEventKind.move) { return 2; }
+        return 3;
+    }
+
+    pure function pointer-button-code(button: PointerEventButton) -> int {
+        if (button == PointerEventButton.left) { return 0; }
+        if (button == PointerEventButton.middle) { return 1; }
+        if (button == PointerEventButton.right) { return 2; }
+        if (button == PointerEventButton.back) { return 3; }
+        if (button == PointerEventButton.forward) { return 4; }
+        return 5;
+    }
+
+    changed width => { root.notify-geometry(); root.notify-gfx-geometry(); }
+    changed height => { root.notify-geometry(); root.notify-gfx-geometry(); }
+    changed absolute-position => { root.notify-geometry(); root.notify-gfx-geometry(); }
+    changed graphics => {
+        root.notify-geometry();
+        root.notify-gfx-geometry();
+        if (root.graphics) {
+            root.gfx-focus-changed(false);
+        }
+    }
+    changed term-ready => {
+        root.notify-geometry();
+        if (root.term-ready && !root.search-open) {
+            root.focus-terminal();
+        }
+    }
+    changed focus-request => {
+        if (!root.search-open) {
+            root.focus-terminal();
+        }
+    }
+
+    // inner pane strip ("SSH - prod-web-01" + layout icons)
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 28px;
+        background: root.term-bg.with-alpha(0.35);
+
+        Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            width: 100%;
+            background: root.term-fg.with-alpha(0.06);
+        }
+
+        // Clicking the title strip focuses this pane (and switches active pane).
+        TouchArea {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            mouse-cursor: pointer;
+            clicked => { root.pane-focus-requested(); }
+        }
+
+        HorizontalLayout {
+            x: 12px;
+            width: parent.width - 24px;
+            height: parent.height;
+            spacing: 6px;
+            cross-axis-alignment: center;
+
+            Text {
+                text: root.protocol + " - " + root.session-name;
+                font-family: "Consolas";
+                font-size: 11px * Theme.text-scale;
+                font-weight: 600;
+                color: root.term-fg.with-alpha(0.78);
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            if !root.split-mode : Icon {
+                name: "chevron-down";
+                size: 11px;
+                stroke-w: 1.2px;
+                tint: root.term-fg.with-alpha(0.5);
+            }
+            if root.split-mode || root.pane-state != 1 : Rectangle {
+                height: 18px;
+                width: pane-state-txt.width + 14px;
+                border-radius: 5px;
+                background: root.pane-state-color().with-alpha(0.14);
+                pane-state-txt := Text {
+                    x: 7px;
+                    y: (parent.height - self.height) / 2;
+                    text: root.pane-state-label();
+                    font-size: 9.5px * Theme.text-scale;
+                    font-weight: 600;
+                    color: root.pane-state-color();
+                }
+            }
+
+            if root.pane-splittable : PaneIconButton {
+                icon-name: "columns";
+                enabled: root.can-split;
+                clicked => { root.pane-split-requested(0); }
+            }
+            if root.pane-splittable : PaneIconButton {
+                icon-name: "rows";
+                enabled: root.can-split;
+                clicked => { root.pane-split-requested(1); }
+            }
+            if root.pane-detachable : PaneIconButton {
+                icon-name: "expand";
+                enabled: root.can-detach;
+                clicked => { root.pane-detach-requested(); }
+            }
+            if root.pane-closable : PaneIconButton {
+                icon-name: "close";
+                danger: true;
+                clicked => { root.pane-close-requested(); }
+            }
+        }
+    }
+
+    // terminal body
+    body := Rectangle {
+        x: 0;
+        y: 28px;
+        width: parent.width;
+        height: parent.height - 28px;
+        background: transparent;
+        clip: true;
+
+        // Real slint-term terminal view (active session only; background sessions are
+        // detached by Rust and release their row images).
+        term-view := TerminalView {
+            visible: root.term-ready && !root.graphics;
+            x: 8px;
+            y: 6px;
+            width: max(1px, parent.width - 16px);
+            height: max(1px, parent.height - 12px);
+            rows: root.term-rows;
+            cell-width: root.term-cell-width;
+            cell-height: root.term-cell-height;
+            history-lines: root.history-lines;
+            history-offset: root.history-offset;
+            preedit: root.term-preedit;
+            cursor-col: root.cursor-col;
+            cursor-row: root.cursor-row;
+            font-size: root.font-size * 1px;
+            text-color: root.term-fg;
+            search-highlights: root.search-highlights;
+            pointer(x, y, e) => { root.term-pointer(x, y, e); }
+            motion(x, y) => { root.term-motion(x, y); }
+            wheel(x, y, dx, m) => { root.term-wheel(x, y, dx, m); }
+            scroll-to(f) => { root.term-scroll-to(f); }
+            focus-changed(f) => { root.term-focus-changed(f); }
+        }
+
+        // Placeholder body for connecting / failed / disconnected states.
+        if !root.graphics && !root.term-ready : VerticalLayout {
+            alignment: start;
+            x: 14px;
+            y: 10px;
+            width: parent.width - 28px;
+            spacing: Math.max(0px, (root.line-height - 1.25) * root.font-size * 1px);
+
+            for line in root.lines : Text {
+                text: line.text;
+                color: line.color;
+                font-family: root.font-family;
+                font-size: root.font-size * 1px;
+                font-weight: line.bold ? 600 : 400;
+                overflow: elide;
+            }
+
+            if root.show-cursor : HorizontalLayout {
+                alignment: start;
+                spacing: 6px;
+                cross-axis-alignment: center;
+
+                Text {
+                    text: root.prompt;
+                    color: root.prompt-color;
+                    font-family: root.font-family;
+                    font-size: root.font-size * 1px;
+                    font-weight: 600;
+                }
+
+                Rectangle {
+                    width: root.cursor-style == "bar" ? 2px : root.font-size * 0.62px;
+                    height: root.font-size * 1.4px;
+                    background: transparent;
+
+                    Rectangle {
+                        x: 0;
+                        y: root.cursor-style == "underline"
+                            ? parent.height - 2px
+                            : (parent.height - self.height) / 2 + 1px;
+                        width: parent.width;
+                        height: root.cursor-style == "underline" ? 2px : root.font-size * 1.18px;
+                        background: root.term-cursor;
+                    }
+                }
+            }
+        }
+
+        // Native graphics sessions (RDP / VNC): jsh-frame-view CPU composite → Slint Image.
+        if root.graphics : Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            background: #000000;
+            clip: true;
+
+            property <int> focus-req: root.gfx-focus-request;
+            property <int> unfocus-req: root.gfx-unfocus-request;
+            changed focus-req => {
+                if (!root.search-open) {
+                    gfx-keys.focus();
+                }
+            }
+            changed unfocus-req => {
+                gfx-keys.clear-focus();
+            }
+
+            if root.gfx-has-frame : Image {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                source: root.gfx-image;
+                image-fit: contain;
+            }
+
+            if root.gfx-has-frame && root.gfx-status != "" : Rectangle {
+                // Transient drag-out progress / received-files notices reuse the
+                // existing gfx-status string without touching modal or tab state.
+                // Non-interactive: never steals pointer events or focus.
+                x: (parent.width - self.width) / 2;
+                y: parent.height - self.height - 14px;
+                width: Math.min(gfx-status-text.preferred-width + 24px, parent.width - 32px);
+                height: 26px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.accent.with-alpha(0.45);
+                background: Theme.panel.with-alpha(0.92);
+                gfx-status-text := Text {
+                    x: 12px;
+                    y: (parent.height - self.height) / 2;
+                    width: parent.width - 24px;
+                    text: root.gfx-status;
+                    font-size: 10px * Theme.text-scale;
+                    font-weight: 600;
+                    color: Theme.txt1;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            if !root.gfx-has-frame : VerticalLayout {
+                alignment: center;
+                cross-axis-alignment: center;
+                x: 24px;
+                y: 24px;
+                width: parent.width - 48px;
+                height: parent.height - 48px;
+                spacing: 8px;
+
+                Text {
+                    text: root.protocol + " 图形会话";
+                    color: root.term-fg;
+                    font-size: 15px * Theme.text-scale;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.gfx-status != "" ? root.gfx-status : "等待远端画面…";
+                    color: root.term-fg.with-alpha(0.65);
+                    font-size: 12px * Theme.text-scale;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+                if root.gfx-fb-width > 0 && root.gfx-fb-height > 0 : Text {
+                    text: root.gfx-fb-width + " × " + root.gfx-fb-height;
+                    color: root.term-fg.with-alpha(0.4);
+                    font-family: "Consolas";
+                    font-size: 11px * Theme.text-scale;
+                }
+            }
+
+            gfx-keys := FocusScope {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                enabled: root.graphics;
+                focus-on-click: true;
+                key-pressed(event) => {
+                    root.gfx-key(
+                        event.text,
+                        event.modifiers.control,
+                        event.modifiers.shift,
+                        event.modifiers.alt,
+                        event.modifiers.meta,
+                        true,
+                        event.repeat
+                    );
+                    return accept;
+                }
+                key-released(event) => {
+                    root.gfx-key(
+                        event.text,
+                        event.modifiers.control,
+                        event.modifiers.shift,
+                        event.modifiers.alt,
+                        event.modifiers.meta,
+                        false,
+                        false
+                    );
+                    return accept;
+                }
+                focus-changed-event(reason) => {
+                    root.gfx-focus-changed(gfx-keys.has-focus);
+                }
+                gfx-area := TouchArea {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down) {
+                            gfx-keys.focus();
+                        }
+                        root.gfx-pointer(
+                            self.mouse-x / 1px,
+                            self.mouse-y / 1px,
+                            root.pointer-kind-code(e.kind),
+                            root.pointer-button-code(e.button)
+                        );
+                    }
+                    moved => {
+                        root.gfx-motion(self.mouse-x / 1px, self.mouse-y / 1px);
+                    }
+                    scroll-event(e) => {
+                        root.gfx-wheel(
+                            self.mouse-x / 1px,
+                            self.mouse-y / 1px,
+                            e.delta-y / 1px
+                        );
+                        return accept;
+                    }
+                    changed has-hover => {
+                        if (!self.has-hover) {
+                            root.gfx-pointer-leave();
+                        }
+                    }
+                }
+            }
+
+            // 右上角工具条（仅 RDP 图形会话）：拖出远端文件 / 同步本机剪贴板到远端
+            if root.graphics && root.protocol == "RDP" : HorizontalLayout {
+                x: parent.width - self.width - 8px;
+                y: 8px;
+                height: 26px;
+                spacing: 6px;
+                alignment: end;
+
+                if root.gfx-files-count > 0 : Rectangle {
+                    height: 26px;
+                    width: gfx-drag-row.width + 16px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.accent.with-alpha(0.5);
+                    background: gfx-drag-ta.has-hover ? Theme.accent-dim : Theme.panel.with-alpha(0.92);
+                    gfx-drag-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        // Start the OLE drag on button-down (like the legacy
+                        // onMouseDown chip) so the left button is still held
+                        // when DoDragDrop/QueryContinueDrag runs.
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                root.gfx-drag-out-files();
+                            }
+                        }
+                    }
+                    Tooltip { text: @markdown("把已接收的远端文件列表写入本机剪贴板，可直接粘贴到资源管理器"); }
+                    gfx-drag-row := HorizontalLayout {
+                        alignment: start;
+                        width: gfx-drag-row.preferred-width;
+                        x: 8px;
+                        y: (parent.height - self.height) / 2;
+                        height: 16px;
+                        spacing: 4px;
+                        cross-axis-alignment: center;
+                        Icon { name: "download"; size: 11px; tint: Theme.accent; }
+                        Text { text: "拖出文件 (" + root.gfx-files-count + ")"; font-size: 10px * Theme.text-scale; font-weight: 600; color: Theme.accent; }
+                    }
+                }
+
+                Rectangle {
+                    height: 26px;
+                    width: gfx-sync-row.width + 16px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.linehi.with-alpha(0.55);
+                    background: gfx-sync-ta.has-hover ? Theme.raised : Theme.panel.with-alpha(0.92);
+                    gfx-sync-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.gfx-sync-clipboard(); }
+                    }
+                    Tooltip { text: @markdown("同步剪贴板：把本机剪贴板的文件或文本送入远端（Ctrl+V 会自动同步）"); }
+                    gfx-sync-row := HorizontalLayout {
+                        alignment: start;
+                        width: gfx-sync-row.preferred-width;
+                        x: 8px;
+                        y: (parent.height - self.height) / 2;
+                        height: 16px;
+                        spacing: 4px;
+                        cross-axis-alignment: center;
+                        Icon { name: "copy"; size: 11px; tint: Theme.txt2; }
+                        Text { text: "同步剪贴板"; font-size: 10px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+                    }
+                }
+            }
+        }
+
+        // Search overlay bar (top-right, 30px high, compact dark card).
+        TermSearchBar {
+            visible: root.search-open && root.term-ready && !root.graphics;
+            x: parent.width - self.width - 10px;
+            y: 8px;
+            text <=> root.search-text;
+            result: root.search-result;
+            term-bg: root.term-bg;
+            term-fg: root.term-fg;
+            open: root.search-open;
+            focus-request: root.search-focus-request;
+            edited(t) => { root.search-changed(t); }
+            next => { root.search-next(); }
+            prev => { root.search-prev(); }
+            close => { root.search-close(); }
+        }
+    }
+}

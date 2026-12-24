@@ -1548,6 +1548,14 @@ export const api = {
     if (!isTauri) return mock.exportProfiles();
     return tauriInvoke("export_profiles");
   },
+  /** 导出旧版 WebView 界面偏好迁移文件（仅九项白名单 UI 键，不含凭证）；返回写入字节数。 */
+  async exportLegacyUiPreferences(
+    entries: Record<string, string>,
+    path: string,
+  ): Promise<number> {
+    if (!isTauri) return mock.exportLegacyUiPreferences(entries, path);
+    return tauriInvoke("export_legacy_ui_preferences", { entries, path });
+  },
   /** 导入连接：mode=merge 保留现有，replace 先清空；返回导入条数。 */
   async importProfiles(json: string, mode: "merge" | "replace"): Promise<number> {
     if (!isTauri) return mock.importProfiles(json, mode);
@@ -2221,7 +2229,7 @@ const mock = (() => {
           "Last login: Tue Nov 18 09:32:11 2026 from 192.168.31.7\r\n",
           "\x1b[32mdeploy@prod-web-01\x1b[0m:\x1b[34m~\x1b[0m$ ",
         ].join("");
-        emit("term:out", { sid, data: btoa(unescape(encodeURIComponent(banner))) });
+        emit("term:out", { sid: info.sid, data: btoa(unescape(encodeURIComponent(banner))) });
       }, 400);
     },
     async closeSession(s: number) {
@@ -2240,7 +2248,6 @@ const mock = (() => {
       return [...liveSessions.values()];
     },
     async terminalInput(s: number, data: string) {
-      void s;
       const text = data.endsWith("\r") ? data.slice(0, -1) : data;
       let out = "\r\n";
       if (text === "ls") {
@@ -2256,7 +2263,7 @@ const mock = (() => {
         out = "\x1b[32mdeploy@prod-web-01\x1b[0m:\x1b[34m~\x1b[0m$ ";
       }
       setTimeout(() => {
-        emit("term:out", { sid, data: btoa(unescape(encodeURIComponent(out))) });
+        emit("term:out", { sid: s, data: btoa(unescape(encodeURIComponent(out))) });
       }, 120);
     },
     async listDir(s: number, path: string): Promise<number> {
@@ -2332,6 +2339,14 @@ const mock = (() => {
         null,
         2,
       );
+    },
+    async exportLegacyUiPreferences(
+      entries: Record<string, string>,
+      path: string,
+    ): Promise<number> {
+      if (!path.trim()) throw new Error("导出路径不能为空");
+      // 浏览器预览无本地文件系统：按迁移条目 JSON 的 UTF-8 字节数模拟写入结果。
+      return new TextEncoder().encode(JSON.stringify(entries)).length;
     },
     async importProfiles(json: string, mode: "merge" | "replace"): Promise<number> {
       const parsed: unknown = JSON.parse(json);

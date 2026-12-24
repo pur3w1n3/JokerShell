@@ -737,17 +737,29 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("jsh updater cmd {}_{}", std::process::id(), stamp));
         std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("JokerShell test setup.cmd");
-        std::fs::write(&script, "@echo off\r\n> \"%~dp0marker.txt\" echo ok\r\n").unwrap();
-        let cmd = build_windows_update_command(&script, Some(&dir));
-        let mut child = spawn_windows_update_command(&cmd).expect("spawn cmd failed");
+        // 更新安装包是 .exe；这里只验证命令拼装，不再用 start 执行 .cmd——
+        // Windows 会为 start 的 .cmd 打开可见 cmd 窗口并残留 /K 进程。
+        let installer = dir.join("JokerShell test setup.exe");
+        let cmd = build_windows_update_command(&installer, Some(&dir));
+        let installer_text = installer.to_string_lossy().replace('"', "");
+        let dir_text = dir.to_string_lossy().replace('"', "");
+        assert!(
+            cmd.contains(&format!("\"{installer_text}\" /P /UPDATE /R /D={dir_text}")),
+            "更新命令应保留带空格路径的引号与覆盖安装参数: {cmd}"
+        );
+        assert!(!cmd.contains(r"\\?\"));
+
+        // 实际通过 raw_arg 交给 cmd 解析带空格/引号的输出路径；父 cmd 使用
+        // CREATE_NO_WINDOW，不会弹出可见控制台窗口，且 /c 执行完立即退出。
+        let marker = dir.join("marker with spaces.txt");
+        let cmd_line = format!("echo ok> \"{}\"", marker.display());
+        let mut child = spawn_windows_update_command(&cmd_line).expect("spawn cmd failed");
         let _ = child.wait();
-        let marker = dir.join("marker.txt");
         let deadline = Instant::now() + Duration::from_secs(6);
         while !marker.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(marker.exists(), "cmd 未能正确解析更新命令: {cmd}");
+        assert!(marker.exists(), "cmd 未能正确解析带空格路径: {cmd_line}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

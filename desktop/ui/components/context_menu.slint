@@ -1,0 +1,186 @@
+// 通用右键上下文菜单（对应原版 ContextMenu.tsx）：
+// 键盘 ↑/↓/Home/End/Enter/Esc 由 Rust 宿主输入层分发，本组件负责渲染与鼠标交互。
+import { Theme } from "../theme.slint";
+import { MenuItem } from "../types.slint";
+import { Icon } from "icon.slint";
+
+component MenuRow inherits Rectangle {
+    in property <MenuItem> item;
+    in property <bool> selected: false;
+    in property <int> index: 0;
+    callback pick();
+    callback hover();
+    callback leave();
+
+    // 带禁用原因的行稍高一点，第二行显示原因说明（与现版 disabled reason 对齐）。
+    height: root.item.separator ? 9px : (root.item.disabled && root.item.reason != "" ? 42px : 32px);
+
+    if root.item.separator : Rectangle {
+        height: 9px;
+        width: parent.width;
+        background: transparent;
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            x: 4px;
+            width: parent.width - 8px;
+            height: 1px;
+            background: Theme.line.with-alpha(0.7);
+        }
+    }
+
+    if !root.item.separator : bg := Rectangle {
+        x: 4px;
+        width: parent.width - 8px;
+        height: parent.height - 2px;
+        y: 1px;
+        border-radius: 6px;
+        background: root.selected
+            ? (root.item.danger ? Theme.danger.with-alpha(0.18) : Theme.accent-dim)
+            : (ta.has-hover && !root.item.disabled ? Theme.raised.with-alpha(0.75) : transparent);
+
+        ta := TouchArea {
+            mouse-cursor: root.item.disabled ? default : pointer;
+            clicked => { if (!root.item.disabled) { root.pick(); } }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.move) { root.hover(); }
+            }
+        }
+
+        if root.item.icon != "" : Icon {
+            x: 8px;
+            y: root.item.disabled && root.item.reason != "" ? 8px : (parent.height - self.height) / 2;
+            name: root.item.icon;
+            size: 14px;
+            tint: root.item.disabled
+                ? Theme.txt3.with-alpha(0.6)
+                : (root.item.danger ? Theme.danger : (root.selected ? Theme.accent : Theme.txt2));
+        }
+
+        Text {
+            x: root.item.icon != "" ? 30px : 10px;
+            y: root.item.disabled && root.item.reason != "" ? 6px : (parent.height - self.height) / 2;
+            width: parent.width - (root.item.icon != "" ? 30px : 10px) - (root.item.hint != "" ? 76px : 10px);
+            text: root.item.label;
+            font-size: 11.5px * Theme.text-scale;
+            font-weight: root.selected ? 600 : 400;
+            color: root.item.disabled
+                ? Theme.txt3.with-alpha(0.6)
+                : (root.item.danger ? Theme.danger : (root.selected ? Theme.accent : Theme.txt1));
+            overflow: elide;
+        }
+        if !root.item.disabled && root.item.hint != "" : Text {
+            x: parent.width - self.width - 10px;
+            y: (parent.height - self.height) / 2;
+            text: root.item.hint;
+            font-size: 10px * Theme.text-scale;
+            color: Theme.txt3;
+        }
+        if root.item.disabled && root.item.reason != "" : Text {
+            x: root.item.icon != "" ? 30px : 10px;
+            y: 21px;
+            width: parent.width - (root.item.icon != "" ? 30px : 10px) - 10px;
+            text: root.item.reason;
+            font-size: 9.5px * Theme.text-scale;
+            color: Theme.txt3;
+            overflow: elide;
+        }
+    }
+}
+
+export component ContextMenu inherits Rectangle {
+    in property <[MenuItem]> items;
+    in property <int> selected: -1;
+    in property <length> menu-x: 0px;
+    in property <length> menu-y: 0px;
+    in property <string> header-title: "";
+    in property <string> header-subtitle: "";
+    in property <string> header-icon: "";
+
+    callback close();
+    callback pick(string, int);
+    callback hover(int);
+
+    // 点击菜单外关闭（原版点击外部/右键外部关闭）
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    panel := Rectangle {
+        width: 236px;
+        height: col.height + 8px;
+        x: Math.min(Math.max(4px, root.menu-x), Math.max(4px, root.width - self.width - 4px));
+        y: Math.min(Math.max(4px, root.menu-y), Math.max(4px, root.height - self.height - 4px));
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.linehi.with-alpha(0.6);
+        background: Theme.panel.with-alpha(0.97);
+        backdrop-blur: Theme.blur-panel;
+        inner-shadow-color: Theme.glass-highlight;
+        inner-shadow-offset-y: 1px;
+        inner-shadow-blur: 0px;
+        inner-shadow-spread: 0px;
+        drop-shadow-blur: 30px;
+        drop-shadow-color: Theme.dialog-shadow;
+        drop-shadow-offset-y: 10px;
+        drop-shadow-spread: -4px;
+        clip: true;
+
+        // 阻止点击穿透到遮罩
+        TouchArea { }
+
+        col := VerticalLayout {
+            x: 0;
+            y: 4px;
+            width: parent.width;
+            height: col.preferred-height;
+            spacing: 0px;
+            padding-bottom: 4px;
+
+            if root.header-title != "" : Rectangle {
+                height: 46px;
+                background: transparent;
+                if root.header-icon != "" : Icon {
+                    x: 12px;
+                    y: 10px;
+                    name: root.header-icon;
+                    size: 16px;
+                    tint: Theme.accent;
+                }
+                Text {
+                    x: root.header-icon != "" ? 34px : 12px;
+                    y: 7px;
+                    width: parent.width - 46px;
+                    text: root.header-title;
+                    font-size: 12px * Theme.text-scale;
+                    font-weight: 600;
+                    color: Theme.txt1;
+                    overflow: elide;
+                }
+                if root.header-subtitle != "" : Text {
+                    x: root.header-icon != "" ? 34px : 12px;
+                    y: 23px;
+                    width: parent.width - 46px;
+                    text: root.header-subtitle;
+                    font-size: 10px * Theme.text-scale;
+                    color: Theme.txt3;
+                    overflow: elide;
+                }
+                Rectangle {
+                    y: parent.height - 1px;
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: 1px;
+                    background: Theme.line.with-alpha(0.6);
+                }
+            }
+
+            for it[i] in root.items : MenuRow {
+                item: it;
+                selected: it.separator == false && root.selected == i;
+                index: i;
+                pick => { root.pick(it.id, i); }
+                hover => { if (!it.separator && !it.disabled) { root.hover(i); } }
+            }
+        }
+    }
+}

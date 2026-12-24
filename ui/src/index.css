@@ -314,5 +314,9 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
   .animate-jsh-pop,
   .animate-jsh-toast,
   .jsh-overlay { animation: none; }
+  /* 系统关闭动画时减少高开销合成，保留遮罩和焦点轮廓。 */
+  .jsh-overlay, [class*="backdrop-blur"] { backdrop-filter: none !important; }
+  .pointer-events-none.blur-3xl { display: none; }
+  .jsh-shadow-panel, .jsh-glass-card, .shadow-2xl { box-shadow: none !important; }
   * { transition-duration: 0.01ms !important; }
 }

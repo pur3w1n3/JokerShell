@@ -1,0 +1,222 @@
+// Shortcut help / settings page models are built in Rust (same rows as
+// SHORTCUT_CATALOG in ui/src/lib/shortcuts.ts).
+import { Theme } from "../theme.slint";
+import { ShortcutRow } from "../types.slint";
+import { Icon } from "icon.slint";
+import { ScrollView } from "std-widgets.slint";
+
+component HelpRow inherits Rectangle {
+    in property <string> keys;
+    in property <string> label;
+    in property <bool> alt: false;
+
+    height: 28px;
+    background: root.alt ? Theme.input.with-alpha(0.4) : transparent;
+
+    HorizontalLayout {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        spacing: 12px;
+        cross-axis-alignment: center;
+        Rectangle {
+            height: 21px;
+            width: kbd.width + 12px;
+            border-radius: 5px;
+            border-width: 1px;
+            border-color: Theme.line.with-alpha(0.8);
+            background: Theme.raised.with-alpha(0.7);
+            kbd := Text {
+                x: 6px;
+                y: (parent.height - self.height) / 2;
+                text: root.keys;
+                font-family: "Consolas";
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.txt1;
+            }
+        }
+        Text {
+            text: root.label;
+            font-size: 11.5px * Theme.text-scale;
+            color: Theme.txt2;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+    }
+}
+
+component HelpSection inherits VerticalLayout {
+    in property <string> title;
+    in property <[ShortcutRow]> rows;
+
+    alignment: start;
+    spacing: 4px;
+
+    if root.rows.length > 0 : Text {
+        text: root.title;
+        font-size: 10.5px * Theme.text-scale;
+        font-weight: 600;
+        color: Theme.txt3;
+    }
+    Rectangle {
+        height: help-list.height + 2px;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: transparent;
+        clip: true;
+        help-list := VerticalLayout {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: help-list.preferred-height;
+            spacing: 0px;
+            for row[i] in root.rows : HelpRow {
+                keys: row.keys;
+                label: row.label;
+                alt: Math.mod(i, 2) == 0;
+            }
+        }
+    }
+}
+
+/// 快捷键总览弹层（Ctrl+Shift+/）：按生效范围分组展示，对应原版 ShortcutHelp.tsx。
+export component ShortcutHelpDialog inherits Rectangle {
+    in property <[ShortcutRow]> rows-global;
+    in property <[ShortcutRow]> rows-terminal;
+    in property <[ShortcutRow]> rows-outside;
+    callback close();
+
+    // 入场动画：对应原版 animate-jsh-pop
+    property <bool> revealed: false;
+    init => { root.revealed = true; }
+
+    background: Theme.scrim;
+    backdrop-blur: Theme.blur-scrim;
+    opacity: root.revealed ? 1.0 : 0.0;
+    animate opacity { duration: 160ms; easing: ease-out; }
+
+    // 点击遮罩关闭
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    Rectangle {
+        width: root.width - 24px > 560px ? 560px : root.width - 24px;
+        height: root.height * 0.7 < 560px ? root.height * 0.7 : 560px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (root.revealed ? 0px : 8px);
+        animate y { duration: 200ms; easing: ease-out; }
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: Theme.linehi.with-alpha(0.6);
+        // 液态玻璃弹层
+        background: Theme.panel.with-alpha(0.95);
+        backdrop-blur: Theme.blur-panel;
+        inner-shadow-color: Theme.glass-highlight;
+        inner-shadow-offset-y: 1px;
+        inner-shadow-blur: 0px;
+        inner-shadow-spread: 0px;
+        drop-shadow-blur: 54px;
+        drop-shadow-color: Theme.dialog-shadow;
+        drop-shadow-offset-y: 18px;
+        drop-shadow-spread: -6px;
+        clip: true;
+
+        TouchArea { }
+
+        // 标题栏 44px
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: 44px;
+            background: transparent;
+
+            Rectangle {
+                x: 0;
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.line.with-alpha(0.7);
+            }
+            HorizontalLayout {
+                x: 16px;
+                width: parent.width - 32px;
+                height: parent.height;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Icon { name: "grid"; size: 16px; tint: Theme.accent; }
+                Text { text: "快捷键总览"; font-size: 14px * Theme.text-scale; font-weight: 700; color: Theme.txt1; }
+                Rectangle { horizontal-stretch: 1; }
+                close-btn := Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 8px;
+                    background: close-ta.has-hover ? Theme.raised : transparent;
+                    close-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.close(); }
+                    }
+                    Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: "close";
+                        size: 15px;
+                        tint: close-ta.has-hover ? Theme.txt1 : Theme.txt2;
+                    }
+                }
+            }
+        }
+
+        // 主列表区域
+        ScrollView {
+            x: 0;
+            y: 44px;
+            width: parent.width;
+            height: parent.height - 44px - 34px;
+            vertical-scrollbar-policy: as-needed;
+            horizontal-scrollbar-policy: always-off;
+
+            VerticalLayout {
+                alignment: start;
+                x: 16px;
+                width: parent.width - 32px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 12px;
+
+                HelpSection { title: "全局"; rows: root.rows-global; }
+                HelpSection { title: "终端内"; rows: root.rows-terminal; }
+                HelpSection { title: "终端外"; rows: root.rows-outside; }
+            }
+        }
+
+        // 底部说明
+        Rectangle {
+            x: 0;
+            y: parent.height - 34px;
+            width: parent.width;
+            height: 34px;
+            background: transparent;
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 1px;
+                background: Theme.line.with-alpha(0.7);
+            }
+            Text {
+                x: 16px;
+                y: 0;
+                width: parent.width - 32px;
+                height: parent.height;
+                text: "终端内的组合键由终端优先处理；带「终端外」标记的快捷键在终端获得焦点时不拦截。";
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.txt3;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}

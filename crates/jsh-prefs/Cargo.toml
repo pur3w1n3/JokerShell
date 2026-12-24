@@ -1,0 +1,10 @@
+[package]
+name = "jsh-prefs"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+description = "Legacy WebView localStorage UI preferences migration and native preference storage for JokerShell"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

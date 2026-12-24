@@ -21,11 +21,14 @@ members = [
     "crates/jsh-mcp",
     "crates/jsh-smb",
     "crates/jsh-clipboard",
+    "crates/jsh-app-service",
+    "crates/jsh-frame-view",
+    "crates/jsh-prefs",
     "app",
 ]
 
 [workspace.package]
-version = "0.0.4"
+version = "0.0.5"
 edition = "2021"
 license = "MIT"
 rust-version = "1.80"

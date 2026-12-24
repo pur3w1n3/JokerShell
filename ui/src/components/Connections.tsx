@@ -114,11 +114,17 @@ export default function ConnectionsPage({
   createRequest,
   onCreateHandled,
   themeLight = false,
+  onConnectStart,
+  onConnectFail,
 }: {
   profiles: Profile[];
   onRefresh: () => Promise<void>;
   onToast: Toast;
   onOpenSettings: () => void;
+  /** 点击连接后立即回调（App 立即打开连接中工作区，防止重复点击）。 */
+  onConnectStart?: (profile: Profile) => boolean;
+  /** 只结束本次请求对应的等待状态。 */
+  onConnectFail?: (profile: Profile) => void;
   /** 外部请求编辑某个连接（会话错误横幅 / 命令面板）；消费后调用 onEditHandled。 */
   editProfileId?: string | null;
   onEditHandled?: () => void;
@@ -587,10 +593,16 @@ export default function ConnectionsPage({
     });
   };
 
+  const connectingRef = useRef(false);
   const handleConnect = async (p: Profile) => {
+    if (connectingRef.current) return;
+    if (onConnectStart?.(p) === false) return;
+    connectingRef.current = true;
     try {
       await api.connect(p.id);
     } catch (e) {
+      connectingRef.current = false;
+      onConnectFail?.(p);
       onToast("error", String(e));
     }
   };
@@ -1301,6 +1313,8 @@ export default function ConnectionsPage({
           groups={customGroups}
           onClose={closeDialog}
           onToast={onToast}
+          onConnectStart={onConnectStart}
+          onConnectFail={onConnectFail}
           onSaved={async (saved) => {
             closeDialog();
             // 新建后若填写/修改了分组，确保当前分组视图能展示新连接，避免“保存后消失”。
@@ -1782,6 +1796,8 @@ function NewConnectionDialog({
   onClose,
   onSaved,
   onToast,
+  onConnectStart,
+  onConnectFail,
   editing,
   initialKind = 0,
   initialGroup,
@@ -1790,6 +1806,8 @@ function NewConnectionDialog({
   onClose: () => void;
   onSaved: (saved: Profile) => Promise<void>;
   onToast: Toast;
+  onConnectStart?: (profile: Profile) => boolean;
+  onConnectFail?: (profile: Profile) => void;
   /** 传入即进入编辑模式；只含摘要字段，密码/私钥不回传前端。 */
   editing?: Profile;
   /** 新建时默认选中的协议（0..6，跟随连接页的筛选分类）。 */
@@ -2432,28 +2450,39 @@ function NewConnectionDialog({
         if (!groups.includes(g)) writeLocalGroups([...groups, g]);
       }
       onToast("info", `${editing ? "已更新" : "已保存"}连接: ${saved.name}`);
-      await onSaved(saved);
-      if (editing) return; // 编辑完成即关闭，不建立新会话
+      // 新建连接：点击保存并连接后立即进入连接中工作区，避免刷新列表期间无反馈。
+      if (editing) {
+        await onSaved(saved);
+        return;
+      }
+      if (onConnectStart?.(saved) === false) return;
+      // 连接不依赖分组和列表刷新。刷新失败也不应中断已保存的连接。
+      void onSaved(saved).catch((e) => onToast("error", String(e)));
       // 新建：保存并连接。串口走 connect_serial，其余协议（含本地终端）走通用 connect。
-      if (kind === 6) {
-        await api.connectSerial({
-          name: saved.name,
-          port: serialPort,
-          baudRate,
-          dataBits,
-          stopBits,
-          parity,
-          flowControl,
-        });
-      } else {
-        // OTP 设置时机：紧邻 connect 之前（不要放在 createProfile 之前）。
-        // connect 只投递 OpenSession、SSH 握手异步进行，KI 分支读取 JSH_SSH_OTP 后立即
-        // 清除，因此紧贴连接调用可最大限度缩短进程级变量的驻留窗口；连接按钮（列表页）
-        // 不设置 OTP，因为该变量语义是「仅本次连接使用，用完即清」。
-        if (kind === 0 && otp.trim()) {
-          await api.setSshOtp(otp.trim());
+      try {
+        if (kind === 6) {
+          await api.connectSerial({
+            name: saved.name,
+            port: serialPort,
+            baudRate,
+            dataBits,
+            stopBits,
+            parity,
+            flowControl,
+          });
+        } else {
+          // OTP 设置时机：紧邻 connect 之前（不要放在 createProfile 之前）。
+          // SSH 握手异步进行，KI 分支读取 JSH_SSH_OTP 后立即
+          // 清除，因此紧贴连接调用可最大限度缩短进程级变量的驻留窗口；连接按钮（列表页）
+          // 不设置 OTP，因为该变量语义是「仅本次连接使用，用完即清」。
+          if (kind === 0 && otp.trim()) {
+            await api.setSshOtp(otp.trim());
+          }
+          await api.connect(saved.id);
         }
-        await api.connect(saved.id);
+      } catch (e) {
+        onConnectFail?.(saved);
+        throw e;
       }
     } catch (e) {
       onToast("error", String(e));

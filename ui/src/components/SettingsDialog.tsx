@@ -5,6 +5,7 @@ import {
   ChevronDown,
   Cog,
   Copy,
+  Download,
   Eye,
   EyeOff,
   HardDrive,
@@ -34,6 +35,7 @@ import {
 } from "lucide-react";
 import {
   api,
+  isTauri,
   type AiAccessPolicy,
   type AiProviderType,
   type AppSettings,
@@ -86,6 +88,7 @@ import {
 } from "../lib/settingsSync";
 import Mascot from "../lib/mascot";
 import { UpdatePanel } from "./UpdatePanel";
+import { exportLegacyPreferencesWithTauri } from "../lib/preferencesMigration";
 import { BrandIcon } from "../lib/brandIcon";
 
 type Toast = (kind: "error" | "info", text: string) => void;
@@ -718,6 +721,11 @@ export default function SettingsDialog({
   const [themeQuery, setThemeQuery] = useState("");
   const [themeMode, setThemeMode] = useState<ThemeMode>("all");
   const [saving, setSaving] = useState(false);
+  const [exportingMigration, setExportingMigration] = useState(false);
+  const [migrationNotice, setMigrationNotice] = useState<{
+    kind: "ok" | "info" | "error";
+    text: string;
+  } | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
   // ── MCP 管理状态 ──
@@ -1263,6 +1271,38 @@ export default function SettingsDialog({
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [saving, recordingShortcut, customShortcuts, onToast]);
+
+  const exportMigrationFile = async () => {
+    if (exportingMigration) return;
+    setExportingMigration(true);
+    try {
+      const result = await exportLegacyPreferencesWithTauri();
+      if (result.status === "exported") {
+        setMigrationNotice({
+          kind: "ok",
+          text: `已导出 ${result.keyCount} 项界面偏好（${result.bytes} 字节）：${result.path}`,
+        });
+        onToast("info", "界面偏好迁移文件已导出");
+      } else if (result.status === "skipped") {
+        if (result.reason === "not-tauri") {
+          setMigrationNotice({
+            kind: "info",
+            text: "浏览器预览模式无法写入本地文件，请在桌面版中使用。",
+          });
+        } else {
+          // 用户取消保存对话框：不报错，清空旧提示。
+          setMigrationNotice(null);
+        }
+      } else {
+        setMigrationNotice({ kind: "error", text: `导出失败：${result.message}` });
+        onToast("error", `导出迁移文件失败：${result.message}`);
+      }
+    } catch (e) {
+      setMigrationNotice({ kind: "error", text: `导出失败：${String(e)}` });
+    } finally {
+      setExportingMigration(false);
+    }
+  };
 
   const save = async () => {
     setSaving(true);
@@ -4670,6 +4710,47 @@ export default function SettingsDialog({
                   </div>
                 </div>
                 <UpdatePanel autoCheck />
+                <div className="rounded-xl border border-line/70 bg-input/60 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="pb-1 text-xs font-semibold text-txt1">迁移到原生桌面版</div>
+                      <div className="text-2xs leading-relaxed text-txt2">
+                        只导出界面偏好（分组、列表分组与密度、分屏布局、快捷键、文件面板宽度、设置弹窗尺寸、关闭行为），不含密码、凭证、终端内容或浏览器会话。
+                      </div>
+                      {!isTauri && (
+                        <div className="pt-1 text-2xs text-txt3">
+                          浏览器预览模式无法写入本地文件，请在桌面版中使用。
+                        </div>
+                      )}
+                      {migrationNotice && (
+                        <div
+                          className={`pt-1 break-all text-2xs ${
+                            migrationNotice.kind === "error"
+                              ? "text-danger"
+                              : migrationNotice.kind === "ok"
+                                ? "text-ok"
+                                : "text-txt3"
+                          }`}
+                        >
+                          {migrationNotice.text}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!isTauri || exportingMigration}
+                      onClick={() => void exportMigrationFile()}
+                      className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line/80 bg-raised/60 px-3 text-xs font-semibold text-txt1 transition hover:border-accent/60 hover:text-accent disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {exportingMigration ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Download className="size-3.5" />
+                      )}
+                      {exportingMigration ? "导出中…" : "导出迁移文件…"}
+                    </button>
+                  </div>
+                </div>
                 <div className="grid gap-2.5 sm:grid-cols-2">
                   <div className="rounded-xl border border-line/70 bg-input/60 p-3">
                     <div className="pb-1 text-xs font-semibold text-txt1">技术架构</div>

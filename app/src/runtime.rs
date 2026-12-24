@@ -674,14 +674,100 @@ fn strip_ansi_for_recording(bytes: &[u8]) -> String {
     out
 }
 
+enum SftpSlotState {
+    /// SSH 会话已建立，等待后台/首次文件操作触发 SFTP 子系统初始化。
+    Lazy,
+    /// 非 SSH 会话，或 SFTP 子系统初始化失败。
+    Unavailable,
+    Ready(Arc<SftpFileSystem>),
+}
+
+/// 每会话 SFTP 槽：SSH 的 SFTP 子系统在 SessionReady 之后后台并行初始化，
+/// 不再阻塞终端窗口打开；首次文件操作通过 `ensure` 等待初始化完成。
+/// 初始化失败后标记 Unavailable；sudo 提权可替换为新的 SFTP 后端。
+struct SftpSlot {
+    state: std::sync::Mutex<SftpSlotState>,
+    init_lock: tokio::sync::Mutex<()>,
+}
+
+impl SftpSlot {
+    fn lazy() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(SftpSlotState::Lazy),
+            init_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    fn unavailable() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(SftpSlotState::Unavailable),
+            init_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    fn current(&self) -> Option<Arc<SftpFileSystem>> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            SftpSlotState::Ready(fs) => Some(fs.clone()),
+            _ => None,
+        }
+    }
+
+    fn is_capable(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !matches!(*state, SftpSlotState::Unavailable)
+    }
+
+    async fn ensure(&self, handle: Option<Arc<SshHandle>>) -> Option<Arc<SftpFileSystem>> {
+        if let Some(fs) = self.current() {
+            return Some(fs);
+        }
+        let _init_guard = self.init_lock.lock().await;
+        if let Some(fs) = self.current() {
+            return Some(fs);
+        }
+        {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*state, SftpSlotState::Unavailable) {
+                return None;
+            }
+        }
+        let Some(handle) = handle else {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            *state = SftpSlotState::Unavailable;
+            return None;
+        };
+        match SftpFileSystem::from_session(handle.as_ref()).await {
+            Ok(fs) => {
+                let fs = Arc::new(fs);
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                *state = SftpSlotState::Ready(fs.clone());
+                Some(fs)
+            }
+            Err(e) => {
+                tracing::warn!("SFTP 子系统初始化失败（终端仍可用）: {e}");
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                *state = SftpSlotState::Unavailable;
+                None
+            }
+        }
+    }
+
+    async fn set_ready(&self, fs: Arc<SftpFileSystem>) {
+        let _init_guard = self.init_lock.lock().await;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *state = SftpSlotState::Ready(fs);
+    }
+}
+
 /// 单个活动会话的运行时句柄。
 struct SessionRuntime {
     grid: Arc<Mutex<TerminalGrid>>,
     /// 本地 PTY 的输出接收端；SSH 输出走 pump 任务，不依赖此泵。
     local_rx: Option<mpsc::Receiver<Vec<u8>>>,
     write: SessionWriter,
-    /// SSH 会话的 SFTP 文件系统（用于列目录/传输/SFTP 探测）。
-    sftp: Option<Arc<SftpFileSystem>>,
+    /// SSH 会话的 SFTP 文件系统槽（懒加载/后台并行初始化，不阻塞 SessionReady）。
+    sftp: Arc<SftpSlot>,
     /// Telnet 会话句柄（保活/扩展用；写路径走独立 TelnetWriter 避免读阻塞写）。
     #[allow(dead_code)]
     telnet: Option<Arc<Mutex<TelnetSession>>>,
@@ -1132,9 +1218,8 @@ impl AppRuntime {
         local: std::path::PathBuf,
     ) -> jsh_core::Result<jsh_core::TransferTask> {
         let sftp = self
-            .runtimes
-            .get(&session_id)
-            .and_then(|rt| rt.sftp.clone())
+            .ensure_sftp(session_id)
+            .await
             .ok_or_else(|| jsh_core::DomainError::user("该会话不支持 SFTP 传输"))?;
         let bytes_total = match direction {
             jsh_core::TransferDirection::Upload => tokio::fs::metadata(&local)
@@ -1268,10 +1353,7 @@ impl AppRuntime {
                 let _ = std::fs::write(self.layout_path(), self.sessions.layout().serialize());
             }
             Command::ListDir { session_id, path } => {
-                let sftp = self
-                    .runtimes
-                    .get(&session_id)
-                    .and_then(|rt| rt.sftp.clone());
+                let sftp = self.ensure_sftp(session_id).await;
                 match sftp {
                     Some(fs) => match fs.readdir(&path).await {
                         Ok(entries) => self.bus.publish(Event::DirListing {
@@ -1292,10 +1374,7 @@ impl AppRuntime {
             }
             Command::StartTransfer { task } => {
                 let session_id = task.session_id;
-                let sftp = self
-                    .runtimes
-                    .get(&session_id)
-                    .and_then(|rt| rt.sftp.clone());
+                let sftp = self.ensure_sftp(session_id).await;
                 let Some(fs) = sftp else {
                     self.bus.publish(Event::Error {
                         request_id,
@@ -1335,10 +1414,7 @@ impl AppRuntime {
                 self.cancel_transfer(id);
             }
             Command::ProbeSudo { session_id } => {
-                let sftp = self
-                    .runtimes
-                    .get(&session_id)
-                    .and_then(|rt| rt.sftp.clone());
+                let sftp = self.ensure_sftp(session_id).await;
                 match sftp {
                     Some(fs) => {
                         let result = jsh_sftp::probe_sftp_server(fs.as_ref()).await;
@@ -1505,11 +1581,7 @@ impl AppRuntime {
                 }
             }
             Command::FileMkdir { session_id, path } => {
-                if let Some(fs) = self
-                    .runtimes
-                    .get(&session_id)
-                    .and_then(|rt| rt.sftp.clone())
-                {
+                if let Some(fs) = self.ensure_sftp(session_id).await {
                     match fs.mkdir(&path).await {
                         Ok(()) => self.bus.publish(Event::Info {
                             message: format!("已创建目录 {path}"),
@@ -1526,11 +1598,7 @@ impl AppRuntime {
                 from,
                 to,
             } => {
-                if let Some(fs) = self
-                    .runtimes
-                    .get(&session_id)
-                    .and_then(|rt| rt.sftp.clone())
-                {
+                if let Some(fs) = self.ensure_sftp(session_id).await {
                     match fs.rename(&from, &to).await {
                         Ok(()) => self.bus.publish(Event::Info {
                             message: format!("已重命名 {from} → {to}"),
@@ -1543,11 +1611,7 @@ impl AppRuntime {
                 }
             }
             Command::FileRemove { session_id, path } => {
-                if let Some(fs) = self
-                    .runtimes
-                    .get(&session_id)
-                    .and_then(|rt| rt.sftp.clone())
-                {
+                if let Some(fs) = self.ensure_sftp(session_id).await {
                     match fs.remove(&path).await {
                         Ok(()) => self.bus.publish(Event::Info {
                             message: format!("已删除 {path}"),
@@ -1607,8 +1671,9 @@ impl AppRuntime {
                 .await
                 {
                     Ok(fs) => {
-                        if let Some(mut rt) = self.runtimes.get_mut(&session_id) {
-                            rt.sftp = Some(Arc::new(fs));
+                        let slot = self.runtimes.get(&session_id).map(|rt| rt.sftp.clone());
+                        if let Some(slot) = slot {
+                            slot.set_ready(Arc::new(fs)).await;
                         }
                         self.bus.publish(Event::SudoStateChanged {
                             session_id,
@@ -1820,7 +1885,7 @@ impl AppRuntime {
         }
     }
 
-    async fn open_session(
+    pub(crate) async fn open_session(
         &self,
         profile_id: ProfileId,
         tab_id: jsh_core::TabId,
@@ -2070,18 +2135,20 @@ impl AppRuntime {
             detail: report.detail.clone(),
         });
         let writer = ssh.writer();
-        // 在独立 subsystem channel 上开启 SFTP；失败不阻断终端会话。
-        let sftp = match SftpFileSystem::from_session(ssh.client_handle().as_ref()).await {
-            Ok(fs) => Some(Arc::new(fs)),
-            Err(e) => {
-                tracing::warn!("SFTP 子系统初始化失败（终端仍可用）: {e}");
-                None
-            }
-        };
         let grid = Arc::new(Mutex::new(TerminalGrid::new(100, 30)));
         // 端口转发器：L/R/D 真实数据通道（jsh-forward）。
         let forwarder = jsh_forward::Forwarder::new(&ssh);
         let ssh_handle = ssh.client_handle();
+        // SFTP 子系统改为后台并行初始化：不阻塞 SessionReady 与终端首屏。
+        // 文件面板等首次操作通过 ensure_sftp 等待初始化完成；失败只记 warn。
+        let sftp_slot = SftpSlot::lazy();
+        {
+            let slot = sftp_slot.clone();
+            let handle = ssh_handle.clone();
+            tokio::spawn(async move {
+                let _ = slot.ensure(Some(handle)).await;
+            });
+        }
         let mut events = ssh.take_event_stream();
         let bus = self.bus.clone();
         let grid_for_task = grid.clone();
@@ -2214,7 +2281,7 @@ impl AppRuntime {
                 grid,
                 local_rx: None,
                 write: SessionWriter::Ssh(writer),
-                sftp,
+                sftp: sftp_slot,
                 telnet: None,
                 vnc: None,
                 rdp_input_tx: None,
@@ -2377,7 +2444,7 @@ impl AppRuntime {
                 grid,
                 local_rx: None,
                 write: SessionWriter::Telnet(writer),
-                sftp: None,
+                sftp: SftpSlot::unavailable(),
                 telnet: None,
                 vnc: None,
                 rdp_input_tx: None,
@@ -2508,7 +2575,7 @@ impl AppRuntime {
                 grid: Arc::new(Mutex::new(TerminalGrid::new(80, 25))),
                 local_rx: None,
                 write: SessionWriter::Graphics,
-                sftp: None,
+                sftp: SftpSlot::unavailable(),
                 telnet: None,
                 vnc: Some(vnc_writer),
                 rdp_input_tx: None,
@@ -2808,7 +2875,7 @@ impl AppRuntime {
                 grid: Arc::new(Mutex::new(TerminalGrid::new(80, 25))),
                 local_rx: None,
                 write: SessionWriter::Graphics,
-                sftp: None,
+                sftp: SftpSlot::unavailable(),
                 telnet: None,
                 vnc: None,
                 rdp_input_tx: Some(input_tx),
@@ -2835,7 +2902,7 @@ impl AppRuntime {
                 grid,
                 local_rx: Some(rx),
                 write: SessionWriter::Local(Arc::new(Mutex::new(pty))),
-                sftp: None,
+                sftp: SftpSlot::unavailable(),
                 telnet: None,
                 vnc: None,
                 rdp_input_tx: None,
@@ -2934,7 +3001,7 @@ impl AppRuntime {
                     grid,
                     local_rx: None,
                     write: SessionWriter::Serial(serial_writer),
-                    sftp: None,
+                    sftp: SftpSlot::unavailable(),
                     telnet: None,
                     vnc: None,
                     rdp_input_tx: None,
@@ -2989,7 +3056,7 @@ impl AppRuntime {
                 grid: grid.clone(),
                 local_rx: None,
                 write: SessionWriter::Channel(tx),
-                sftp: None,
+                sftp: SftpSlot::unavailable(),
                 telnet: None,
                 vnc: None,
                 rdp_input_tx: None,
@@ -3430,9 +3497,23 @@ impl AppRuntime {
         self.exec_remote(sid, &command).await
     }
 
-    /// 取会话的 SFTP 后端（压缩传输列目录/统计用）。
-    pub fn sftp_of(&self, sid: SessionId) -> Option<std::sync::Arc<jsh_sftp::SftpFileSystem>> {
-        self.runtimes.get(&sid).and_then(|rt| rt.sftp.clone())
+    /// 会话是否支持 SFTP（SSH 会话在懒初始化完成前也视为支持，供能力判断）。
+    pub fn has_sftp(&self, sid: SessionId) -> bool {
+        self.runtimes
+            .get(&sid)
+            .is_some_and(|rt| rt.sftp.is_capable())
+    }
+
+    /// 确保会话 SFTP 子系统初始化完成并返回句柄；非 SSH/初始化失败返回 None。
+    pub async fn ensure_sftp(
+        &self,
+        sid: SessionId,
+    ) -> Option<std::sync::Arc<jsh_sftp::SftpFileSystem>> {
+        let (slot, handle) = {
+            let rt = self.runtimes.get(&sid)?;
+            (rt.sftp.clone(), rt.ssh_handle.clone())
+        };
+        slot.ensure(handle).await
     }
 
     /// 统一传输中心句柄（命令层 / MCP / 各协议接线共用）。
@@ -4342,6 +4423,21 @@ mod tests {
             .iter()
             .any(|s| s.profile_id == jsh_core::ProfileId(999_999)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sftp_slot_lazy_without_handle_becomes_unavailable() {
+        let lazy = SftpSlot::lazy();
+        assert!(lazy.is_capable(), "SSH 会话懒初始化完成前仍视为支持 SFTP");
+        assert!(lazy.current().is_none());
+        assert!(lazy.ensure(None).await.is_none());
+        assert!(!lazy.is_capable(), "初始化失败后应标记为不支持 SFTP");
+        // 再次调用直接返回 None，不重复尝试初始化。
+        assert!(lazy.ensure(None).await.is_none());
+
+        let unavailable = SftpSlot::unavailable();
+        assert!(!unavailable.is_capable());
+        assert!(unavailable.ensure(None).await.is_none());
     }
 
     #[tokio::test]

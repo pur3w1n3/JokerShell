@@ -1,7 +1,7 @@
 # 开发与验证
 
 > 环境：Rust stable + Node.js ≥ 18（构建前端）。
-> 架构与设计依据见 `docs/README.md`；技术路线以 `docs/00-DECISION.md` 的 v2 为准。
+> 本文命令适用于 v2 发布基线。v3 原生迁移请从[三平台同步迁移路线](11-slint-migration-roadmap.md)及[任务表](11-slint-backlog.csv)开始，决策见 [00](00-DECISION.md)。
 
 ## 常用命令
 

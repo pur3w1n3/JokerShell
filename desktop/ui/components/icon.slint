@@ -1,0 +1,326 @@
+import { Theme } from "../theme.slint";
+
+// ── Brand mark (monochrome jester hat + >_ prompt, viewBox 24) ─────────────
+// Same geometry as ui/src/lib/appLogo.tsx "mono" variant.
+export component LogoMark inherits Rectangle {
+    in property <color> tint: Theme.accent;
+    width: 16px;
+    height: 16px;
+    background: transparent;
+
+    Path {
+        width: root.width;
+        height: root.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: root.tint;
+        commands: "M 12 10.5 L 8.5 5 L 3.2 8.2 L 7 9.5 L 8.4 11 L 15.6 11 L 17 9.5 L 20.8 8.2 L 15.5 5 Z";
+    }
+    Path {
+        width: root.width;
+        height: root.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: root.tint;
+        commands: "M 3 8.35 A 1.45 1.45 0 1 0 3 11.25 A 1.45 1.45 0 1 0 3 8.35 Z M 21 8.35 A 1.45 1.45 0 1 0 21 11.25 A 1.45 1.45 0 1 0 21 8.35 Z";
+    }
+    Path {
+        width: root.width;
+        height: root.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: root.width * 0.115;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 6.8 14.3 L 10.4 17 L 6.8 19.7 M 12.6 19.7 L 17.6 19.7";
+    }
+}
+
+// ── Full-colour app icon (dark obsidian plate + emerald/amber hat + >_) ────
+export component BrandBadge inherits Rectangle {
+    in property <length> size: 36px;
+    width: size;
+    height: size;
+    border-radius: size * 0.28;
+    background: @linear-gradient(135deg, #12222d 0%, #091118 100%);
+    border-width: 1.2px;
+    border-color: Theme.accent.with-alpha(0.55);
+    clip: true;
+
+    // hat wings (viewBox 48 scaled into 80% of the badge)
+    Path {
+        x: root.width * 0.1;
+        y: root.height * 0.1;
+        width: root.width * 0.8;
+        height: root.height * 0.8;
+        viewbox-width: 48;
+        viewbox-height: 48;
+        fill: @linear-gradient(135deg, #2dd4a7 0%, #0f766e 100%);
+        commands: "M 24 21 L 17 10 L 7.2 16.4 L 14.4 18.8 L 16.8 22 L 24 22 Z";
+    }
+    Path {
+        x: root.width * 0.1;
+        y: root.height * 0.1;
+        width: root.width * 0.8;
+        height: root.height * 0.8;
+        viewbox-width: 48;
+        viewbox-height: 48;
+        fill: @linear-gradient(135deg, #f59e0b 0%, #ea580c 100%);
+        commands: "M 24 21 L 31 10 L 40.8 16.4 L 33.6 18.8 L 31.2 22 L 24 22 Z";
+    }
+    Path {
+        x: root.width * 0.1;
+        y: root.height * 0.1;
+        width: root.width * 0.8;
+        height: root.height * 0.8;
+        viewbox-width: 48;
+        viewbox-height: 48;
+        fill: #fbbf24;
+        commands: "M 5 19.2 A 2.4 2.4 0 1 0 9.8 19.2 A 2.4 2.4 0 1 0 5 19.2 Z M 38.2 19.2 A 2.4 2.4 0 1 0 43 19.2 A 2.4 2.4 0 1 0 38.2 19.2 Z";
+    }
+    Path {
+        x: root.width * 0.1;
+        y: root.height * 0.1;
+        width: root.width * 0.8;
+        height: root.height * 0.8;
+        viewbox-width: 48;
+        viewbox-height: 48;
+        fill: #fde68a;
+        commands: "M 24 18.2 L 26.8 21 L 24 23.8 L 21.2 21 Z";
+    }
+    Path {
+        x: root.width * 0.1;
+        y: root.height * 0.1;
+        width: root.width * 0.8;
+        height: root.height * 0.8;
+        viewbox-width: 48;
+        viewbox-height: 48;
+        stroke: Theme.accent;
+        stroke-width: root.width * 0.085;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 14.2 27.2 L 20.6 32 L 14.2 36.8";
+    }
+    Path {
+        x: root.width * 0.1;
+        y: root.height * 0.1;
+        width: root.width * 0.8;
+        height: root.height * 0.8;
+        viewbox-width: 48;
+        viewbox-height: 48;
+        stroke: #e8eef5;
+        stroke-width: root.width * 0.075;
+        stroke-line-cap: round;
+        commands: "M 24 36.8 L 34 36.8";
+    }
+}
+
+// ── Line + special icons (24×24 viewBox) ──────────────────────────────────
+export component Icon inherits Rectangle {
+    in property <string> name;
+    in property <color> tint: Theme.txt2;
+    in property <length> size: 16px;
+    in property <bool> filled: false;
+    in property <length> stroke-w: 1.4px;
+
+    width: size;
+    height: size;
+    background: transparent;
+
+    property <bool> special:
+        (root.name == "star" && root.filled)
+        || root.name == "dots"
+        || root.name == "dot"
+        || root.name == "ring"
+        || root.name == "os-linux"
+        || root.name == "os-windows"
+        || root.name == "os-local"
+        || root.name == "os-mac";
+
+    function line_path(n: string) -> string {
+        if (n == "search") { return "M 4 10.5 A 6.5 6.5 0 1 0 17 10.5 A 6.5 6.5 0 1 0 4 10.5 M 15.5 15.5 L 21 21"; }
+        if (n == "settings") { return "M 15 12 A 3 3 0 1 0 9 12 A 3 3 0 1 0 15 12 M 12 2 L 12 5 M 12 19 L 12 22 M 4.2 4.2 L 6.3 6.3 M 17.7 17.7 L 19.8 19.8 M 2 12 L 5 12 M 19 12 L 22 12 M 4.2 19.8 L 6.3 17.7 M 17.7 6.3 L 19.8 4.2"; }
+        if (n == "power") { return "M 12 3 L 12 12 M 7.2 6.4 A 7 7 0 1 0 16.8 6.4"; }
+        if (n == "terminal") { return "M 5 4 L 19 4 Q 21 4 21 6 L 21 18 Q 21 20 19 20 L 5 20 Q 3 20 3 18 L 3 6 Q 3 4 5 4 Z M 7 9 L 10 12 L 7 15 M 13 15 L 17 15"; }
+        if (n == "folder") { return "M 3 6 L 9 6 L 11 8 L 19 8 Q 21 8 21 10 L 21 18 Q 21 20 19 20 L 5 20 Q 3 20 3 18 Z"; }
+        if (n == "file") { return "M 6 3 L 14 3 L 19 8 L 19 21 L 6 21 Z M 14 3 L 14 8 L 19 8"; }
+        if (n == "folder-plus") { return "M 3 6 L 9 6 L 11 8 L 19 8 Q 21 8 21 10 L 21 18 Q 21 20 19 20 L 5 20 Q 3 20 3 18 Z M 12 11 L 12 17 M 9 14 L 15 14"; }
+        if (n == "plus") { return "M 12 5 L 12 19 M 5 12 L 19 12"; }
+        if (n == "minus") { return "M 5 12 L 19 12"; }
+        if (n == "close") { return "M 5 5 L 19 19 M 19 5 L 5 19"; }
+        if (n == "square") { return "M 5 5 L 19 5 L 19 19 L 5 19 Z"; }
+        if (n == "restore") { return "M 8 8 L 19 8 L 19 19 L 8 19 Z M 5 16 L 5 5 L 16 5"; }
+        if (n == "check") { return "M 5 12.5 L 9.5 17 L 19 7"; }
+        if (n == "chevron-down") { return "M 6 9 L 12 15 L 18 9"; }
+        if (n == "chevron-right") { return "M 9 6 L 15 12 L 9 18"; }
+        if (n == "chevron-up") { return "M 6 15 L 12 9 L 18 15"; }
+        if (n == "chevrons-down-up") { return "M 7 4 L 12 8 L 17 4 M 7 20 L 12 16 L 17 20"; }
+        if (n == "arrow-up-down") { return "M 3 16 L 7 20 L 11 16 M 7 20 L 7 4 M 11 8 L 15 4 L 19 8 M 15 4 L 15 20"; }
+        if (n == "rows3") { return "M 4 6 L 20 6 M 4 12 L 20 12 M 4 18 L 20 18"; }
+        if (n == "rows4") { return "M 4 5 L 20 5 M 4 9.7 L 20 9.7 M 4 14.3 L 20 14.3 M 4 19 L 20 19"; }
+        if (n == "star") { return "M 12 3.2 L 14.7 8.7 L 20.8 9.6 L 16.4 13.9 L 17.4 20 L 12 17.1 L 6.6 20 L 7.6 13.9 L 3.2 9.6 L 9.3 8.7 Z"; }
+        if (n == "pencil") { return "M 4 20 L 8 20 L 18.5 9.5 Q 19.7 8.3 18.5 7.1 L 16.9 5.5 Q 15.7 4.3 14.5 5.5 L 4 16 Z M 13 7 L 17 11"; }
+        if (n == "trash") { return "M 4 7 L 20 7 M 9 7 L 9 4 L 15 4 L 15 7 M 6 7 L 7 20 L 17 20 L 18 7 M 10 11 L 10 17 M 14 11 L 14 17"; }
+        if (n == "shield") { return "M 12 3 L 20 6 L 20 12 Q 20 18.7 12 21 Q 4 18.7 4 12 L 4 6 Z"; }
+        if (n == "shield-check") { return "M 12 3 L 20 6 L 20 12 Q 20 18.7 12 21 Q 4 18.7 4 12 L 4 6 Z M 8.5 12 L 11 14.5 L 15.5 9.5"; }
+        if (n == "alert-triangle") { return "M 10.3 3.9 L 1.8 18.5 Q 1 20 2.7 20 L 21.3 20 Q 23 20 22.2 18.5 L 13.7 3.9 Q 12.9 2.3 10.3 3.9 Z M 12 9 L 12 13 M 12 17 L 12 17.01"; }
+        if (n == "bolt") { return "M 13 2 L 4 14 L 11 14 L 10 22 L 20 10 L 13 10 Z"; }
+        if (n == "grid") { return "M 4 4 L 10.5 4 L 10.5 10.5 L 4 10.5 Z M 13.5 4 L 20 4 L 20 10.5 L 13.5 10.5 Z M 4 13.5 L 10.5 13.5 L 10.5 20 L 4 20 Z M 13.5 13.5 L 20 13.5 L 20 20 L 13.5 20 Z"; }
+        if (n == "monitor") { return "M 3 5 L 21 5 L 21 17 L 3 17 Z M 8 21 L 16 21 M 12 17 L 12 21 M 9.5 8.5 L 14.5 11 L 9.5 13.5 Z"; }
+        if (n == "eye") { return "M 2 12 Q 6 5 12 5 Q 18 5 22 12 Q 18 19 12 19 Q 6 19 2 12 Z M 15 12 A 3 3 0 1 0 9 12 A 3 3 0 1 0 15 12"; }
+        if (n == "telnet") { return "M 3 5 L 21 5 L 21 19 L 3 19 Z M 7 9 L 10 12 L 7 15 M 13 15 L 17 15"; }
+        if (n == "folder-search") { return "M 3 6 L 8 6 L 10 8 L 21 8 L 21 12 M 3 6 L 3 18 Q 3 20 5 20 L 12 20 M 14.5 15 A 2.6 2.6 0 1 0 19.7 15 A 2.6 2.6 0 1 0 14.5 15 M 19.2 17.5 L 21.5 19.8"; }
+        if (n == "cable") { return "M 4 8 L 8 8 L 8 16 L 4 16 Z M 16 8 L 20 8 L 20 16 L 16 16 Z M 8 12 L 16 12 M 2 10 L 2 14 M 22 10 L 22 14"; }
+        if (n == "laptop") { return "M 5 5 L 19 5 L 19 15 L 5 15 Z M 2 19 L 22 19 L 20 15 L 4 15 Z"; }
+        if (n == "connect") { return "M 9 2 L 9 8 M 15 2 L 15 8 M 6 8 L 18 8 L 18 12 Q 18 18 12 18 Q 6 18 6 12 Z M 12 18 L 12 22"; }
+        if (n == "list-tree") { return "M 4 5 L 9 5 L 9 9 L 4 9 Z M 4 15 L 9 15 L 9 19 L 4 19 Z M 12 7 L 20 7 M 12 17 L 20 17"; }
+        if (n == "copy") { return "M 9 9 L 20 9 L 20 20 L 9 20 Z M 4 15 L 4 4 L 15 4 L 15 9"; }
+        if (n == "network") { return "M 9 5 L 15 5 L 15 10 L 9 10 Z M 3 16 L 9 16 L 9 21 L 3 21 Z M 15 16 L 21 16 L 21 21 L 15 21 Z M 12 10 L 12 13 M 6 16 L 6 13 L 18 13 L 18 16"; }
+        if (n == "refresh") { return "M 20 11 A 8 8 0 1 0 17.7 17 M 20 5 L 20 11 L 14 11"; }
+        if (n == "record") { return "M 16 12 A 4 4 0 1 0 8 12 A 4 4 0 1 0 16 12 Z M 12 3 L 12 5 M 12 19 L 12 21 M 3 12 L 5 12 M 19 12 L 21 12"; }
+        if (n == "columns") { return "M 4 4 L 20 4 L 20 20 L 4 20 Z M 12 4 L 12 20"; }
+        if (n == "rows") { return "M 4 4 L 20 4 L 20 20 L 4 20 Z M 4 12 L 20 12"; }
+        if (n == "ai") { return "M 12 3 L 13.8 8.2 L 19 10 L 13.8 11.8 L 12 17 L 10.2 11.8 L 5 10 L 10.2 8.2 Z M 18 16 L 18.9 18.1 L 21 19 L 18.9 19.9 L 18 22 L 17.1 19.9 L 15 19 L 17.1 18.1 Z"; }
+        if (n == "forward") { return "M 8 12 A 2 2 0 1 0 4 12 A 2 2 0 1 0 8 12 M 20 6 A 2 2 0 1 0 16 6 A 2 2 0 1 0 20 6 M 20 18 A 2 2 0 1 0 16 18 A 2 2 0 1 0 20 18 M 8 12 L 12 12 M 12 12 L 16 7 M 12 12 L 16 17"; }
+        if (n == "transfer") { return "M 4 8 L 17 8 M 14 5 L 17 8 L 14 11 M 20 16 L 7 16 M 10 13 L 7 16 L 10 19"; }
+        if (n == "upload") { return "M 12 16 L 12 4 M 7 9 L 12 4 L 17 9 M 4 17 L 4 19 Q 4 21 6 21 L 18 21 Q 20 21 20 19 L 20 17"; }
+        if (n == "download") { return "M 12 4 L 12 16 M 7 11 L 12 16 L 17 11 M 4 17 L 4 19 Q 4 21 6 21 L 18 21 Q 20 21 20 19 L 20 17"; }
+        if (n == "expand") { return "M 9 3 L 3 3 L 3 9 M 3 3 L 9 9 M 15 21 L 21 21 L 21 15 M 21 21 L 15 15"; }
+        if (n == "moon") { return "M 20 14.5 A 8.5 8.5 0 1 1 9.5 4 A 7 7 0 0 0 20 14.5 Z"; }
+        if (n == "cpu") { return "M 6 6 L 18 6 L 18 18 L 6 18 Z M 10 10 L 14 10 L 14 14 L 10 14 Z M 9 2 L 9 6 M 15 2 L 15 6 M 9 18 L 9 22 M 15 18 L 15 22 M 2 9 L 6 9 M 2 15 L 6 15 M 18 9 L 22 9 M 18 15 L 22 15"; }
+        if (n == "lock") { return "M 6 11 L 18 11 L 18 21 L 6 21 Z M 8 11 L 8 7 A 4 4 0 0 1 16 7 L 16 11"; }
+        if (n == "key") { return "M 14 10 A 4 4 0 1 0 6 10 A 4 4 0 1 0 14 10 M 12.8 12.8 L 21 21 M 17 17 L 19.5 14.5 M 14.5 14.5 L 16.5 12.5"; }
+        if (n == "list") { return "M 5 6 L 19 6 M 5 12 L 19 12 M 5 18 L 13 18"; }
+        if (n == "info") { return "M 20 12 A 8 8 0 1 0 4 12 A 8 8 0 1 0 20 12 M 12 11 L 12 16 M 12 8 L 12 8.01"; }
+        if (n == "arrow-up") { return "M 12 20 L 12 4 M 6 10 L 12 4 L 18 10"; }
+        if (n == "arrow-down") { return "M 12 4 L 12 20 M 6 14 L 12 20 L 18 14"; }
+        if (n == "play") { return "M 8 5 L 19 12 L 8 19 Z"; }
+        if (n == "globe") { return "M 21 12 A 9 9 0 1 0 3 12 A 9 9 0 1 0 21 12 M 3 12 L 21 12 M 12 3 Q 7 12 12 21 M 12 3 Q 17 12 12 21"; }
+        if (n == "hard-drive") { return "M 3 13 L 6 5 L 18 5 L 21 13 L 21 19 L 3 19 Z M 6 15 L 7 15 M 10 15 L 11 15"; }
+        if (n == "clock") { return "M 21 12 A 9 9 0 1 0 3 12 A 9 9 0 1 0 21 12 M 12 7 L 12 12 L 15.5 14"; }
+        if (n == "wrench") { return "M 14.7 6.3 A 4 4 0 0 0 20 11.6 L 11.6 20 A 2 2 0 0 1 8.8 17.2 L 17.2 8.8 A 4 4 0 0 0 14.7 6.3 Z"; }
+        if (n == "palette") { return "M 12 3 A 9 9 0 1 0 12 21 Q 14.5 21 14.5 19 Q 14.5 17.5 16 17.5 L 18 17.5 Q 21 17.5 21 14.5 A 9 9 0 0 0 12 3 Z M 7.5 12 L 7.6 12 M 10 8.5 L 10.1 8.5 M 14.5 8.5 L 14.6 8.5 M 17.5 12 L 17.6 12"; }
+        if (n == "zap") { return "M 13 2 L 4 14 L 11 14 L 10 22 L 20 10 L 13 10 Z"; }
+        if (n == "folder-open") { return "M 3 7 L 9 7 L 11 9 L 19 9 Q 21 9 21 11 L 21 12 L 6 12 L 3 19 Z M 6 12 L 22 12 L 19.5 19 Q 19 20 17.8 20 L 4.5 20 Q 3 20 3.5 18.5 Z"; }
+        if (n == "folder-cog") { return "M 3 6 L 9 6 L 11 8 L 19 8 Q 21 8 21 10 L 21 12 M 3 6 L 3 18 Q 3 20 5 20 L 11 20 M 19 16.5 A 2.5 2.5 0 1 0 14 16.5 A 2.5 2.5 0 1 0 19 16.5 M 16.5 13 L 16.5 14 M 16.5 19 L 16.5 20 M 13 16.5 L 14 16.5 M 19 16.5 L 20 16.5"; }
+        if (n == "folder-key") { return "M 3 6 L 9 6 L 11 8 L 19 8 Q 21 8 21 10 L 21 12 M 3 6 L 3 18 Q 3 20 5 20 L 11 20 M 16.5 16 A 2 2 0 1 0 12.5 16 A 2 2 0 1 0 16.5 16 M 16.5 16 L 21 16 M 19.5 16 L 19.5 18.5"; }
+        if (n == "folder-git") { return "M 3 6 L 9 6 L 11 8 L 19 8 Q 21 8 21 10 L 21 18 Q 21 20 19 20 L 5 20 Q 3 20 3 18 Z M 9.5 12 A 1.2 1.2 0 1 0 7.1 12 A 1.2 1.2 0 1 0 9.5 12 M 16.9 12 A 1.2 1.2 0 1 0 14.5 12 A 1.2 1.2 0 1 0 16.9 12 M 9.5 17 A 1.2 1.2 0 1 0 7.1 17 A 1.2 1.2 0 1 0 9.5 17 M 8.3 13.2 L 8.3 15.8 M 15.7 13.2 Q 15.7 15.5 9.5 16.5"; }
+        if (n == "home") { return "M 3 11 L 12 3 L 21 11 M 5 10 L 5 20 L 19 20 L 19 10 M 9.5 20 L 9.5 14 L 14.5 14 L 14.5 20"; }
+        if (n == "server") { return "M 4 4 L 20 4 Q 21 4 21 5 L 21 10 Q 21 11 20 11 L 4 11 Q 3 11 3 10 L 3 5 Q 3 4 4 4 Z M 4 13 L 20 13 Q 21 13 21 14 L 21 19 Q 21 20 20 20 L 4 20 Q 3 20 3 19 L 3 14 Q 3 13 4 13 Z M 7 7.5 L 7.1 7.5 M 7 16.5 L 7.1 16.5"; }
+        if (n == "database") { return "M 4 6 A 8 3 0 1 0 20 6 A 8 3 0 1 0 4 6 M 4 6 L 4 18 A 8 3 0 0 0 20 18 L 20 6 M 4 12 A 8 3 0 0 0 20 12"; }
+        if (n == "file-code") { return "M 6 3 L 14 3 L 19 8 L 19 21 L 6 21 Z M 14 3 L 14 8 L 19 8 M 10 13 L 8 15 L 10 17 M 14 13 L 16 15 L 14 17"; }
+        if (n == "file-archive") { return "M 6 3 L 14 3 L 19 8 L 19 21 L 6 21 Z M 14 3 L 14 8 L 19 8 M 10 7 L 10.1 7 M 10 10 L 10.1 10 M 10 13 L 10.1 13 M 9 16 L 12 16 L 12 18.5 L 9 18.5 Z"; }
+        if (n == "file-image") { return "M 4 5 L 20 5 Q 21 5 21 6 L 21 18 Q 21 19 20 19 L 4 19 Q 3 19 3 18 L 3 6 Q 3 5 4 5 Z M 9.5 10 A 1.5 1.5 0 1 0 6.5 10 A 1.5 1.5 0 1 0 9.5 10 M 21 16 L 16 11 L 7 19"; }
+        if (n == "file-text") { return "M 6 3 L 14 3 L 19 8 L 19 21 L 6 21 Z M 14 3 L 14 8 L 19 8 M 9 13 L 16 13 M 9 17 L 14 17"; }
+        if (n == "braces") { return "M 8 4 Q 5 4 5 7 L 5 10 Q 5 12 3 12 Q 5 12 5 14 L 5 17 Q 5 20 8 20 M 16 4 Q 19 4 19 7 L 19 10 Q 19 12 21 12 Q 19 12 19 14 L 19 17 Q 19 20 16 20"; }
+        if (n == "package") { return "M 12 3 L 20 7.5 L 20 16.5 L 12 21 L 4 16.5 L 4 7.5 Z M 12 12 L 20 7.5 M 12 12 L 4 7.5 M 12 12 L 12 21"; }
+        if (n == "binary") { return "M 6 5 L 10 5 L 10 11 L 6 11 Z M 14 13 L 18 13 L 18 19 L 14 19 Z M 15 5 L 17 5 L 17 11 M 7 13 L 9 13 L 9 19"; }
+        return "";
+    }
+
+    // Default stroked icon.
+    Path {
+        visible: !root.special;
+        width: root.size;
+        height: root.size;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: root.stroke-w;
+        fill: transparent;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: root.line_path(root.name);
+    }
+
+    // Filled star (favorite).
+    if root.name == "star" && root.filled : Path {
+        width: root.size;
+        height: root.size;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: root.tint;
+        commands: "M 12 3.2 L 14.7 8.7 L 20.8 9.6 L 16.4 13.9 L 17.4 20 L 12 17.1 L 6.6 20 L 7.6 13.9 L 3.2 9.6 L 9.3 8.7 Z";
+    }
+
+    // Horizontal ellipsis.
+    if root.name == "dots" : Path {
+        width: root.size;
+        height: root.size;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: root.tint;
+        commands: "M 6.4 12 A 1.4 1.4 0 1 0 3.6 12 A 1.4 1.4 0 1 0 6.4 12 Z M 13.4 12 A 1.4 1.4 0 1 0 10.6 12 A 1.4 1.4 0 1 0 13.4 12 Z M 20.4 12 A 1.4 1.4 0 1 0 17.6 12 A 1.4 1.4 0 1 0 20.4 12 Z";
+    }
+
+    // Filled dot (status indicator / bullet).
+    if root.name == "dot" : Path {
+        width: root.size;
+        height: root.size;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: root.tint;
+        commands: "M 16 12 A 4 4 0 1 0 8 12 A 4 4 0 1 0 16 12 Z";
+    }
+
+    // Ring (radio / status).
+    if root.name == "ring" : Path {
+        width: root.size;
+        height: root.size;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: root.stroke-w;
+        commands: "M 18 12 A 6 6 0 1 0 6 12 A 6 6 0 1 0 18 12 Z";
+    }
+
+    // Linux (penguin-ish blob; orange/cream like the screenshot glyph).
+    if root.name == "os-linux" : Path {
+        width: root.size;
+        height: root.size;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: #f59e0b;
+        commands: "M 12 2 Q 16 2 16 8 Q 19 11 19 17 Q 19 21 15 21 L 9 21 Q 5 21 5 17 Q 5 11 8 8 Q 8 2 12 2 Z";
+    }
+    if root.name == "os-linux" : Path {
+        width: root.size;
+        height: root.size;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: #fff7ed;
+        commands: "M 12 9 Q 15 9 15 14 Q 15 19 12 19 Q 9 19 9 14 Q 9 9 12 9 Z";
+    }
+
+    // Windows (four blue panes).
+    if root.name == "os-windows" : Path {
+        width: root.size;
+        height: root.size;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: #60a5fa;
+        commands: "M 3 4 L 11 4 L 11 11 L 3 11 Z M 13 4 L 21 4 L 21 11 L 13 11 Z M 3 13 L 11 13 L 11 20 L 3 20 Z M 13 13 L 21 13 L 21 20 L 13 20 Z";
+    }
+
+    // Local shell (four-colour tile like the screenshot OS badge).
+    if root.name == "os-local" : Rectangle {
+        width: root.size;
+        height: root.size;
+        background: transparent;
+        Rectangle { x: parent.width * 0.333; y: parent.height * 0.333; width: parent.width * 0.292; height: parent.height * 0.292; border-radius: 1px; background: #fb923c; }
+        Rectangle { x: parent.width * 0.667; y: parent.height * 0.333; width: parent.width * 0.292; height: parent.height * 0.292; border-radius: 1px; background: #4ade80; }
+        Rectangle { x: parent.width * 0.333; y: parent.height * 0.667; width: parent.width * 0.292; height: parent.height * 0.292; border-radius: 1px; background: #60a5fa; }
+        Rectangle { x: parent.width * 0.667; y: parent.height * 0.667; width: parent.width * 0.292; height: parent.height * 0.292; border-radius: 1px; background: #fbbf24; }
+    }
+
+    // macOS (simple apple-like rounded glyph).
+    if root.name == "os-mac" : Path {
+        width: root.size;
+        height: root.size;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: root.tint;
+        commands: "M 12 7 Q 10 7 8.5 8.5 Q 6 11 7 15 Q 8 19 10 19.5 Q 11 19.5 12 19 Q 13 19.5 14 19.5 Q 16 19 17 15 Q 18 11 15.5 8.5 Q 14 7 12 7 Z M 12 6.5 Q 12 4 14.2 3.2 Q 14.2 5.4 12 6.5 Z";
+    }
+}

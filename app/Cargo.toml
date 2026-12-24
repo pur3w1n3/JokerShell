@@ -26,6 +26,7 @@ jsh-session = { path = "../crates/jsh-session" }
 jsh-store = { path = "../crates/jsh-store" }
 # 跨平台文件/文本剪贴板（Windows CF_HDROP、macOS NSPasteboard、Linux X11/Wayland）。
 jsh-clipboard = { path = "../crates/jsh-clipboard" }
+jsh-prefs = { path = "../crates/jsh-prefs" }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 serde.workspace = true

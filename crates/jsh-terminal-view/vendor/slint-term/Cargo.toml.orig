@@ -1,0 +1,19 @@
+[package]
+name = "slint-term"
+description = "An embeddable Slint terminal widget"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+links = "slint_term_ui"
+
+[dependencies]
+slint-term-core.workspace = true
+slint.workspace = true
+cosmic-text = "0.19"
+arboard = { version = "3", default-features = false }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_DataExchange", "Win32_UI_WindowsAndMessaging"] }
+

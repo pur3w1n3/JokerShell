@@ -1,0 +1,2229 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Icon, BrandBadge } from "icon.slint";
+import { Mascot } from "mascot.slint";
+import { AiFormView, GraphicsFormView, McpFormView, SecurityFormView, AboutFormView, ShortcutRow } from "../types.slint";
+import { Chip, CheckRow, FakeInput, TextField, TextArea } from "primitives.slint";
+
+// Settings pages other than Appearance and Terminal. All editable pages use
+// the shared Rust-backed draft; cancel rolls back to saved settings.
+
+component Head inherits Rectangle {
+    in property <string> icon;
+    in property <string> title;
+
+    height: 22px;
+    background: transparent;
+
+    HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        spacing: 8px;
+        cross-axis-alignment: center;
+
+        Icon { name: root.icon; size: 14px; tint: Theme.accent; }
+        Text {
+            text: root.title;
+            font-size: 12px * Theme.text-scale;
+            font-weight: 600;
+            color: Theme.txt1;
+        }
+        Rectangle { height: 1px; horizontal-stretch: 1; background: Theme.line.with-alpha(0.5); }
+    }
+}
+
+component KeyRow inherits Rectangle {
+    in property <string> label;
+    in property <string> keys;
+
+    height: 30px;
+    background: transparent;
+
+    HorizontalLayout {
+        width: parent.width;
+        height: parent.height;
+        cross-axis-alignment: center;
+        spacing: 8px;
+        Text {
+            text: root.label;
+            font-size: 12px * Theme.text-scale;
+            color: Theme.txt2;
+            horizontal-stretch: 1;
+        }
+        Rectangle {
+            height: 22px;
+            width: key-txt.width + 14px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.line.with-alpha(0.8);
+            background: Theme.raised.with-alpha(0.7);
+            key-txt := Text {
+                x: 7px;
+                y: (parent.height - self.height) / 2;
+                text: root.keys;
+                font-family: "Consolas";
+                font-size: 11px * Theme.text-scale;
+                color: Theme.txt2;
+            }
+        }
+    }
+}
+
+/// 快捷键设置行：kbd 徽标 + 动作名称 +（可自定义行）「修改 / 取消」按钮。
+component ShortcutItem inherits Rectangle {
+    in property <ShortcutRow> item;
+    in property <bool> alt: false;
+    callback toggle-record();
+
+    height: 34px;
+    background: root.alt ? Theme.input.with-alpha(0.4) : transparent;
+
+    HorizontalLayout {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Rectangle {
+            height: 22px;
+            width: kbd-text.width + 14px;
+            border-radius: 5px;
+            border-width: 1px;
+            border-color: root.item.recording ? Theme.accent : Theme.line.with-alpha(0.8);
+            background: root.item.recording ? Theme.accent-dim : Theme.raised.with-alpha(0.7);
+            kbd-text := Text {
+                x: 7px;
+                y: (parent.height - self.height) / 2;
+                text: root.item.recording ? "请按下新组合键… (Esc 取消)" : root.item.keys;
+                font-family: root.item.recording ? Theme.ui-font-family : "Consolas";
+                font-size: 10.5px * Theme.text-scale;
+                color: root.item.recording ? Theme.accent : Theme.txt1;
+            }
+        }
+        Text {
+            text: root.item.label;
+            font-size: 11.5px * Theme.text-scale;
+            color: Theme.txt2;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if root.item.editable : Rectangle {
+            height: 24px;
+            width: edit-text.width + 16px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: root.item.recording ? Theme.accent : (edit-ta.has-hover ? Theme.accent : Theme.line.with-alpha(0.7));
+            background: transparent;
+            edit-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.toggle-record(); }
+            }
+            edit-text := Text {
+                x: 8px;
+                y: (parent.height - self.height) / 2;
+                text: root.item.recording ? "取消" : "修改";
+                font-size: 10.5px * Theme.text-scale;
+                color: root.item.recording ? Theme.accent : (edit-ta.has-hover ? Theme.accent : Theme.txt3);
+            }
+        }
+    }
+}
+
+/// 快捷键分组列表（全局 / 终端内 / 终端外）。
+component ShortcutListSection inherits VerticalLayout {
+    in property <string> title;
+    in property <[ShortcutRow]> rows;
+    callback toggle-record(string);
+
+    alignment: start;
+    spacing: 4px;
+    if root.rows.length > 0 : Text {
+        text: root.title;
+        font-size: 10.5px * Theme.text-scale;
+        font-weight: 600;
+        color: Theme.txt3;
+    }
+    Rectangle {
+        height: shortcut-list.height + 2px;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: transparent;
+        clip: true;
+        shortcut-list := VerticalLayout {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: shortcut-list.preferred-height;
+            spacing: 0px;
+            for row[i] in root.rows : ShortcutItem {
+                item: row;
+                alt: Math.mod(i, 2) == 0;
+                toggle-record => { root.toggle-record(row.action-id); }
+            }
+        }
+    }
+}
+
+export component SettingsOtherPages inherits VerticalLayout {
+    in property <int> page: 1;
+    // AI assistant settings (real AppSettings.ai)
+    in property <AiFormView> ai-form;
+    in property <GraphicsFormView> graphics-form;
+    in property <McpFormView> mcp-form;
+    in property <SecurityFormView> security-form;
+    in property <AboutFormView> about-form;
+    in property <[ShortcutRow]> shortcut-rows-global;
+    in property <[ShortcutRow]> shortcut-rows-terminal;
+    in property <[ShortcutRow]> shortcut-rows-outside;
+    callback shortcut-record(string);
+    callback shortcut-reset();
+    callback ai-field-edited(string, string);
+    callback ai-pick(string, string);
+    callback ai-toggle(string, bool);
+    callback ai-clear-key();
+    callback ai-test();
+    callback ai-fetch-models();
+    callback extra-edit(string, string);
+    callback extra-action(string, string);
+    // 凭证保险库（真实共享服务状态，仅 vault 页面使用）
+    in property <string> vault-mode: "vault";
+    in property <bool> vault-initialized: false;
+    in property <bool> vault-unlocked: false;
+    in property <bool> vault-busy: false;
+    in-out property <string> vault-pass: "";
+    callback vault-init();
+    callback vault-unlock();
+    callback vault-lock();
+
+    // Two-way text mirrors for the AI form fields (kept in sync with ai-form).
+    in-out property <string> ai-base-url: "";
+    in-out property <string> ai-key-input: "";
+    in-out property <string> ai-model: "";
+    in-out property <string> ai-max-tokens: "4096";
+    in-out property <string> ai-system-prompt: "";
+    in-out property <string> ai-allowed-hosts: "";
+    in-out property <string> ai-max-rounds: "8";
+    in-out property <string> ai-max-calls: "16";
+    // Mirrors for graphics / MCP / security text fields.
+    in-out property <string> gfx-fps-mirror: "30";
+    in-out property <string> rdp-share-dir-mirror: "";
+    in-out property <string> mcp-edit-id-mirror: "";
+    in-out property <string> mcp-edit-name-mirror: "";
+    in-out property <string> mcp-edit-command-mirror: "";
+    in-out property <string> mcp-edit-args-mirror: "";
+    in-out property <string> mcp-edit-env-mirror: "";
+    in-out property <string> mcp-edit-scope-hosts-mirror: "";
+    in-out property <string> mcp-edit-scope-tools-mirror: "";
+    in-out property <string> mcp-edit-scope-denied-mirror: "";
+    in-out property <string> mcp-call-tool-mirror: "";
+    in-out property <string> mcp-call-args-mirror: "{}";
+    in-out property <string> http-host-mirror: "127.0.0.1";
+    in-out property <string> http-port-mirror: "18923";
+    in-out property <string> http-tags-mirror: "";
+    in-out property <string> http-hosts-mirror: "";
+    in-out property <string> mcp-scope-query-mirror: "";
+    in-out property <string> vault-old-mirror: "";
+    in-out property <string> vault-new-mirror: "";
+    in-out property <string> vault-new-confirm-mirror: "";
+    in-out property <string> vault-export-mirror: "";
+    in-out property <string> known-hosts-text-mirror: "";
+
+    function sync-ai-mirrors() {
+        root.ai-base-url = root.ai-form.base-url;
+        root.ai-key-input = root.ai-form.key-input;
+        root.ai-model = root.ai-form.model;
+        root.ai-max-tokens = root.ai-form.max-tokens;
+        root.ai-system-prompt = root.ai-form.system-prompt;
+        root.ai-allowed-hosts = root.ai-form.allowed-hosts;
+        root.ai-max-rounds = root.ai-form.max-rounds;
+        root.ai-max-calls = root.ai-form.max-calls;
+    }
+    function sync-extra-mirrors() {
+        root.gfx-fps-mirror = root.graphics-form.fps;
+        root.rdp-share-dir-mirror = root.graphics-form.rdp-share-directory;
+        root.mcp-edit-id-mirror = root.mcp-form.edit-id;
+        root.mcp-edit-name-mirror = root.mcp-form.edit-name;
+        root.mcp-edit-command-mirror = root.mcp-form.edit-command;
+        root.mcp-edit-args-mirror = root.mcp-form.edit-args;
+        root.mcp-edit-env-mirror = root.mcp-form.edit-env;
+        root.mcp-edit-scope-hosts-mirror = root.mcp-form.edit-scope-hosts;
+        root.mcp-edit-scope-tools-mirror = root.mcp-form.edit-scope-tools;
+        root.mcp-edit-scope-denied-mirror = root.mcp-form.edit-scope-denied;
+        root.mcp-call-tool-mirror = root.mcp-form.call-tool;
+        root.mcp-call-args-mirror = root.mcp-form.call-args;
+        root.http-host-mirror = root.mcp-form.http-host;
+        root.http-port-mirror = root.mcp-form.http-port;
+        root.http-tags-mirror = root.mcp-form.http-allowed-tags;
+        root.http-hosts-mirror = root.mcp-form.http-allowed-hosts;
+        root.mcp-scope-query-mirror = root.mcp-form.scope-query;
+        root.vault-old-mirror = root.security-form.vault-old-pass;
+        root.vault-new-mirror = root.security-form.vault-new-pass;
+        root.vault-new-confirm-mirror = root.security-form.vault-new-confirm;
+        root.vault-export-mirror = root.security-form.vault-export-pass;
+        root.known-hosts-text-mirror = root.security-form.known-hosts-text;
+    }
+    function is-ok-status(s: string) -> bool {
+        return s.starts-with("连接成功");
+    }
+    function is-err-status(s: string) -> bool {
+        return s.starts-with("失败") || s.starts-with("配置无效");
+    }
+    function grant-desc(level: string) -> string {
+        if (level == "write") { return "读写级：允许写操作（创建/删除连接、文件写入、传输等），危险操作仍需确认。"; }
+        if (level == "dangerous") { return "高危级：开放危险工具（命令执行、删除、清理等），仅高危管控环境使用。"; }
+        return "只读级（默认）：仅查看类工具（会话/终端/文件/连接/审计尾部状态）。";
+    }
+    init => {
+        root.sync-ai-mirrors();
+        root.sync-extra-mirrors();
+    }
+    changed ai-form => { root.sync-ai-mirrors(); }
+    changed graphics-form => { root.sync-extra-mirrors(); }
+    changed mcp-form => { root.sync-extra-mirrors(); }
+    changed security-form => { root.sync-extra-mirrors(); }
+
+    spacing: 12px;
+
+    property <int> ai-thinking: 0;
+    property <int> ai-prompt: 0;
+    property <int> gfx-res: 1;
+    property <int> gfx-fps: 1;
+    property <int> mcp-client: 0;
+    property <int> mcp-level: 0;
+    property <bool> vault-clean-toggle: false;
+
+    // ── 快捷键 ───────────────────────────────────────────────────────────
+    if root.page == 1 : Head { icon: "grid"; title: "快捷键总览"; }
+    if root.page == 1 : VerticalLayout {
+        alignment: start;
+        width: parent.width;
+        spacing: 12px;
+
+        // 窗口关闭行为设置（对应原版快捷键页顶部项，选择后立即持久化）
+        Rectangle {
+            width: parent.width;
+            height: close-card.height + 24px;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.line.with-alpha(0.8);
+            background: Theme.input.with-alpha(0.8);
+            close-card := HorizontalLayout {
+                x: 12px;
+                y: 12px;
+                width: parent.width - 24px;
+                height: close-card.preferred-height;
+                spacing: 12px;
+                cross-axis-alignment: center;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: start;
+                    spacing: 3px;
+                    Text {
+                        text: "点击窗口关闭按钮（×）时";
+                        font-size: 12px * Theme.text-scale;
+                        font-weight: 600;
+                        color: Theme.txt1;
+                    }
+                    Text {
+                        text: "最小化到系统托盘后，后台 SSH / RDP / SMB 会话将保持连接，点击托盘图标可随时恢复。";
+                        font-size: 10.5px * Theme.text-scale;
+                        color: Theme.txt3;
+                        wrap: word-wrap;
+                    }
+                    if root.about-form.close-action-note != "" : Text {
+                        text: root.about-form.close-action-note;
+                        font-size: 10.5px * Theme.text-scale;
+                        color: Theme.txt3;
+                        wrap: word-wrap;
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 5px;
+                    cross-axis-alignment: center;
+                    Chip { label: "每次询问"; active: root.about-form.close-action == "ask"; clicked => { root.extra-action("close:action", "ask"); } }
+                    Chip { label: "最小化到托盘"; active: root.about-form.close-action == "tray"; clicked => { root.extra-action("close:action", "tray"); } }
+                    Chip { label: "直接退出"; active: root.about-form.close-action == "quit"; clicked => { root.extra-action("close:action", "quit"); } }
+                }
+            }
+        }
+
+        // 自定义提示 + 恢复默认
+        Rectangle {
+            width: parent.width;
+            height: reset-card.height + 20px;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.line.with-alpha(0.8);
+            background: Theme.input.with-alpha(0.8);
+            reset-card := HorizontalLayout {
+                x: 12px;
+                y: 10px;
+                width: parent.width - 24px;
+                height: reset-card.preferred-height;
+                spacing: 10px;
+                cross-axis-alignment: center;
+                Text {
+                    text: "点击带「修改」的快捷键即可按下新组合键自定义；Ctrl+Shift+/ 可随时打开快捷键总览。";
+                    font-size: 10.5px * Theme.text-scale;
+                    color: Theme.txt2;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
+                Rectangle {
+                    height: 26px;
+                    width: reset-text.width + 18px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: reset-ta.has-hover ? Theme.accent : Theme.line.with-alpha(0.8);
+                    background: Theme.raised.with-alpha(0.7);
+                    reset-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.shortcut-reset(); }
+                    }
+                    reset-text := Text {
+                        x: 9px;
+                        y: (parent.height - self.height) / 2;
+                        text: "恢复默认";
+                        font-size: 10.5px * Theme.text-scale;
+                        color: reset-ta.has-hover ? Theme.accent : Theme.txt2;
+                    }
+                }
+            }
+        }
+
+        ShortcutListSection {
+            title: "全局";
+            rows: root.shortcut-rows-global;
+            toggle-record(id) => { root.shortcut-record(id); }
+        }
+        ShortcutListSection {
+            title: "终端内";
+            rows: root.shortcut-rows-terminal;
+            toggle-record(id) => { root.shortcut-record(id); }
+        }
+        ShortcutListSection {
+            title: "终端外";
+            rows: root.shortcut-rows-outside;
+            toggle-record(id) => { root.shortcut-record(id); }
+        }
+    }
+
+    // ── 图形远程 ─────────────────────────────────────────────────────────
+    if root.page == 3 : Head { icon: "monitor"; title: "图形远程"; }
+    if root.page == 3 : Rectangle {
+        height: gfx-res-card.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        gfx-res-card := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: gfx-res-card.preferred-height;
+            spacing: 8px;
+            Text { text: "远程桌面分辨率"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+            Text {
+                text: "RDP/VNC 画面尺寸，默认 1600×900；修改在下次连接或重连时生效。「跟随窗口」通过 DisplayControl 动态调整（服务器不支持时保持连接时尺寸）。服务端支持档位：1280×720 / 1600×900 / 1920×1080 / 跟随窗口。";
+                font-size: 11px * Theme.text-scale;
+                color: Theme.txt2;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 6px;
+                Chip { label: "1280×720"; active: root.graphics-form.resolution == "1280x720"; clicked => { root.extra-action("gfx:resolution", "1280x720"); } }
+                Chip { label: "1600×900"; active: root.graphics-form.resolution == "1600x900"; clicked => { root.extra-action("gfx:resolution", "1600x900"); } }
+                Chip { label: "1920×1080"; active: root.graphics-form.resolution == "1920x1080"; clicked => { root.extra-action("gfx:resolution", "1920x1080"); } }
+                Chip { label: "跟随窗口"; active: root.graphics-form.resolution == "window"; clicked => { root.extra-action("gfx:resolution", "window"); } }
+            }
+            if root.graphics-form.effective != "" : Text {
+                text: root.graphics-form.effective;
+                font-family: "Consolas";
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.txt3;
+                wrap: word-wrap;
+            }
+        }
+    }
+    if root.page == 3 : Rectangle {
+        height: gfx-fps-card.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        gfx-fps-card := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: gfx-fps-card.preferred-height;
+            spacing: 8px;
+            Text { text: "帧率上限"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+            Text {
+                text: "原生画布消费服务热更新后的规格（GfxSessionSpec）：分辨率/帧率在保存设置后立即热更新，新连接与重连使用新规格。帧率允许 1–120（常用 30 / 60）。";
+                font-size: 11px * Theme.text-scale;
+                color: Theme.txt2;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Chip { label: "30 fps"; active: root.graphics-form.fps == "30"; clicked => { root.extra-action("gfx:fps", "30"); } }
+                Chip { label: "60 fps"; active: root.graphics-form.fps == "60"; clicked => { root.extra-action("gfx:fps", "60"); } }
+                Chip { label: "120 fps"; active: root.graphics-form.fps == "120"; clicked => { root.extra-action("gfx:fps", "120"); } }
+                Text { text: "自定义(1–120)"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                Rectangle {
+                    width: 84px;
+                    height: 30px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.line.with-alpha(0.8);
+                    background: Theme.input.with-alpha(0.8);
+                    TextField {
+                        text <=> root.gfx-fps-mirror;
+                        framed: false;
+                        inner-pad: 9px;
+                        width: parent.width;
+                        height: parent.height;
+                        mono: true;
+                        font-size: 12;
+                        placeholder: "30";
+                        edited(t) => { root.extra-edit("gfx:fps", t); }
+                    }
+                }
+            }
+        }
+    }
+    if root.page == 3 : Rectangle {
+        height: gfx-decode-card.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        gfx-decode-card := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: gfx-decode-card.preferred-height;
+            spacing: 8px;
+            Text { text: "视频解码与渲染路径"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+            Text {
+                text: "H.264 解码偏好：自动（默认）优先 GPU 硬解，失败自动回退 CPU；优先 GPU 但硬件不可用时回退；仅 CPU 强制软件路径（稳定/省电/兼容，无可用解码器时自动回落 AVC 软解，不阻塞 RemoteFX/位图）。原生画布由 jsh-frame-view/FrameSurface 在 CPU 路径合成。";
+                font-size: 11px * Theme.text-scale;
+                color: Theme.txt2;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 6px;
+                Chip { label: "自动（默认）"; active: root.graphics-form.decode == "auto"; clicked => { root.extra-action("gfx:decode", "auto"); } }
+                Chip { label: "优先 GPU"; active: root.graphics-form.decode == "gpu"; clicked => { root.extra-action("gfx:decode", "gpu"); } }
+                Chip { label: "仅 CPU"; active: root.graphics-form.decode == "cpu"; clicked => { root.extra-action("gfx:decode", "cpu"); } }
+            }
+        }
+    }
+    if root.page == 3 : Rectangle {
+        height: gfx-share-card.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: root.graphics-form.rdp-share-enabled ? Theme.warn.with-alpha(0.5) : Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        gfx-share-card := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: gfx-share-card.preferred-height;
+            spacing: 8px;
+            Text { text: "RDP 共享目录（驱动器重定向）"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+            Text {
+                text: "把本机一个专用小目录映射为 RDP 会话内的 \\tsclient\\J（Windows 通常同时出现一个盘符）。默认关闭 + 只读。启用会让远端会话中的任意进程读取本机该目录；读写模式还可修改/删除。请只选择专用空目录，不要包含凭证、私钥或业务文件。";
+                font-size: 11px * Theme.text-scale;
+                color: Theme.txt2;
+                wrap: word-wrap;
+            }
+            CheckRow {
+                label: root.graphics-form.rdp-share-enabled ? "启用共享目录（当前已启用）" : "启用共享目录（默认关闭，需安全确认）";
+                checked: root.graphics-form.rdp-share-enabled;
+                clicked => { root.extra-action("gfx:rdp-share-toggle", ""); }
+            }
+            if root.graphics-form.rdp-share-confirm == "enable" : Rectangle {
+                height: share-enable-warn.height + 20px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.danger.with-alpha(0.5);
+                background: Theme.danger.with-alpha(0.08);
+                share-enable-warn := VerticalLayout {
+                    alignment: start;
+                    x: 10px;
+                    y: 9px;
+                    width: parent.width - 20px;
+                    height: share-enable-warn.preferred-height;
+                    spacing: 5px;
+                    Text { text: "安全风险确认：启用共享目录"; font-size: 11px * Theme.text-scale; font-weight: 600; color: Theme.danger; }
+                    Text {
+                        text: "远端会话中的任何进程都能读取该目录（只读模式）；若切换为读写还可修改/删除。请确认目录为专用小目录并已移除敏感文件。";
+                        font-size: 10.5px * Theme.text-scale;
+                        color: Theme.txt2;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 6px;
+                        Chip { label: "确认启用"; active: true; clicked => { root.extra-action("gfx:rdp-confirm", "enable"); } }
+                        Chip { label: "取消"; clicked => { root.extra-action("gfx:rdp-confirm-cancel", ""); } }
+                    }
+                }
+            }
+            if root.graphics-form.rdp-share-enabled : VerticalLayout {
+                alignment: start;
+                width: parent.width;
+                spacing: 6px;
+                Text { text: "共享目录（留空 = <应用数据目录>/rdp-share；不存在的目录连接时会自动创建；必须是独立小目录，拒绝盘符根/用户主目录/数据目录上级/.. / UNC）"; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
+                TextField {
+                    horizontal-stretch: 1;
+                    height: 30px;
+                    mono: true;
+                    font-size: 12;
+                    text <=> root.rdp-share-dir-mirror;
+                    placeholder: "例如 D:\\rdp-share（留空使用默认目录）";
+                    edited(t) => { root.extra-edit("gfx:rdp-share-dir", t); }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 6px;
+                    cross-axis-alignment: center;
+                    Text { text: "共享模式："; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                    Chip { label: "只读（推荐）"; active: root.graphics-form.rdp-share-read-only; clicked => { root.extra-action("gfx:rdp-share-mode", "ro"); } }
+                    Chip { label: "读写"; active: !root.graphics-form.rdp-share-read-only; clicked => { root.extra-action("gfx:rdp-share-mode", "rw"); } }
+                }
+                if root.graphics-form.rdp-share-confirm == "write" : Rectangle {
+                    height: share-write-warn.height + 20px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.danger.with-alpha(0.5);
+                    background: Theme.danger.with-alpha(0.08);
+                    share-write-warn := VerticalLayout {
+                        alignment: start;
+                        x: 10px;
+                        y: 9px;
+                        width: parent.width - 20px;
+                        height: share-write-warn.preferred-height;
+                        spacing: 5px;
+                        Text { text: "确认切换为读写模式？"; font-size: 11px * Theme.text-scale; font-weight: 600; color: Theme.danger; }
+                        Text {
+                            text: "远端可修改和删除该目录中的文件；同一会话内任何进程都可访问。确认后将在保存设置时一并生效。";
+                            font-size: 10.5px * Theme.text-scale;
+                            color: Theme.txt2;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 6px;
+                            Chip { label: "确认读写"; active: true; clicked => { root.extra-action("gfx:rdp-confirm", "write"); } }
+                            Chip { label: "取消"; clicked => { root.extra-action("gfx:rdp-confirm-cancel", ""); } }
+                        }
+                    }
+                }
+                if root.graphics-form.rdp-share-read-only : Rectangle {
+                    height: share-ro-note.height + 16px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.warn.with-alpha(0.35);
+                    background: Theme.warn.with-alpha(0.07);
+                    share-ro-note := Text {
+                        x: 9px;
+                        y: 8px;
+                        width: parent.width - 18px;
+                        height: share-ro-note.preferred-height;
+                        text: "只读模式：远端只能读取/复制该目录中的文件；需要远端写入时再切换为读写（需二次确认）。";
+                        font-size: 10.5px * Theme.text-scale;
+                        color: Theme.warn;
+                        wrap: word-wrap;
+                    }
+                }
+                if !root.graphics-form.rdp-share-read-only : Rectangle {
+                    height: share-rw-note.height + 16px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.danger.with-alpha(0.45);
+                    background: Theme.danger.with-alpha(0.08);
+                    share-rw-note := Text {
+                        x: 9px;
+                        y: 8px;
+                        width: parent.width - 18px;
+                        height: share-rw-note.preferred-height;
+                        text: "读写模式：远端可修改/删除该目录内容，同一会话内任何进程都可访问。请仅使用专用小目录。";
+                        font-size: 10.5px * Theme.text-scale;
+                        color: Theme.danger;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            if root.graphics-form.gfx-error != "" : Text {
+                text: root.graphics-form.gfx-error;
+                font-size: 11px * Theme.text-scale;
+                color: Theme.danger;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // ── AI 助手 ──────────────────────────────────────────────────────────
+    if root.page == 4 : Head { icon: "ai"; title: "AI 助手"; }
+    if root.page == 4 : Rectangle {
+        height: ai-cfg.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        ai-cfg := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: ai-cfg.preferred-height;
+            spacing: 8px;
+
+            Rectangle {
+                height: ai-status-row.height + 14px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.accent.with-alpha(0.25);
+                background: Theme.accent.with-alpha(0.08);
+                ai-status-row := HorizontalLayout {
+                    x: 8px;
+                    y: 7px;
+                    width: parent.width - 16px;
+                    height: ai-status-row.preferred-height;
+                    spacing: 6px;
+                    cross-axis-alignment: center;
+                    Icon { name: "ai"; size: 13px; tint: Theme.accent; }
+                    Text {
+                        text: root.ai-form.status-text;
+                        font-size: 11px * Theme.text-scale;
+                        color: Theme.txt2;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            CheckRow {
+                label: "启用内置 AI 助手";
+                checked: root.ai-form.enabled;
+                clicked => { root.ai-toggle("enabled", !root.ai-form.enabled); }
+            }
+
+            Text { text: "供应商协议"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+            HorizontalLayout {
+                alignment: start;
+                width: parent.width;
+                spacing: 6px;
+                cross-axis-alignment: center;
+                Chip { label: "OpenAI"; active: root.ai-form.provider == "OpenAI"; clicked => { root.ai-pick("provider", "OpenAI"); } }
+                Chip { label: "Anthropic"; active: root.ai-form.provider == "Anthropic"; clicked => { root.ai-pick("provider", "Anthropic"); } }
+                Chip { label: "Ollama"; active: root.ai-form.provider == "Ollama"; clicked => { root.ai-pick("provider", "Ollama"); } }
+                Chip { label: "Echo"; active: root.ai-form.provider == "Echo"; clicked => { root.ai-pick("provider", "Echo"); } }
+                Text {
+                    text: "OpenAI 兼容端点 / Anthropic / 本地 Ollama / 无网络自测";
+                    font-size: 10.5px * Theme.text-scale;
+                    color: Theme.txt3;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+
+            if root.ai-form.show-base-url : VerticalLayout {
+                alignment: start;
+                width: parent.width;
+                spacing: 4px;
+                Text { text: "端点 Base URL"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                TextField {
+                    horizontal-stretch: 1;
+                    height: 30px;
+                    mono: true;
+                    font-size: 12;
+                    placeholder: "https://api.openai.com/v1";
+                    text <=> root.ai-base-url;
+                    edited(t) => { root.ai-field-edited("base_url", t); }
+                }
+            }
+
+            if root.ai-form.show-key : VerticalLayout {
+                alignment: start;
+                width: parent.width;
+                spacing: 4px;
+                Text { text: "API Key（仅保存在本机，不写入明文日志）"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                HorizontalLayout {
+                    width: parent.width;
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    TextField {
+                        horizontal-stretch: 1;
+                        height: 30px;
+                        mono: true;
+                        font-size: 12;
+                        password: true;
+                        placeholder: root.ai-form.key-placeholder;
+                        text <=> root.ai-key-input;
+                        edited(t) => { root.ai-field-edited("key", t); }
+                    }
+                    if root.ai-form.key-can-clear : Chip {
+                        label: root.ai-key-input.is-empty
+                            ? (root.ai-form.key-clear-pending ? "撤销清除" : "清除已保存 Key")
+                            : "清空输入";
+                        active: root.ai-form.key-clear-pending;
+                        clicked => { root.ai-clear-key(); }
+                    }
+                }
+                Text {
+                    text: root.ai-form.key-status;
+                    font-size: 10.5px * Theme.text-scale;
+                    color: root.ai-form.key-clear-pending ? Theme.warn : Theme.txt3;
+                    wrap: word-wrap;
+                }
+            }
+
+            if root.ai-form.show-model : VerticalLayout {
+                alignment: start;
+                width: parent.width;
+                spacing: 4px;
+                Text { text: "模型"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                HorizontalLayout {
+                    width: parent.width;
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    TextField {
+                        horizontal-stretch: 1;
+                        height: 30px;
+                        mono: true;
+                        font-size: 12;
+                        placeholder: "gpt-4o-mini";
+                        text <=> root.ai-model;
+                        edited(t) => { root.ai-field-edited("model", t); }
+                    }
+                    Chip {
+                        label: root.ai-form.test-busy ? "获取中…" : "获取模型";
+                        clicked => { if (!root.ai-form.test-busy) { root.ai-fetch-models(); } }
+                    }
+                }
+                if root.ai-form.fetched-models.length > 0 : Rectangle {
+                    width: parent.width;
+                    height: Math.min(112px, root.ai-form.fetched-models.length * 26px + 8px);
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.line.with-alpha(0.7);
+                    background: Theme.bg.with-alpha(0.55);
+                    clip: true;
+                    ScrollView {
+                        x: 4px;
+                        y: 4px;
+                        width: parent.width - 8px;
+                        height: parent.height - 8px;
+                        vertical-scrollbar-policy: as-needed;
+                        horizontal-scrollbar-policy: always-off;
+                        VerticalLayout {
+                            alignment: start;
+                            width: parent.width;
+                            spacing: 0px;
+                            for m in root.ai-form.fetched-models : Rectangle {
+                                height: 26px;
+                                width: parent.width;
+                                border-radius: 5px;
+                                background: m == root.ai-form.model
+                                    ? Theme.accent-dim
+                                    : (m-ta.has-hover ? Theme.raised : transparent);
+                                m-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.ai-pick("model", m); }
+                                }
+                                Text {
+                                    x: 8px;
+                                    y: (parent.height - self.height) / 2;
+                                    text: m;
+                                    font-family: "Consolas";
+                                    font-size: 10.5px * Theme.text-scale;
+                                    color: m == root.ai-form.model ? Theme.accent : Theme.txt2;
+                                    overflow: elide;
+                                    width: parent.width - 16px;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.ai-form.show-max-tokens : VerticalLayout {
+                alignment: start;
+                width: parent.width;
+                spacing: 4px;
+                Text { text: "最大输出 Token（maxTokens）"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                Rectangle {
+                    width: 140px;
+                    height: 30px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.line.with-alpha(0.8);
+                    background: Theme.input.with-alpha(0.8);
+                    TextField {
+                        text <=> root.ai-max-tokens;
+                        framed: false;
+                        inner-pad: 9px;
+                        width: parent.width;
+                        height: parent.height;
+                        mono: true;
+                        font-size: 12;
+                        edited(t) => { root.ai-field-edited("max_tokens", t); }
+                    }
+                }
+            }
+
+            if root.ai-form.provider == "Echo" : Rectangle {
+                height: 40px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.line.with-alpha(0.7);
+                background: Theme.panel.with-alpha(0.5);
+                Text {
+                    x: 10px;
+                    y: 0;
+                    width: parent.width - 20px;
+                    height: parent.height;
+                    text: "Echo 供应商无需 Base URL / 密钥 / 模型配置，用于本机链路自测。";
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.txt3;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+
+            Text { text: "思考强度（Thinking / Reasoning Effort）"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+            HorizontalLayout {
+                alignment: start;
+                width: parent.width;
+                spacing: 6px;
+                cross-axis-alignment: center;
+                Chip { label: "关闭"; active: root.ai-form.thinking == "off"; clicked => { root.ai-pick("thinking", "off"); } }
+                Chip { label: "低"; active: root.ai-form.thinking == "low"; clicked => { root.ai-pick("thinking", "low"); } }
+                Chip { label: "中"; active: root.ai-form.thinking == "medium"; clicked => { root.ai-pick("thinking", "medium"); } }
+                Chip { label: "高"; active: root.ai-form.thinking == "high"; clicked => { root.ai-pick("thinking", "high"); } }
+                Text {
+                    text: "支持 OpenAI 推理模型、Claude Extended Thinking 与 Ollama 思考模式";
+                    font-size: 10.5px * Theme.text-scale;
+                    color: Theme.txt3;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+
+            Text { text: "提示词预设（自动注入角色与排障风格）"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+            HorizontalLayout {
+                alignment: start;
+                width: parent.width;
+                spacing: 6px;
+                Chip { label: "运维排障"; active: root.ai-form.prompt-preset == "ops"; clicked => { root.ai-pick("preset", "ops"); } }
+                Chip { label: "安全审计"; active: root.ai-form.prompt-preset == "security"; clicked => { root.ai-pick("preset", "security"); } }
+                Chip { label: "脚本编写"; active: root.ai-form.prompt-preset == "script"; clicked => { root.ai-pick("preset", "script"); } }
+                Chip { label: "Windows / SMB"; active: root.ai-form.prompt-preset == "windows"; clicked => { root.ai-pick("preset", "windows"); } }
+                Chip { label: "极简命令"; active: root.ai-form.prompt-preset == "concise"; clicked => { root.ai-pick("preset", "concise"); } }
+                Chip { label: "自定义（无预设）"; active: root.ai-form.prompt-preset == ""; clicked => { root.ai-pick("preset", ""); } }
+            }
+
+            VerticalLayout {
+                alignment: start;
+                width: parent.width;
+                spacing: 4px;
+                Text { text: "附加系统提示（追加到预设与脱敏上下文之后）"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                TextArea {
+                    horizontal-stretch: 1;
+                    height: 60px;
+                    text <=> root.ai-system-prompt;
+                    placeholder: "例如：优先用中文解释，输出可直接复制的排查命令";
+                    edited(t) => { root.ai-field-edited("system_prompt", t); }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: start;
+                width: parent.width;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Chip {
+                    label: root.ai-form.test-busy ? "测试中…" : "测试连接";
+                    clicked => { if (!root.ai-form.test-busy) { root.ai-test(); } }
+                }
+                Text {
+                    text: root.ai-form.test-status;
+                    font-size: 11px * Theme.text-scale;
+                    color: root.is-ok-status(root.ai-form.test-status)
+                        ? Theme.ok
+                        : (root.is-err-status(root.ai-form.test-status) ? Theme.danger : Theme.txt3);
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                }
+            }
+            Text {
+                text: "保存设置后立即生效，并重新加载 AI 配置；测试连接/获取模型使用当前表单内容（不会自动保存）。";
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.txt3;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    if root.page == 4 : Head { icon: "shield"; title: "AI 访问控制"; }
+    if root.page == 4 : Rectangle {
+        height: ai-access.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        ai-access := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: ai-access.preferred-height;
+            spacing: 8px;
+
+            Text { text: "允许访问的机器（逗号分隔；留空=不限制，* = 通配）"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+            TextField {
+                horizontal-stretch: 1;
+                height: 30px;
+                mono: true;
+                font-size: 12;
+                placeholder: "例如：192.168.1.10, prod-*, *";
+                text <=> root.ai-allowed-hosts;
+                edited(t) => { root.ai-field-edited("allowed_hosts", t); }
+            }
+
+            Text { text: "允许的动作（全部取消勾选 = 不限制，等同于全部允许）"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+            HorizontalLayout {
+                alignment: start;
+                width: parent.width;
+                spacing: 14px;
+                cross-axis-alignment: center;
+                CheckRow {
+                    label: "读终端";
+                    checked: root.ai-form.allow-read-terminal;
+                    clicked => { root.ai-toggle("action_read_terminal", !root.ai-form.allow-read-terminal); }
+                }
+                CheckRow {
+                    label: "写终端";
+                    checked: root.ai-form.allow-write-terminal;
+                    clicked => { root.ai-toggle("action_write_terminal", !root.ai-form.allow-write-terminal); }
+                }
+                CheckRow {
+                    label: "列会话";
+                    checked: root.ai-form.allow-list-sessions;
+                    clicked => { root.ai-toggle("action_list_sessions", !root.ai-form.allow-list-sessions); }
+                }
+                CheckRow {
+                    label: "列文件";
+                    checked: root.ai-form.allow-file-list;
+                    clicked => { root.ai-toggle("action_file_list", !root.ai-form.allow-file-list); }
+                }
+                CheckRow {
+                    label: "读文件";
+                    checked: root.ai-form.allow-file-read;
+                    clicked => { root.ai-toggle("action_file_read", !root.ai-form.allow-file-read); }
+                }
+            }
+            CheckRow {
+                label: "写操作需确认（写终端等动作由后端弹出确认框，不静默执行）";
+                checked: root.ai-form.require-confirm-write;
+                clicked => { root.ai-toggle("require_confirm_write", !root.ai-form.require-confirm-write); }
+            }
+
+            Rectangle { height: 1px; width: parent.width; background: Theme.line.with-alpha(0.5); }
+
+            CheckRow {
+                label: "启用 AI 自动调用工具（function calling，仅做读写 / 安全分级）";
+                checked: root.ai-form.auto-tools;
+                clicked => { root.ai-toggle("auto_tools", !root.ai-form.auto-tools); }
+            }
+            Text {
+                text: "开启后 AI 可自动读取终端、列会话与文件；执行命令写 / 危险操作由 AI 侧弹出确认卡片，用户确认后才执行。";
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.txt3;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                width: parent.width;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Text { text: "最大轮数（1–32，默认 8）"; font-size: 11px * Theme.text-scale; color: Theme.txt2; horizontal-stretch: 1; }
+                Rectangle {
+                    width: 72px;
+                    height: 28px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.line.with-alpha(0.8);
+                    background: Theme.input.with-alpha(0.8);
+                    TextField {
+                        text <=> root.ai-max-rounds;
+                        framed: false;
+                        inner-pad: 8px;
+                        width: parent.width;
+                        height: parent.height;
+                        mono: true;
+                        font-size: 12;
+                        edited(t) => { root.ai-field-edited("max_rounds", t); }
+                    }
+                }
+            }
+            HorizontalLayout {
+                width: parent.width;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Text { text: "最大调用次数（1–64，默认 16）"; font-size: 11px * Theme.text-scale; color: Theme.txt2; horizontal-stretch: 1; }
+                Rectangle {
+                    width: 72px;
+                    height: 28px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.line.with-alpha(0.8);
+                    background: Theme.input.with-alpha(0.8);
+                    TextField {
+                        text <=> root.ai-max-calls;
+                        framed: false;
+                        inner-pad: 8px;
+                        width: parent.width;
+                        height: parent.height;
+                        mono: true;
+                        font-size: 12;
+                        edited(t) => { root.ai-field-edited("max_calls", t); }
+                    }
+                }
+            }
+            Text {
+                text: "超出最大轮数 / 调用次数后 AI 自动停止并提示。API Key 仅保存在本机服务设置中，不回显完整内容、不写入日志或 Toast。";
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.txt3;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // ── MCP 服务（仅保留内置 HTTP 服务端）────────────────────────────────
+    if root.page == 5 : Head { icon: "ai"; title: "MCP HTTP 服务"; }
+    if root.page == 5 : Rectangle {
+        height: mcp-client-cfg-card.preferred-height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        mcp-client-cfg-card := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: mcp-client-cfg-card.preferred-height;
+            spacing: 8px;
+
+            Text { text: "外部客户端配置（MCP Streamable HTTP）"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+            Text { text: "启用下方内置 MCP HTTP 服务后，将对应 JSON 粘贴到外部 AI 客户端配置文件即可接入。"; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 6px;
+                cross-axis-alignment: center;
+                Chip { label: "Claude Desktop"; active: root.mcp-form.client-kind == 0; clicked => { root.extra-action("mcp:config-mode", "0"); root.extra-action("mcp:client-kind", "0"); } }
+                Chip { label: "Cursor"; active: root.mcp-form.client-kind == 1; clicked => { root.extra-action("mcp:config-mode", "0"); root.extra-action("mcp:client-kind", "1"); } }
+                Chip { label: "Cline"; active: root.mcp-form.client-kind == 2; clicked => { root.extra-action("mcp:config-mode", "0"); root.extra-action("mcp:client-kind", "2"); } }
+                Chip { label: "VS Code"; active: root.mcp-form.client-kind == 3; clicked => { root.extra-action("mcp:config-mode", "0"); root.extra-action("mcp:client-kind", "3"); } }
+                Chip { label: "通用 JSON"; active: root.mcp-form.client-kind == 4; clicked => { root.extra-action("mcp:config-mode", "0"); root.extra-action("mcp:client-kind", "4"); } }
+                Chip { label: "复制配置"; clicked => { root.extra-action("mcp:copy-config", ""); } }
+            }
+            Rectangle {
+                width: parent.width;
+                height: 124px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.line.with-alpha(0.6);
+                background: Theme.bg.with-alpha(0.65);
+                clip: true;
+                mcp-cfg-scroll := ScrollView {
+                    x: 8px;
+                    y: 6px;
+                    width: parent.width - 16px;
+                    height: parent.height - 12px;
+                    vertical-scrollbar-policy: as-needed;
+                    horizontal-scrollbar-policy: always-off;
+                    VerticalLayout {
+                        alignment: start;
+                        width: mcp-cfg-scroll.visible-width;
+                        Text {
+                            text: root.mcp-form.config-json;
+                            font-family: "Consolas";
+                            font-size: 10px * Theme.text-scale;
+                            color: Theme.txt2;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+            Text { text: "配置文件位置：" + root.mcp-form.client-config-path; font-size: 10px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
+        }
+    }
+
+    if root.page == 5 : Rectangle {
+        height: mcp-http-card.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: root.mcp-form.http-running ? Theme.ok.with-alpha(0.4) : Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        mcp-http-card := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: mcp-http-card.preferred-height;
+            spacing: 8px;
+
+            HorizontalLayout {
+                width: parent.width;
+                spacing: 6px;
+                cross-axis-alignment: center;
+                Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.mcp-form.http-running ? Theme.ok : Theme.txt3; }
+                Text { text: "内置 MCP HTTP 服务（复用当前 GUI 进程）"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; horizontal-stretch: 1; }
+                Rectangle {
+                    height: 20px;
+                    width: http-state-txt.width + 12px;
+                    border-radius: 10px;
+                    background: (root.mcp-form.http-running ? Theme.ok : Theme.txt3).with-alpha(0.15);
+                    http-state-txt := Text {
+                        x: 6px;
+                        y: (parent.height - self.height) / 2;
+                        text: root.mcp-form.http-running ? "运行中" : "已停止";
+                        font-size: 9.5px * Theme.text-scale;
+                        font-weight: 600;
+                        color: root.mcp-form.http-running ? Theme.ok : Theme.txt3;
+                    }
+                }
+            }
+            Text {
+                text: "在 GUI 进程内暴露 MCP Streamable HTTP 端点（与 GUI 共用会话/凭证），强制 Bearer Token 鉴权。修改开关/地址/端口/权限级别/授权范围后点击「应用并保存」实时生效，或底部「保存设置」。";
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.txt3;
+                wrap: word-wrap;
+            }
+            if root.mcp-form.http-status-label != "" : Text {
+                text: root.mcp-form.http-status-label;
+                font-family: "Consolas";
+                font-size: 10.5px * Theme.text-scale;
+                color: root.mcp-form.http-running ? Theme.ok : Theme.txt2;
+                wrap: word-wrap;
+            }
+            CheckRow {
+                label: "启用内置 MCP HTTP 服务（默认关闭）";
+                checked: root.mcp-form.http-enabled;
+                clicked => { root.extra-action("mcp-http:toggle-enabled", ""); }
+            }
+            HorizontalLayout {
+                width: parent.width;
+                spacing: 6px;
+                cross-axis-alignment: center;
+                Chip { label: root.mcp-form.http-busy ? "处理中…" : "应用并保存"; active: true; enabled: !root.mcp-form.http-busy; clicked => { root.extra-action("mcp-http:apply", ""); } }
+                Chip { label: "停止服务"; enabled: !root.mcp-form.http-busy; clicked => { root.extra-action("mcp-http:stop", ""); } }
+                Chip { label: "轮换 Token"; enabled: !root.mcp-form.http-busy; clicked => { root.extra-action("mcp-http:rotate", ""); } }
+                Chip { label: "刷新审计"; enabled: !root.mcp-form.http-busy; clicked => { root.extra-action("mcp:refresh-audit", ""); } }
+            }
+            HorizontalLayout {
+                width: parent.width;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                VerticalLayout {
+                    alignment: start;
+                    horizontal-stretch: 1;
+                    spacing: 3px;
+                    Text { text: "监听地址（默认 127.0.0.1；0.0.0.0/指定网卡为非回环，强制 Token）"; font-size: 10px * Theme.text-scale; color: Theme.txt3; }
+                    TextField {
+                        horizontal-stretch: 1;
+                        height: 29px;
+                        mono: true;
+                        font-size: 11.5;
+                        text <=> root.http-host-mirror;
+                        placeholder: "127.0.0.1";
+                        edited(t) => { root.extra-edit("mcp-http:host", t); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: start;
+                    width: 104px;
+                    spacing: 3px;
+                    Text { text: "端口（1024–65535）"; font-size: 10px * Theme.text-scale; color: Theme.txt3; }
+                    TextField {
+                        horizontal-stretch: 1;
+                        height: 29px;
+                        mono: true;
+                        font-size: 11.5;
+                        text <=> root.http-port-mirror;
+                        placeholder: "18923";
+                        edited(t) => { root.extra-edit("mcp-http:port", t); }
+                    }
+                }
+            }
+            if root.mcp-form.http-host != "127.0.0.1" && root.mcp-form.http-host != "localhost" : Rectangle {
+                width: parent.width;
+                height: 38px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.warn.with-alpha(0.45);
+                background: Theme.warn.with-alpha(0.08);
+                Text {
+                    x: 8px;
+                    y: 0;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    text: "非回环监听地址 " + root.mcp-form.http-host + "：可能被局域网/外部连接，强制 Bearer Token 鉴权并自动生成 Token，请确认防火墙与网络边界。";
+                    font-size: 10px * Theme.text-scale;
+                    color: Theme.warn;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+            HorizontalLayout {
+                alignment: start;
+                width: parent.width;
+                spacing: 6px;
+                cross-axis-alignment: center;
+                Text { text: "授权级别"; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; }
+                Chip { label: "只读（默认）"; active: root.mcp-form.http-grant-level == "read"; clicked => { root.extra-action("mcp-http:grant", "read"); } }
+                Chip { label: "读写"; active: root.mcp-form.http-grant-level == "write"; clicked => { root.extra-action("mcp-http:grant", "write"); } }
+                Chip { label: "高危"; active: root.mcp-form.http-grant-level == "dangerous"; clicked => { root.extra-action("mcp-http:grant", "dangerous"); } }
+            }
+            Text { text: root.grant-desc(root.mcp-form.http-grant-level); font-size: 10.5px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
+            CheckRow {
+                label: "允许访问工作根目录外的本机路径（local-fs；应用 data/ 与日志始终拒绝）";
+                checked: root.mcp-form.http-allow-local-fs;
+                clicked => { root.extra-action("mcp-http:toggle-local-fs", ""); }
+            }
+            Text { text: "方式一：授权标签（逗号或换行分隔；留空=不限，用于生成 --mcp-allow tag:<分组>）"; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; }
+            TextArea {
+                horizontal-stretch: 1;
+                height: 44px;
+                mono: true;
+                font-size: 11;
+                text <=> root.http-tags-mirror;
+                placeholder: "例如 生产环境, 研发";
+                edited(t) => { root.extra-edit("mcp-http:tags", t); }
+            }
+            if root.mcp-form.scope-tags.length > 0 : HorizontalLayout {
+                width: parent.width;
+                spacing: 4px;
+                alignment: start;
+                Text { text: "按分组勾选"; font-size: 10px * Theme.text-scale; color: Theme.txt3; vertical-alignment: center; }
+                for tg in root.mcp-form.scope-tags : Chip {
+                    label: (tg.selected ? "✓ " : "") + tg.name;
+                    active: tg.selected;
+                    clicked => { root.extra-action("mcp-http:toggle-tag", tg.name); }
+                }
+            }
+            Text { text: "方式二：授权主机（逗号或换行分隔；留空=不限，用于生成 --mcp-allow host:<值>，支持 * 通配）"; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; }
+            TextArea {
+                horizontal-stretch: 1;
+                height: 44px;
+                mono: true;
+                font-size: 11;
+                text <=> root.http-hosts-mirror;
+                placeholder: "例如 192.168.1.10, prod-*";
+                edited(t) => { root.extra-edit("mcp-http:hosts", t); }
+            }
+            HorizontalLayout {
+                width: parent.width;
+                spacing: 6px;
+                cross-axis-alignment: center;
+                Text { text: "从已有连接筛选勾选（按名称/地址）"; font-size: 10px * Theme.text-scale; color: Theme.txt3; horizontal-stretch: 1; }
+                Rectangle {
+                    width: 200px;
+                    height: 26px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Theme.line.with-alpha(0.8);
+                    background: Theme.input.with-alpha(0.8);
+                    TextField {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        framed: false;
+                        inner-pad: 8px;
+                        font-size: 11;
+                        placeholder: "筛选连接名或 IP…";
+                        text <=> root.mcp-scope-query-mirror;
+                        edited(t) => { root.extra-edit("mcp-scope:query", t); }
+                    }
+                }
+            }
+            if root.mcp-form.scope-profiles.length > 0 : Rectangle {
+                width: parent.width;
+                height: 108px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.line.with-alpha(0.6);
+                background: Theme.input.with-alpha(0.55);
+                ScrollView {
+                    x: 6px;
+                    y: 5px;
+                    width: parent.width - 12px;
+                    height: parent.height - 10px;
+                    vertical-scrollbar-policy: as-needed;
+                    horizontal-scrollbar-policy: always-off;
+                    VerticalLayout {
+                        alignment: start;
+                        width: parent.width;
+                        spacing: 2px;
+                        for pf in root.mcp-form.scope-profiles : CheckRow {
+                            label: (pf.selected ? "✓ " : "") + (pf.name == "" ? pf.address : pf.name) + " · " + pf.address + " [" + pf.protocol + "]" + (pf.group == "" ? "" : " · " + pf.group);
+                            checked: pf.selected;
+                            clicked => { root.extra-action("mcp-http:toggle-profile", pf.id); }
+                        }
+                    }
+                }
+            }
+            if root.mcp-form.scope-profiles.length == 0 : Text { text: "没有匹配的已保存连接"; font-size: 10px * Theme.text-scale; color: Theme.txt3; }
+
+            Rectangle {
+                width: parent.width;
+                height: http-token-box.height + 18px;
+                border-radius: 9px;
+                border-width: 1px;
+                border-color: Theme.line.with-alpha(0.7);
+                background: Theme.panel.with-alpha(0.65);
+                http-token-box := VerticalLayout {
+                    alignment: start;
+                    x: 9px;
+                    y: 8px;
+                    width: parent.width - 18px;
+                    height: http-token-box.preferred-height;
+                    spacing: 5px;
+                    HorizontalLayout {
+                        width: parent.width;
+                        spacing: 6px;
+                        cross-axis-alignment: center;
+                        Icon { name: "key"; size: 12px; tint: Theme.accent; }
+                        Text { text: "强制鉴权（Bearer Auth Token）"; font-size: 11px * Theme.text-scale; font-weight: 600; color: Theme.txt1; horizontal-stretch: 1; }
+                        if root.mcp-form.http-has-token && root.mcp-form.http-visible-token == "" : Chip { label: "查看历史 Token"; enabled: !root.mcp-form.http-busy; clicked => { root.extra-action("mcp-http:reveal", ""); } }
+                        if root.mcp-form.http-visible-token != "" : Chip { label: "复制 Token"; clicked => { root.extra-action("mcp-http:copy-token", ""); } }
+                        if root.mcp-form.http-visible-token != "" : Chip { label: "隐藏"; clicked => { root.extra-action("mcp-http:hide-token", ""); } }
+                    }
+                    if root.mcp-form.http-has-token : Text { text: "已保存 Token（掩码）：" + root.mcp-form.http-token-mask; font-family: "Consolas"; font-size: 10.5px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
+                    if !root.mcp-form.http-has-token : Text { text: "尚未生成 Token；首次启动 HTTP 服务或轮换 Token 时自动生成并加密保存到凭证保险库。"; font-size: 10px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
+                    if root.mcp-form.http-visible-token != "" : Rectangle {
+                        width: parent.width;
+                        height: vis-token.height + 14px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Theme.accent.with-alpha(0.4);
+                        background: Theme.bg.with-alpha(0.65);
+                        vis-token := Text {
+                            x: 8px;
+                            y: 7px;
+                            width: parent.width - 16px;
+                            height: vis-token.preferred-height;
+                            text: root.mcp-form.http-visible-token;
+                            font-family: "Consolas";
+                            font-size: 10.5px * Theme.text-scale;
+                            color: Theme.accent;
+                            wrap: word-wrap;
+                        }
+                    }
+                    if root.mcp-form.http-visible-token != "" : Text { text: "Token 仅本次显示，不写入日志或截图；关闭设置/隐藏后需凭主口令重新查看。"; font-size: 10px * Theme.text-scale; color: Theme.warn; wrap: word-wrap; }
+                    if root.mcp-form.http-auth-requires-pass : Text { text: "当前凭证后端为保险库：查看历史 Token 需输入主口令（密码弹窗）。"; font-size: 9.5px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
+                }
+            }
+            if root.mcp-form.http-error != "" : Rectangle {
+                height: http-err.height + 16px;
+                width: parent.width;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.danger.with-alpha(0.45);
+                background: Theme.danger.with-alpha(0.08);
+                http-err := Text {
+                    x: 8px;
+                    y: 8px;
+                    width: parent.width - 16px;
+                    height: http-err.preferred-height;
+                    text: root.mcp-form.http-error;
+                    font-size: 10.5px * Theme.text-scale;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                }
+            }
+            HorizontalLayout {
+                width: parent.width;
+                spacing: 6px;
+                cross-axis-alignment: center;
+                Text { text: "MCP 审计（只读最近 100 条）"; font-size: 11px * Theme.text-scale; font-weight: 600; color: Theme.txt2; horizontal-stretch: 1; }
+                Chip { label: "刷新"; clicked => { root.extra-action("mcp:refresh-audit", ""); } }
+                Chip { label: "打开完整日志目录"; clicked => { root.extra-action("audit:open-log-dir", ""); } }
+            }
+            Text { text: root.mcp-form.audit-path; font-family: "Consolas"; font-size: 9.5px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
+            Rectangle {
+                width: parent.width;
+                height: 86px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.line.with-alpha(0.6);
+                background: Theme.bg.with-alpha(0.55);
+                clip: true;
+                ScrollView {
+                    x: 8px;
+                    y: 5px;
+                    width: parent.width - 16px;
+                    height: parent.height - 10px;
+                    vertical-scrollbar-policy: as-needed;
+                    horizontal-scrollbar-policy: always-off;
+                    Text {
+                        width: parent.width;
+                        text: root.mcp-form.audit-tail == "" ? "暂无可读审计记录（MCP 写入/调用审计后在此显示尾部 100 条，完整记录见日志目录）" : root.mcp-form.audit-tail;
+                        font-family: "Consolas";
+                        font-size: 9.5px * Theme.text-scale;
+                        color: Theme.txt2;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 凭证保险库 ───────────────────────────────────────────────────────
+    if root.page == 6 : Head { icon: "lock"; title: "凭证保险库"; }
+    if root.page == 6 : Rectangle {
+        height: vault1.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        vault1 := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: vault1.preferred-height;
+            spacing: 8px;
+
+            HorizontalLayout {
+                alignment: start;
+                cross-axis-alignment: center;
+                spacing: 8px;
+                Text { text: "本机加密保险库"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+                Rectangle { horizontal-stretch: 1; }
+                Rectangle {
+                    height: 20px;
+                    width: vstat.width + 14px;
+                    border-radius: 10px;
+                    background: (root.vault-mode == "vault" ? (root.vault-unlocked ? Theme.ok : Theme.warn) : Theme.txt3).with-alpha(0.15);
+                    vstat := Text {
+                        x: 7px;
+                        y: (parent.height - self.height) / 2;
+                        text: root.vault-mode == "memory"
+                            ? "仅内存凭证"
+                            : (root.vault-mode == "keyring"
+                                ? "系统钥匙串"
+                                : (root.vault-mode == "unavailable"
+                                    ? "不可用"
+                                    : (root.vault-unlocked ? "已解锁" : (root.vault-initialized ? "已锁定" : "未初始化"))));
+                        font-size: 11px * Theme.text-scale;
+                        font-weight: 600;
+                        color: root.vault-mode == "vault" ? (root.vault-unlocked ? Theme.ok : Theme.warn) : Theme.txt2;
+                    }
+                }
+            }
+            Text {
+                text: "凭证由共享服务（jsh-app-service / jsh-store）使用 Argon2id + AES-256-GCM 加密后保存在本机保险库；主口令不落盘、不写日志。";
+                font-size: 11px * Theme.text-scale;
+                color: Theme.txt2;
+                wrap: word-wrap;
+            }
+            KeyRow {
+                label: "凭证后端";
+                keys: root.vault-mode == "vault"
+                    ? "本机加密保险库（vault）"
+                    : (root.vault-mode == "keyring" ? "系统钥匙串（keyring）" : (root.vault-mode == "memory" ? "内存（不落盘）" : "不可用"));
+            }
+            KeyRow {
+                label: "保险库状态";
+                keys: root.vault-mode != "vault"
+                    ? "不适用"
+                    : (root.vault-unlocked
+                        ? "已解锁（可保存/读取凭证）"
+                        : (root.vault-initialized ? "已初始化，需要主口令解锁" : "未初始化（首次使用需设置主口令）"));
+            }
+            KeyRow { label: "加密算法"; keys: "Argon2id + AES-256-GCM"; }
+
+            if root.vault-mode == "vault" && !root.vault-unlocked : VerticalLayout {
+                alignment: start;
+                spacing: 6px;
+                Text {
+                    text: root.vault-initialized
+                        ? "保险库当前已锁定：输入主口令解锁后才能新建/编辑连接中的密码/私钥，或修改主口令/导出。"
+                        : "首次使用：输入主口令（至少 8 个字符）初始化保险库；初始化后会生成本机自动解锁文件 vault.key。";
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.txt3;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    cross-axis-alignment: center;
+                    spacing: 8px;
+                    TextField {
+                        horizontal-stretch: 1;
+                        height: 32px;
+                        text <=> root.vault-pass;
+                        placeholder: root.vault-initialized ? "主口令" : "设置主口令（至少 8 个字符）";
+                        password: true;
+                        font-size: 12;
+                    }
+                    Rectangle {
+                        height: 32px;
+                        width: vbtn.width + 28px;
+                        border-radius: 8px;
+                        background: root.vault-busy ? Theme.accent.with-alpha(0.5) : (vbtn-ta.has-hover ? Theme.accent-bright : Theme.accent);
+                        vbtn-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            enabled: !root.vault-busy;
+                            clicked => {
+                                if (!root.vault-busy) {
+                                    if (root.vault-initialized) { root.vault-unlock(); } else { root.vault-init(); }
+                                }
+                            }
+                        }
+                        vbtn := Text {
+                            x: 14px;
+                            y: (parent.height - self.height) / 2;
+                            text: root.vault-busy ? "处理中…" : (root.vault-initialized ? "解锁保险库" : "初始化保险库");
+                            font-size: 12px * Theme.text-scale;
+                            font-weight: 600;
+                            color: Theme.on-accent;
+                        }
+                    }
+                }
+            }
+
+            if root.vault-mode == "vault" && root.vault-unlocked : HorizontalLayout {
+                alignment: start;
+                cross-axis-alignment: center;
+                spacing: 8px;
+                Chip {
+                    label: root.vault-busy ? "处理中…" : "锁定保险库";
+                    clicked => { if (!root.vault-busy) { root.vault-lock(); } }
+                }
+                Text {
+                    text: "修改主口令 / 加密导出等需要主口令；锁定后内存 DK 被清除，下次保存凭证前需重新解锁。";
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.txt3;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+
+            if root.vault-mode != "vault" : Text {
+                text: root.vault-mode == "memory"
+                    ? "当前为仅内存凭证后端（自测/临时模式），进程退出后凭证丢失。"
+                    : (root.vault-mode == "keyring" ? "当前使用系统钥匙串后端：凭证由系统密钥服务保护，无需保险库主口令。" : "当前凭证后端不可用，请检查环境配置。");
+                font-size: 11px * Theme.text-scale;
+                color: Theme.txt3;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    if root.page == 6 && root.vault-mode == "vault" && root.vault-unlocked : Rectangle {
+        height: vault-change-card.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        vault-change-card := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: vault-change-card.preferred-height;
+            spacing: 7px;
+            Text { text: "修改主口令"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+            Text {
+                text: "校验原主口令通过后才能修改；修改后会重新加密凭证并更新本机自动解锁文件 vault.key。请妥善保管新口令；丢失将无法恢复已保存凭证。";
+                font-size: 11px * Theme.text-scale;
+                color: Theme.txt3;
+                wrap: word-wrap;
+            }
+            Text { text: "当前主口令（校验通过后才可修改）"; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; }
+            TextField {
+                horizontal-stretch: 1;
+                height: 30px;
+                password: true;
+                font-size: 12;
+                text <=> root.vault-old-mirror;
+                placeholder: "当前主口令";
+                edited(t) => { root.extra-edit("vault:old", t); }
+            }
+            Text { text: "新主口令（至少 8 个字符）"; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; }
+            TextField {
+                horizontal-stretch: 1;
+                height: 30px;
+                password: true;
+                font-size: 12;
+                text <=> root.vault-new-mirror;
+                placeholder: "新主口令（≥ 8 字符）";
+                edited(t) => { root.extra-edit("vault:new", t); }
+            }
+            Text { text: "再次输入新主口令"; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; }
+            TextField {
+                horizontal-stretch: 1;
+                height: 30px;
+                password: true;
+                font-size: 12;
+                text <=> root.vault-new-confirm-mirror;
+                placeholder: "确认新主口令";
+                edited(t) => { root.extra-edit("vault:new-confirm", t); }
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Chip {
+                    label: root.security-form.vault-aux-busy ? "处理中…" : "校验原口令并修改";
+                    enabled: !root.security-form.vault-aux-busy;
+                    clicked => { root.extra-action("vault:change-pass", ""); }
+                }
+                Text { text: "密码仅在内存中短暂使用，结果返回后清空输入框。"; font-size: 10px * Theme.text-scale; color: Theme.txt3; }
+            }
+            if root.security-form.vault-change-error != "" : Text {
+                text: root.security-form.vault-change-error;
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.danger;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    if root.page == 6 && root.vault-mode == "vault" && root.vault-unlocked : Rectangle {
+        height: vault-export-card.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        vault-export-card := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: vault-export-card.preferred-height;
+            spacing: 7px;
+            Text { text: "加密导出凭证"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+            Text {
+                text: "导出前需输入当前主口令（或 vault.key 口令）验证。导出内容为包含敏感凭证的 JSON 文件，不会显示在界面/日志中；点击导出后在弹窗中输入目标文件路径，写入后立即清空口令。";
+                font-size: 11px * Theme.text-scale;
+                color: Theme.txt3;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                width: parent.width;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                TextField {
+                    horizontal-stretch: 1;
+                    height: 30px;
+                    password: true;
+                    font-size: 12;
+                    text <=> root.vault-export-mirror;
+                    placeholder: "当前主口令（用于验证导出）";
+                    edited(t) => { root.extra-edit("vault:export-pass", t); }
+                }
+                Chip {
+                    label: root.security-form.vault-aux-busy ? "处理中…" : "导出到文件…";
+                    enabled: !root.security-form.vault-aux-busy;
+                    clicked => { root.extra-action("vault:export", ""); }
+                }
+            }
+            if root.security-form.vault-export-status != "" : Text {
+                text: root.security-form.vault-export-status;
+                font-size: 10.5px * Theme.text-scale;
+                color: root.security-form.vault-export-status.starts-with("导出失败") ? Theme.danger : Theme.ok;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // ── 主机密钥 known_hosts ─────────────────────────────────────────────
+    if root.page == 7 : Head { icon: "shield-check"; title: "主机密钥 (known_hosts)"; }
+    if root.page == 7 : Rectangle {
+        height: hk.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        hk := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: hk.preferred-height;
+            spacing: 8px;
+            Text {
+                text: "导入 OpenSSH known_hosts：支持标准行、[host]:port 与哈希主机名（|1|salt|hash），跳过注释与空行。新增条目直接写入；已有相同主机但指纹不同时先报告冲突且默认不覆盖，确认来源可信后才可追加（非替换，公钥并存）。";
+                font-size: 11px * Theme.text-scale;
+                color: Theme.txt2;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Chip { label: "选择文件并导入…"; active: true; clicked => { root.extra-action("known-hosts:pick-path", ""); } }
+                Chip { label: "导入下方文本"; enabled: root.known-hosts-text-mirror != ""; clicked => { root.extra-action("known-hosts:import-text", ""); } }
+                if root.security-form.known-hosts-has-result : Chip { label: "清空结果"; clicked => { root.extra-action("known-hosts:clear", ""); } }
+            }
+            TextArea {
+                horizontal-stretch: 1;
+                height: 112px;
+                mono: true;
+                font-size: 11;
+                text <=> root.known-hosts-text-mirror;
+                placeholder: "粘贴 known_hosts 内容，例如：\nexample.com ssh-ed25519 AAAAC3Nza...\n[example.com]:2222 SHA256:...";
+                edited(t) => { root.extra-edit("known_hosts:text", t); }
+            }
+            if root.security-form.known-hosts-error != "" : Text {
+                text: root.security-form.known-hosts-error;
+                font-size: 11px * Theme.text-scale;
+                color: Theme.danger;
+                wrap: word-wrap;
+            }
+            if root.security-form.known-hosts-has-result : Rectangle {
+                height: kh-result.height + 20px;
+                width: parent.width;
+                border-radius: 9px;
+                border-width: 1px;
+                border-color: root.security-form.known-hosts-has-conflicts ? Theme.warn.with-alpha(0.45) : Theme.line.with-alpha(0.7);
+                background: Theme.panel.with-alpha(0.72);
+                kh-result := VerticalLayout {
+                    alignment: start;
+                    x: 10px;
+                    y: 10px;
+                    width: parent.width - 20px;
+                    height: kh-result.preferred-height;
+                    spacing: 6px;
+                    Text { text: "导入结果"; font-size: 11.5px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+                    Text {
+                        text: root.security-form.known-hosts-summary;
+                        font-family: "Consolas";
+                        font-size: 10.5px * Theme.text-scale;
+                        color: Theme.txt2;
+                        wrap: word-wrap;
+                    }
+                    if root.security-form.known-hosts-has-conflicts : VerticalLayout {
+                        alignment: start;
+                        width: parent.width;
+                        spacing: 5px;
+                        Text {
+                            text: "检测到已有主机不同指纹冲突：默认未覆盖。若确认来源可信并确实需要追加，请二次确认（追加为并存公钥，不删除旧记录）。";
+                            font-size: 10.5px * Theme.text-scale;
+                            color: Theme.warn;
+                            wrap: word-wrap;
+                        }
+                        Rectangle {
+                            width: parent.width;
+                            height: 96px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.line.with-alpha(0.6);
+                            background: Theme.bg.with-alpha(0.55);
+                            clip: true;
+                            ScrollView {
+                                x: 8px;
+                                y: 5px;
+                                width: parent.width - 16px;
+                                height: parent.height - 10px;
+                                vertical-scrollbar-policy: as-needed;
+                                horizontal-scrollbar-policy: always-off;
+                                Text {
+                                    width: parent.width;
+                                    text: root.security-form.known-hosts-conflicts;
+                                    font-family: "Consolas";
+                                    font-size: 9.5px * Theme.text-scale;
+                                    color: Theme.txt2;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        Chip { label: "确认并追加冲突条目"; active: true; clicked => { root.extra-action("known-hosts:append-conflicts", ""); } }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 审计日志 ─────────────────────────────────────────────────────────
+    if root.page == 8 : Head { icon: "list"; title: "审计日志"; }
+    if root.page == 8 : Rectangle {
+        height: audit-logging.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        audit-logging := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: audit-logging.preferred-height;
+            spacing: 8px;
+            Text { text: "全局审计日志开关"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+            Text {
+                text: "日志写入本机数据目录 logs/（按日期/时间分层），不含凭证密码；凭证/私钥绝不写入日志。保存设置后通过 audit.configure 热更新开关（无需重启）。";
+                font-size: 11px * Theme.text-scale;
+                color: Theme.txt2;
+                wrap: word-wrap;
+            }
+            CheckRow {
+                label: "开启全局审计日志总开关（关闭后两类日志均不写入）";
+                checked: root.security-form.logging-enabled;
+                clicked => { root.extra-action("logging:toggle", "enabled"); }
+            }
+            CheckRow {
+                label: "记录传输上传 / 下载（transfers.log：时间 + 主机 + IP + 方向 + 本地/目标路径）";
+                checked: root.security-form.logging-transfer;
+                clicked => { root.extra-action("logging:toggle", "transfer"); }
+            }
+            CheckRow {
+                label: "记录终端命令与回显（commands.log：时间 + 主机 + IP + CMD/OUT；隐私记录来源显示 privacy/***）";
+                checked: root.security-form.logging-command;
+                clicked => { root.extra-action("logging:toggle", "command"); }
+            }
+            Rectangle {
+                height: 44px;
+                width: parent.width;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.line.with-alpha(0.6);
+                background: Theme.panel.with-alpha(0.55);
+                Text {
+                    x: 9px;
+                    y: 0;
+                    width: parent.width - 18px;
+                    height: parent.height;
+                    text: "隐私记录 vs 合规：隐私模式会隐藏客户端身份并保持日志来源为 privacy/***；关闭隐私后仍记录来源信息以便安全审计追溯。";
+                    font-size: 10.5px * Theme.text-scale;
+                    color: Theme.txt3;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                Chip { label: "刷新 MCP 审计"; clicked => { root.extra-action("mcp:refresh-audit", ""); } }
+                Chip { label: "打开日志目录"; clicked => { root.extra-action("audit:open-log-dir", ""); } }
+            }
+        }
+    }
+    if root.page == 8 : Rectangle {
+        height: audit-mcp.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        audit-mcp := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: audit-mcp.preferred-height;
+            spacing: 7px;
+            Text { text: "MCP 审计（只读最近 100 条，完整记录见日志目录）"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+            Text { text: root.mcp-form.audit-path; font-family: "Consolas"; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
+            Text { text: "MCP 工具写入/调用审计（摘要/时间/会话）由服务端写入 mcp-audit.log；此处只读展示末尾记录，不显示凭证。"; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
+            Rectangle {
+                width: parent.width;
+                height: 150px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.line.with-alpha(0.6);
+                background: Theme.bg.with-alpha(0.55);
+                clip: true;
+                ScrollView {
+                    x: 8px;
+                    y: 6px;
+                    width: parent.width - 16px;
+                    height: parent.height - 12px;
+                    vertical-scrollbar-policy: as-needed;
+                    horizontal-scrollbar-policy: always-off;
+                    Text {
+                        width: parent.width;
+                        text: root.mcp-form.audit-tail == "" ? "暂无可读记录；MCP 调用工具后在此显示末尾 100 条。" : root.mcp-form.audit-tail;
+                        font-family: "Consolas";
+                        font-size: 9.5px * Theme.text-scale;
+                        color: Theme.txt2;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 会话清理 ─────────────────────────────────────────────────────────
+    if root.page == 9 : Head { icon: "trash"; title: "会话清理"; }
+    if root.page == 9 : Rectangle {
+        height: cleanup-card.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: root.security-form.cleanup-enabled ? Theme.warn.with-alpha(0.5) : Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        cleanup-card := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: cleanup-card.preferred-height;
+            spacing: 8px;
+            Text { text: "会话关闭清理"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+            Text {
+                text: "会话关闭时清理本会话在本机留下的痕迹（不影响其它会话，也不清空目录）。启用后可按设置执行本地审计清理；服务端自动清理会在 SSH 登录成功后向目标下发自动清理命令，擦除本次登录写入的 utmp/wtmp/btmp/lastlog/auth 中本会话条目。";
+                font-size: 11px * Theme.text-scale;
+                color: Theme.txt2;
+                wrap: word-wrap;
+            }
+            CheckRow {
+                label: "启用会话关闭清理总开关（默认关闭，高危，需二次确认）";
+                checked: root.security-form.cleanup-enabled;
+                clicked => { root.extra-action("cleanup:toggle", "enabled"); }
+            }
+            CheckRow {
+                label: "清理该会话审计日志（commands.log / transfers.log 中该会话 sid 行，不影响其它会话记录）";
+                checked: root.security-form.cleanup-purge-audit;
+                clicked => { root.extra-action("cleanup:toggle", "purge_audit"); }
+            }
+            CheckRow {
+                label: "启用服务端自动清理（SSH 登录记录擦除；需目标 root 或 sudo NOPASSWD，默认开启但需总开关）";
+                checked: root.security-form.cleanup-server;
+                clicked => { root.extra-action("cleanup:toggle", "server"); }
+            }
+            if root.security-form.cleanup-confirm != "" : Rectangle {
+                height: cleanup-confirm-box.height + 20px;
+                width: parent.width;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.danger.with-alpha(0.55);
+                background: Theme.danger.with-alpha(0.09);
+                cleanup-confirm-box := VerticalLayout {
+                    alignment: start;
+                    x: 10px;
+                    y: 10px;
+                    width: parent.width - 20px;
+                    height: cleanup-confirm-box.preferred-height;
+                    spacing: 5px;
+                    Text { text: "高危操作确认：会话清理 / 服务端登录记录擦除"; font-size: 11.5px * Theme.text-scale; font-weight: 600; color: Theme.danger; }
+                    Text {
+                        text: root.security-form.cleanup-confirm == "server"
+                            ? "启用服务端自动清理后，SSH 会话登录成功会在目标上执行命令擦除本次登录记录（utmp/wtmp/btmp/lastlog/auth），需要目标 root 或 sudo -n NOPASSWD；失败自动跳过。请确认你拥有目标系统的合法授权。"
+                            : "启用会话清理总开关后，关闭会话将按设置清理本机痕迹，并可能对远端执行登录记录擦除（若开启服务端清理）。该操作不可恢复，请确认用于授权的演练/清理场景。";
+                        font-size: 10.5px * Theme.text-scale;
+                        color: Theme.txt2;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 6px;
+                        Chip { label: "确认启用"; active: true; clicked => { root.extra-action("cleanup:confirm", root.security-form.cleanup-confirm); } }
+                        Chip { label: "取消"; clicked => { root.extra-action("cleanup:confirm-cancel", ""); } }
+                    }
+                }
+            }
+            if root.security-form.cleanup-enabled : Rectangle {
+                height: cleanup-warn.height + 16px;
+                width: parent.width;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.warn.with-alpha(0.4);
+                background: Theme.warn.with-alpha(0.07);
+                cleanup-warn := Text {
+                    x: 9px;
+                    y: 8px;
+                    width: parent.width - 18px;
+                    height: cleanup-warn.preferred-height;
+                    text: "已启用会话清理（保存设置后生效）。自动清理由会话关闭触发；MCP 客户端 dangerous 授权也可直接调用 ssh_server_modify 操作目标端。执行记录写入 commands.log（SERVER-CHANGE）。";
+                    font-size: 10.5px * Theme.text-scale;
+                    color: Theme.warn;
+                    wrap: word-wrap;
+                }
+            }
+            Text {
+                text: "清理服务端是高危能力：未获取目标系统合法授权时请保持关闭。关闭总开关只是不自动执行，不会隐藏已有记录。";
+                font-size: 10px * Theme.text-scale;
+                color: Theme.txt3;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // ── 关于与更新 ───────────────────────────────────────────────────────
+    if root.page == 10 : Head { icon: "info"; title: "关于与更新"; }
+    if root.page == 10 : Rectangle {
+        height: about1.height + 24px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line.with-alpha(0.7);
+        background: Theme.input.with-alpha(0.6);
+        about1 := VerticalLayout {
+            alignment: start;
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: about1.preferred-height;
+            spacing: 7px;
+            HorizontalLayout {
+                alignment: start;
+                spacing: 12px;
+                cross-axis-alignment: center;
+                // 关于页吉祥物：原版 Mascot state="cheer" size=64
+                Mascot {
+                    state: "cheer";
+                    size: 64px;
+                }
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 3px;
+                    Text { text: "JokerShell"; font-size: 16px * Theme.text-scale; font-weight: 700; color: Theme.txt1; }
+                    Text { text: "版本 " + root.about-form.version + " · 原生桌面预览"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                    Text { text: root.about-form.build-info; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                    Text { text: "面向运维的远程连接工作台"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                }
+            }
+            Rectangle { height: 3px; }
+            HorizontalLayout {
+                spacing: 8px;
+                width: parent.width;
+                cross-axis-alignment: center;
+                Chip { label: "检查更新"; active: true; clicked => { root.extra-action("about:check-update", ""); } }
+                Chip { label: "打开更新面板"; clicked => { root.extra-action("about:open-update", ""); } }
+                Chip { label: "复制数据目录"; clicked => { root.extra-action("about:copy-data-dir", ""); } }
+                Chip { label: "打开数据目录"; clicked => { root.extra-action("about:open-data-dir", ""); } }
+                Chip { label: "导入旧版偏好文件…"; clicked => { root.extra-action("about:import-legacy-prefs", ""); } }
+            }
+            Text { text: "数据目录：" + root.about-form.data-dir; font-family: "Consolas"; font-size: 10.5px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
+            if root.about-form.data-migration-note != "" : Text {
+                text: root.about-form.data-migration-note;
+                font-size: 10px * Theme.text-scale;
+                color: Theme.txt3;
+                wrap: word-wrap;
+            }
+            if root.about-form.update-channel != "" : Text {
+                text: "更新渠道：" + root.about-form.update-channel;
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.txt2;
+                wrap: word-wrap;
+            }
+            if root.about-form.update-channel-note != "" : Text {
+                text: root.about-form.update-channel-note;
+                font-size: 10px * Theme.text-scale;
+                color: Theme.txt3;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                width: parent.width;
+                cross-axis-alignment: center;
+                Text { text: "原生偏好："; font-size: 11px * Theme.text-scale; color: Theme.txt2; }
+                if root.about-form.prefs-protected : Chip {
+                    label: "备份原文件并重置默认偏好…";
+                    active: true;
+                    clicked => { root.extra-action("about:prefs-backup-reset", ""); }
+                }
+                if root.about-form.prefs-can-retry : Chip {
+                    label: "立即重新保存";
+                    active: true;
+                    clicked => { root.extra-action("about:prefs-retry-save", ""); }
+                }
+                if root.about-form.prefs-status == "" : Text { text: "已同步"; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; }
+            }
+            if root.about-form.prefs-status != "" : Text {
+                text: root.about-form.prefs-status;
+                font-size: 10.5px * Theme.text-scale;
+                color: root.about-form.prefs-attention ? Theme.warn : Theme.txt3;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                width: parent.width;
+                cross-axis-alignment: center;
+                Text { text: "关闭窗口时："; font-size: 11px * Theme.text-scale; color: Theme.txt2; }
+                Chip { label: "询问"; active: root.about-form.close-action == "ask"; clicked => { root.extra-action("close:action", "ask"); } }
+                Chip { label: "最小化到托盘"; active: root.about-form.close-action == "tray"; clicked => { root.extra-action("close:action", "tray"); } }
+                Chip { label: "直接退出"; active: root.about-form.close-action == "quit"; clicked => { root.extra-action("close:action", "quit"); } }
+            }
+            if root.about-form.close-action-note != "" : Text {
+                text: root.about-form.close-action-note;
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.txt3;
+                wrap: word-wrap;
+            }
+            if root.about-form.update-status != "" : Text {
+                text: root.about-form.update-status;
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.warn;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                width: parent.width;
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: arch.height + 20px;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.line.with-alpha(0.6);
+                    background: Theme.panel.with-alpha(0.6);
+                    arch := VerticalLayout {
+                        alignment: start;
+                        height: arch.preferred-height;
+                        x: 10px; y: 10px; width: parent.width - 20px; spacing: 4px;
+                        Text { text: "技术架构"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+                        Text { text: "Rust 异步核心（tokio + EventBus）+ 共享应用服务 + Slint 原生桌面；终端由 slint-term 驱动，图形由 jsh-frame-view 驱动。"; font-size: 10.5px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: proto-sum.height + 20px;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.line.with-alpha(0.6);
+                    background: Theme.panel.with-alpha(0.6);
+                    proto-sum := VerticalLayout {
+                        alignment: start;
+                        height: proto-sum.preferred-height;
+                        x: 10px; y: 10px; width: parent.width - 20px; spacing: 4px;
+                        Text { text: "多协议支持"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+                        Text { text: "SSH / SFTP、RDP（TLS + CredSSP NLA）、VNC（RFB / VeNCrypt）、FTP / FTPS、SMB、Telnet 与本机终端。"; font-size: 10.5px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
+                    }
+                }
+            }
+            Rectangle {
+                height: sec.height + 20px;
+                width: parent.width;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.line.with-alpha(0.6);
+                background: Theme.panel.with-alpha(0.6);
+                sec := VerticalLayout {
+                    alignment: start;
+                    height: sec.preferred-height;
+                    x: 10px; y: 10px; width: parent.width - 20px; spacing: 4px;
+                    Text { text: "凭证与数据安全"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+                    Text { text: "默认使用 Argon2id + AES-256-GCM 加密凭证保险库；隐私记录、按会话清理与访问控制默认保持最小授权。"; font-size: 10.5px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
+                }
+            }
+            Text { text: "开源组件与许可：" + root.about-form.licenses; font-size: 10px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
+        }
+    }
+}

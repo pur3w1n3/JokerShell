@@ -160,11 +160,8 @@ pub struct ProfileProxyDto {
 }
 
 pub(crate) fn profile_dto(store: &jsh_store::AppStore, p: &ConnectionProfile) -> ProfileDto {
-    let username = store
-        .credential(&p.credential_ref)
-        .map(|c| c.username)
-        .unwrap_or_default();
-    let auth_method = match store.credential(&p.credential_ref) {
+    let credential = store.credential(&p.credential_ref);
+    let auth_method = match &credential {
         Ok(c) => match &c.secret {
             Secret::Password(_) => "password".to_string(),
             Secret::PrivateKey { .. } => "publickey".to_string(),
@@ -174,6 +171,7 @@ pub(crate) fn profile_dto(store: &jsh_store::AppStore, p: &ConnectionProfile) ->
         },
         Err(_) => "unknown".to_string(),
     };
+    let username = credential.map(|c| c.username).unwrap_or_default();
     ProfileDto {
         id: p.id.get().to_string(),
         name: p.name.clone(),
@@ -267,7 +265,8 @@ fn serial_config_json_from_profile(p: &ConnectionProfile) -> Option<SerialConfig
     })
 }
 
-#[tauri::command]
+// 刷新连接列表可能需要读取多个系统凭证，在后台执行，避免阻塞终端首屏。
+#[tauri::command(async)]
 pub fn list_profiles(state: State<AppState>) -> Vec<ProfileDto> {
     let Some(s) = &state.store else {
         return Vec::new();
@@ -1348,7 +1347,7 @@ pub fn toggle_fav(state: State<AppState>, id: String) -> Result<bool, String> {
 /// `group` 为 None / 空串 / 纯空白表示清除分组；非法分组名返回明确错误。
 /// 记录连接成功使用时间：复用 profile tags，不改数据库 schema。
 /// `used` 保留给旧版本/旧数据，`used:<unix_ms>` 供「最近使用」排序。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn mark_profile_used(state: State<AppState>, id: String) -> Result<u64, String> {
     let pid = id
         .parse::<u64>()
@@ -1407,11 +1406,15 @@ pub fn list_groups(state: State<AppState>) -> Vec<String> {
 /// 成败由 session:ready / app:error 事件告知前端。
 #[tauri::command]
 pub async fn connect(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    connect_impl(&state, &id).await
+    start_connection(&state, &id, true).await
 }
 
 /// 无 UI 可调用的连接实现（MCP 服务端复用）。
 pub async fn connect_impl(state: &AppState, id: &str) -> Result<(), String> {
+    start_connection(state, id, false).await
+}
+
+async fn start_connection(state: &AppState, id: &str, gui: bool) -> Result<(), String> {
     let pid = id
         .parse::<u64>()
         .map(ProfileId)
@@ -1426,6 +1429,16 @@ pub async fn connect_impl(state: &AppState, id: &str) -> Result<(), String> {
         profile.protocol,
         profile.name
     );
+    // GUI 的 SSH 失败由发起连接的 Promise 接收，避免其它标签的错误关闭等待中的标签。
+    // 成功仍由 SessionReady 发布。MCP 保留投递命令后立即返回的语义。
+    if gui && profile.protocol == Protocol::Ssh {
+        return state
+            .runtime
+            .open_session(pid, jsh_core::TabId::next())
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+    }
     if profile.protocol == Protocol::Ftp {
         return crate::ftp::connect_ftp(state, &profile).await;
     }
@@ -3957,7 +3970,8 @@ pub async fn read_remote_file_impl(
     }
     let fs = state
         .runtime
-        .sftp_of(sid)
+        .ensure_sftp(sid)
+        .await
         .ok_or("当前会话不支持 SFTP，无法在编辑器中打开")?;
     let meta = fs.stat(path).await.map_err(|e| e.to_string())?;
     check_edit_size(meta.size)?;
@@ -4012,7 +4026,8 @@ pub async fn write_remote_file_impl(
     }
     let fs = state
         .runtime
-        .sftp_of(sid)
+        .ensure_sftp(sid)
+        .await
         .ok_or("当前会话不支持 SFTP，无法保存")?;
     // offset=0 时 SFTP write 带 TRUNCATE，整文件覆盖。
     fs.write(path, 0, content.as_bytes())
@@ -4630,7 +4645,8 @@ pub async fn file_mkdir_impl(state: &AppState, sid: &str, path: &str) -> Result<
         .map_err(|_| "无效会话")?;
     let fs = state
         .runtime
-        .sftp_of(sid)
+        .ensure_sftp(sid)
+        .await
         .ok_or("当前会话不支持 SFTP，无法新建目录")?;
     fs.mkdir(path).await.map_err(|e| e.to_string())
 }
@@ -4658,7 +4674,8 @@ pub async fn file_rename_impl(
         .map_err(|_| "无效会话")?;
     let fs = state
         .runtime
-        .sftp_of(sid)
+        .ensure_sftp(sid)
+        .await
         .ok_or("当前会话不支持 SFTP，无法重命名")?;
     fs.rename(from, to).await.map_err(|e| e.to_string())
 }
@@ -4680,7 +4697,8 @@ pub async fn file_remove_impl(state: &AppState, sid: &str, path: &str) -> Result
         .map_err(|_| "无效会话")?;
     let fs = state
         .runtime
-        .sftp_of(sid)
+        .ensure_sftp(sid)
+        .await
         .ok_or("当前会话不支持 SFTP，无法删除")?;
     // SFTP FileSystem::remove 对目录递归删除，并带根路径护栏。
     fs.remove(path).await.map_err(|e| e.to_string())
@@ -4879,7 +4897,8 @@ pub async fn download_compressed_impl(
     }
     let meta = state
         .runtime
-        .sftp_of(sid_num)
+        .ensure_sftp(sid_num)
+        .await
         .ok_or("无 SFTP 会话")?
         .stat(&remote_archive)
         .await
@@ -5419,6 +5438,109 @@ pub fn import_profiles(
         imported += 1;
     }
     Ok(imported)
+}
+
+/// 导出旧版 WebView 界面偏好迁移文件（仅九项白名单 UI 键；不含密码/凭证/终端内容）。
+/// 父目录不存在时自动创建；同目录临时文件写满并 sync 后 rename，Windows 目标已存在时
+/// 先备份旧文件再替换、失败回滚，任何失败都会清理临时文件。返回写入的 UTF-8 字节数。
+#[tauri::command]
+pub fn export_legacy_ui_preferences(
+    entries: std::collections::BTreeMap<String, String>,
+    path: String,
+) -> Result<usize, String> {
+    let json = jsh_prefs::export_from_local_storage(&entries).map_err(|e| e.to_string())?;
+    if path.trim().is_empty() || path.contains('\0') {
+        return Err("导出路径无效（不能为空或包含 NUL 字符）".into());
+    }
+    let dest = std::path::Path::new(&path);
+    let Some(file_name) = dest.file_name() else {
+        return Err("导出路径缺少文件名".into());
+    };
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败: {e}"))?;
+
+    use std::io::Write;
+    static EXPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let bytes = json.as_bytes();
+    let mut tmp_path = None;
+    let mut seq = 0u64;
+    for _ in 0..8 {
+        seq = EXPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{}.tmp-{}-{}",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            seq
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                let write_res = (|| -> std::io::Result<()> {
+                    file.write_all(bytes)?;
+                    file.sync_all()
+                })();
+                drop(file);
+                if let Err(e) = write_res {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(format!("写入迁移文件失败: {e}"));
+                }
+                tmp_path = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建临时导出文件失败: {e}")),
+        }
+    }
+    let Some(tmp) = tmp_path else {
+        return Err("创建临时导出文件失败".into());
+    };
+
+    let replace_res = (|| -> std::io::Result<()> {
+        match std::fs::rename(&tmp, dest) {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                #[cfg(windows)]
+                {
+                    if dest.exists() {
+                        let backup = parent.join(format!(
+                            ".{}.bak-{}-{}",
+                            file_name.to_string_lossy(),
+                            std::process::id(),
+                            seq
+                        ));
+                        std::fs::rename(dest, &backup)?;
+                        match std::fs::rename(&tmp, dest) {
+                            Ok(()) => {
+                                let _ = std::fs::remove_file(&backup);
+                                Ok(())
+                            }
+                            Err(second_err) => {
+                                let _ = std::fs::rename(&backup, dest);
+                                Err(second_err)
+                            }
+                        }
+                    } else {
+                        Err(first_err)
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    Err(first_err)
+                }
+            }
+        }
+    })();
+    if let Err(e) = replace_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换迁移文件失败: {e}"));
+    }
+    Ok(bytes.len())
 }
 
 // ─── 工作区保存 / 恢复 ───────────────────────────────────────────────────

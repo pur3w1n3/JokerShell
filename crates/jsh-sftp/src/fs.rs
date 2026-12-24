@@ -1,9 +1,11 @@
 //! SFTP 文件系统：实现 jsh-core 的 FileSystem trait。
 
 use async_trait::async_trait;
+use russh_sftp::client::fs::File as SftpFile;
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::OpenFlags;
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::Mutex;
 
 use jsh_core::FileSystem;
 use jsh_core::{DomainError, FileEntry, FileMeta, Result};
@@ -36,15 +38,34 @@ fn child_path(parent: &str, name: &str) -> String {
     }
 }
 
+/// 复用中的远端流式句柄：避免分块读写（transfer / preview）每 64–256KB 重复 OPEN/CLOSE。
+struct CachedStream {
+    path: String,
+    is_write: bool,
+    pos: u64,
+    file: SftpFile,
+}
+
 /// 包装 russh-sftp 会话，提供稳定的文件系统端口实现。
 pub struct SftpFileSystem {
     session: SftpSession,
+    /// 最多缓存 4 个并发流式句柄（LRU），避免双任务并发上传/下载/预览时互相驱逐。
+    streams: Mutex<Vec<CachedStream>>,
 }
 
 impl SftpFileSystem {
     /// 从已建立的 SFTP 会话构造。
     pub fn new(session: SftpSession) -> Self {
-        Self { session }
+        Self {
+            session,
+            streams: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// 路径被删除/重命名/改权限时释放可能缓存的同路径句柄。
+    async fn invalidate_stream(&self, path: &str) {
+        let mut guard = self.streams.lock().await;
+        guard.retain(|c| c.path != path);
     }
 
     /// 在已有 SSH 会话上开启 sftp subsystem 并创建会话。
@@ -120,25 +141,56 @@ impl SftpFileSystem {
 #[async_trait]
 impl FileSystem for SftpFileSystem {
     async fn readdir(&self, path: &str) -> Result<Vec<FileEntry>> {
+        // 刷新目录前释放可能打开的写句柄，确保刚写入的新文件已关闭落盘。
+        self.streams.lock().await.retain(|c| !c.is_write);
         let entries = self
             .session
             .read_dir(path)
             .await
             .map_err(|e| DomainError::protocol("sftp", format!("列目录失败: {e}")))?;
-        Ok(entries
-            .into_iter()
-            .map(|e| FileEntry {
-                name: e.file_name(),
-                path: e.path(),
-                is_dir: e.file_type().is_dir(),
-                size: e.metadata().size.unwrap_or(0),
-                permissions: None,
+        // 上限保护：如 /usr/bin 含数百个软链时避免逐个 RTT 拖慢整目录加载。
+        const MAX_SYMLINK_STATS: usize = 32;
+        let mut symlink_stats = 0usize;
+        let mut out = Vec::new();
+        for e in entries {
+            let name = e.file_name();
+            let entry_path = e.path();
+            let ft = e.file_type();
+            let meta = e.metadata();
+            let mut is_dir = ft.is_dir();
+            let mut size = meta.size.unwrap_or(0);
+            let mut permissions = meta.permissions;
+            // 符号链接（如 Ubuntu 根目录下 /bin -> usr/bin、/lib -> usr/lib）：
+            // 通过 stat（跟随链接）探测目标是否为目录，使目录树能直接展开进入；
+            // 死链、无权限或超出上限时静默回退为原条目，不影响整目录加载。
+            if ft.is_symlink() && symlink_stats < MAX_SYMLINK_STATS {
+                symlink_stats += 1;
+                let probe_path = child_path(path, &name);
+                if let Ok(target) = self.session.metadata(&probe_path).await {
+                    is_dir = target.file_type().is_dir();
+                    if let Some(s) = target.size {
+                        size = s;
+                    }
+                    if target.permissions.is_some() {
+                        permissions = target.permissions;
+                    }
+                }
+            }
+            out.push(FileEntry {
+                name,
+                path: entry_path,
+                is_dir,
+                size,
+                permissions: permissions.map(|p| format!("{:04o}", p & 0o7777)),
                 modified_at: None,
-            })
-            .collect())
+            });
+        }
+        Ok(out)
     }
 
     async fn stat(&self, path: &str) -> Result<FileMeta> {
+        // 先释放同路径写句柄，确保 stat 读到最新已刷盘大小。
+        self.invalidate_stream(path).await;
         let meta = self
             .session
             .metadata(path)
@@ -148,48 +200,118 @@ impl FileSystem for SftpFileSystem {
             path: path.into(),
             is_dir: meta.file_type().is_dir(),
             size: meta.size.unwrap_or(0),
-            permissions: None,
+            permissions: meta.permissions.map(|p| format!("{:04o}", p & 0o7777)),
         })
     }
 
     async fn read(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let mut file = self
-            .session
-            .open_with_flags(path, OpenFlags::READ)
-            .await
-            .map_err(|e| DomainError::protocol("sftp", format!("打开文件失败: {e}")))?;
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .map_err(|e| DomainError::protocol("sftp", format!("定位失败: {e}")))?;
+        const MAX_CACHED_STREAMS: usize = 4;
+        let mut guard = self.streams.lock().await;
+        let idx = if let Some(pos) = guard.iter().position(|c| !c.is_write && c.path == path) {
+            pos
+        } else {
+            if guard.len() >= MAX_CACHED_STREAMS {
+                guard.remove(0);
+            }
+            let file = self
+                .session
+                .open_with_flags(path, OpenFlags::READ)
+                .await
+                .map_err(|e| DomainError::protocol("sftp", format!("打开文件失败: {e}")))?;
+            guard.push(CachedStream {
+                path: path.to_string(),
+                is_write: false,
+                pos: 0,
+                file,
+            });
+            guard.len() - 1
+        };
+        let cached = &mut guard[idx];
+        if cached.pos != offset {
+            if let Err(e) = cached.file.seek(std::io::SeekFrom::Start(offset)).await {
+                guard.remove(idx);
+                return Err(DomainError::protocol("sftp", format!("定位失败: {e}")));
+            }
+            cached.pos = offset;
+        }
         let mut buf = vec![0u8; len];
-        let n = file
-            .read(&mut buf)
-            .await
-            .map_err(|e| DomainError::protocol("sftp", format!("读取失败: {e}")))?;
-        buf.truncate(n);
-        Ok(buf)
+        match cached.file.read(&mut buf).await {
+            Ok(n) => {
+                buf.truncate(n);
+                cached.pos += n as u64;
+                if n == 0 {
+                    guard.remove(idx);
+                }
+                Ok(buf)
+            }
+            Err(e) => {
+                guard.remove(idx);
+                Err(DomainError::protocol("sftp", format!("读取失败: {e}")))
+            }
+        }
     }
 
     async fn write(&self, path: &str, offset: u64, data: &[u8]) -> Result<()> {
-        let flags = if offset == 0 {
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE
+        const MAX_CACHED_STREAMS: usize = 4;
+        let mut guard = self.streams.lock().await;
+        let idx = if offset > 0 {
+            if let Some(pos) = guard.iter().position(|c| c.is_write && c.path == path) {
+                pos
+            } else {
+                if guard.len() >= MAX_CACHED_STREAMS {
+                    guard.remove(0);
+                }
+                let file = self
+                    .session
+                    .open_with_flags(path, OpenFlags::WRITE)
+                    .await
+                    .map_err(|e| DomainError::protocol("sftp", format!("打开文件失败: {e}")))?;
+                guard.push(CachedStream {
+                    path: path.to_string(),
+                    is_write: true,
+                    pos: 0,
+                    file,
+                });
+                guard.len() - 1
+            }
         } else {
-            OpenFlags::WRITE
+            guard.retain(|c| c.path != path);
+            if guard.len() >= MAX_CACHED_STREAMS {
+                guard.remove(0);
+            }
+            let file = self
+                .session
+                .open_with_flags(path, OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE)
+                .await
+                .map_err(|e| DomainError::protocol("sftp", format!("打开文件失败: {e}")))?;
+            guard.push(CachedStream {
+                path: path.to_string(),
+                is_write: true,
+                pos: 0,
+                file,
+            });
+            guard.len() - 1
         };
-        let mut file = self
-            .session
-            .open_with_flags(path, flags)
-            .await
-            .map_err(|e| DomainError::protocol("sftp", format!("打开文件失败: {e}")))?;
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .map_err(|e| DomainError::protocol("sftp", format!("定位失败: {e}")))?;
-        file.write_all(data)
-            .await
-            .map_err(|e| DomainError::protocol("sftp", format!("写入失败: {e}")))?;
-        file.flush()
-            .await
-            .map_err(|e| DomainError::protocol("sftp", format!("刷新失败: {e}")))?;
+        let cached = &mut guard[idx];
+        if cached.pos != offset {
+            if let Err(e) = cached.file.seek(std::io::SeekFrom::Start(offset)).await {
+                guard.remove(idx);
+                return Err(DomainError::protocol("sftp", format!("定位失败: {e}")));
+            }
+            cached.pos = offset;
+        }
+        if let Err(e) = cached.file.write_all(data).await {
+            guard.remove(idx);
+            return Err(DomainError::protocol("sftp", format!("写入失败: {e}")));
+        }
+        cached.pos += data.len() as u64;
+        if data.is_empty() {
+            if let Err(e) = cached.file.flush().await {
+                guard.remove(idx);
+                return Err(DomainError::protocol("sftp", format!("刷新失败: {e}")));
+            }
+            guard.remove(idx);
+        }
         Ok(())
     }
 
@@ -201,6 +323,8 @@ impl FileSystem for SftpFileSystem {
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
+        self.invalidate_stream(from).await;
+        self.invalidate_stream(to).await;
         self.session
             .rename(from, to)
             .await
@@ -208,6 +332,7 @@ impl FileSystem for SftpFileSystem {
     }
 
     async fn remove(&self, path: &str) -> Result<()> {
+        self.invalidate_stream(path).await;
         // 先按“文件 / 符号链接 / 空目录”尝试：这是绝大多数情况下的快速路径。
         if self.session.remove_file(path).await.is_ok() {
             return Ok(());
@@ -229,6 +354,18 @@ impl FileSystem for SftpFileSystem {
                 .await
                 .map_err(|e| DomainError::protocol("sftp", format!("删除失败: {e}")))
         }
+    }
+
+    async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
+        self.invalidate_stream(path).await;
+        let attrs = FileAttributes {
+            permissions: Some(mode & 0o7777),
+            ..Default::default()
+        };
+        self.session
+            .set_metadata(path, attrs)
+            .await
+            .map_err(|e| DomainError::protocol("sftp", format!("修改权限失败: {e}")))
     }
 }
 

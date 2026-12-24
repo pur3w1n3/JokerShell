@@ -1,0 +1,104 @@
+// Global theme tokens. Defaults mirror ui/src/index.css (`@theme` block);
+// app.rs overwrites every property from the selected background / accent /
+// terminal theme and typography settings whenever the preview changes.
+export global Theme {
+    // ── surface tokens ────────────────────────────────────────────────────
+    in-out property <color> bg: #0b1016;
+    in-out property <color> panel: #101822;
+    in-out property <color> raised: #17212e;
+    in-out property <color> input: #0d141c;
+    in-out property <color> line: #1e2a38;
+    in-out property <color> linehi: #35485e;
+    in-out property <color> txt1: #e8eef5;
+    in-out property <color> txt2: #9fb0c0;
+    in-out property <color> txt3: #6b7c90;
+    in-out property <color> accent: #2dd4a7;
+    /// UI font family name (set on the root Window `default-font-family`).
+    in-out property <string> ui-font-family: "Segoe UI";
+    /// Modal overlay scrim color (with alpha, set from Rust).
+    in-out property <color> scrim: #0a0f14;
+    // ── 毛玻璃 / 液态玻璃特效参数（对应原版 CSS backdrop-filter 与 inset 高光）──
+    /// 全屏模态遮罩的毛玻璃模糊半径（原版 .jsh-overlay: blur(8px)）。
+    in-out property <length> blur-scrim: 8px;
+    /// 顶栏 / 浮层卡片的毛玻璃模糊半径（原版 backdrop-blur / backdrop-blur-sm）。
+    in-out property <length> blur-bar: 8px;
+    in-out property <length> blur-sm: 4px;
+    /// 对话框面板的毛玻璃模糊半径（原版 backdrop-blur-md: 12px）。
+    in-out property <length> blur-panel: 12px;
+    /// 玻璃顶边 1px 白色高光（原版 inset 0 1px 0 rgba(255,255,255,6~7%)）。
+    in-out property <color> glass-highlight: #ffffff12;
+    /// 主按钮强调色辉光（原版 shadow-[0_4px_14px_-6px_var(--color-accent)]）。
+    in-out property <color> accent-glow: #2dd4a773;
+    /// 卡片悬停时的柔和深阴影（原版 hover:shadow-[0_10px_30px_-18px_rgba(0,0,0,0.9)]）。
+    in-out property <color> card-shadow: #000000b3;
+    /// 浮层 / 弹窗深度阴影（原版 shadow-2xl / jsh-glass-card）。
+    in-out property <color> dialog-shadow: #000000c7;
+    /// Accent color blended 12% toward white (top-bar badge gradient start).
+    in-out property <color> accent-bright: #4fe0b8;
+    in-out property <color> accent-dim: #17342f;
+    in-out property <color> on-accent: #05201a;
+    in-out property <color> ok: #4ade80;
+    in-out property <color> warn: #fbbf24;
+    in-out property <color> danger: #f87171;
+    in-out property <color> onterm: #e8eef5;
+    in-out property <color> term-bg: #0a0e13;
+    in-out property <color> term-fg: #d8e2ec;
+    in-out property <color> term-cursor: #2dd4a7;
+    in-out property <color> icon-blue: #6cb2f0;
+    in-out property <color> icon-orange: #fb923c;
+    in-out property <color> icon-purple: #c39be8;
+    in-out property <color> icon-pink: #f472b6;
+    in-out property <bool> light: false;
+
+    // ── typography / layout scale ─────────────────────────────────────────
+    /// UI font base size divided by 13 (from settings "界面字号").
+    in-out property <float> font-scale: 1.0;
+    /// UI zoom from settings "界面缩放" (percent / 100).
+    in-out property <float> zoom: 1.0;
+    /// Effective font multiplier (`font-scale * zoom`, clamped to stay usable).
+    in-out property <float> text-scale: 1.0;
+    /// Layout multiplier for fixed heights (card / toolbars, clamped 0.9..1.25).
+    in-out property <float> layout-scale: 1.0;
+    /// Global density from settings ("界面密度"): true = compact.
+    in-out property <bool> compact: false;
+
+    // ── terminal settings (boolean-free helpers for TerminalHost) ──────────
+    in-out property <float> term-font-size: 13;
+    in-out property <float> term-line-height: 1.25;
+    in-out property <string> term-font-family: "Cascadia Code";
+    in-out property <string> cursor-style: "block";
+    in-out property <bool> term-dark: true;
+    in-out property <string> theme-name: "Joker 深色";
+
+    /// Color of the file-panel mode badge ("sftp" / "ftp" / "smb" / "local").
+    public pure function file-mode-color(mode: string) -> color {
+        if (mode == "ftp") { return root.ok; }
+        if (mode == "smb") { return root.warn; }
+        if (mode == "local") { return root.txt3; }
+        return root.accent;
+    }
+
+    /// Protocol badge glyph name (see components/icon.slint).
+    public pure function proto-icon(protocol: string) -> string {
+        if (protocol == "SSH") { return "terminal"; }
+        if (protocol == "RDP") { return "monitor"; }
+        if (protocol == "VNC") { return "eye"; }
+        if (protocol == "TELNET") { return "telnet"; }
+        if (protocol == "FTP" || protocol == "SMB") { return "folder-search"; }
+        if (protocol == "SERIAL") { return "cable"; }
+        return "laptop";
+    }
+
+    /// Protocol semantic color, mapped to theme tokens where the web version
+    /// uses CSS variables (SSH = accent, VNC/Serial = warn, FTP = ok, ...).
+    public pure function proto-color(protocol: string) -> color {
+        if (protocol == "SSH") { return root.accent; }
+        if (protocol == "RDP") { return root.icon-blue; }
+        if (protocol == "VNC" || protocol == "SERIAL") { return root.warn; }
+        if (protocol == "TELNET") { return root.icon-purple; }
+        if (protocol == "FTP") { return root.ok; }
+        if (protocol == "SMB") { return #7ec8e3; }
+        if (protocol == "LOCAL") { return root.txt3; }
+        return root.txt3;
+    }
+}

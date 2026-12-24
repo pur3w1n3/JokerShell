@@ -69,6 +69,7 @@ import {
   X,
 } from "lucide-react";
 import SettingsButton from "./SettingsButton";
+import { terminalOutput } from "../lib/terminalOutput";
 import TopBar from "./TopBar";
 import {
   ContextMenu,
@@ -147,6 +148,7 @@ import {
   subscribeGfxFrames,
   type AppSettings,
   type Metrics,
+  type Profile,
   type SessionInfo,
   type RecordingStatus,
 } from "../lib/bridge";
@@ -202,6 +204,10 @@ export interface WorkspaceHandle {
 
 interface WorkspaceProps {
   view: "connections" | "workspace";
+  opening: Profile[];
+  openingTab?: Profile;
+  onFocusOpening: (id: string) => void;
+  onDuplicate: (session: SessionInfo) => void;
   onGoWorkspace: () => void;
   sessions: SessionInfo[];
   activeSid: number;
@@ -267,6 +273,10 @@ interface WorkspaceProps {
 const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function WorkspacePage(
   {
     view,
+    opening,
+    openingTab,
+    onFocusOpening,
+    onDuplicate,
     onGoWorkspace,
     sessions,
     activeSid,
@@ -310,7 +320,11 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
   },
   ref,
 ) {
-  const active = sessions.find((s) => s.sid === activeSid)!;
+  // 待连接标签仅提供标题栏信息，不加入 sessions、不创建可交互的窗格。
+  const active: SessionInfo = openingTab ? {
+    sid: 0, profileId: openingTab.id, proto: openingTab.protocol,
+    name: openingTab.name, addr: openingTab.address, user: openingTab.username,
+  } : sessions.find((s) => s.sid === activeSid)!;
   const proto = active.proto;
   // 协议能力：文件面板 / 监控面板并非对所有协议都有意义。
   // Telnet / VNC / RDP 没有可浏览的文件系统；Telnet / FTP / VNC / RDP 也不应展示本机指标。
@@ -421,13 +435,13 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
   const tabStripRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = tabStripRef.current?.querySelector<HTMLElement>(
-      `[data-tab-sid="${activeSid}"]`,
+      openingTab ? '[data-opening-active="true"]' : `[data-tab-sid="${activeSid}"]`,
     );
     el?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [activeSid, sessions.length]);
+  }, [activeSid, sessions.length, openingTab]);
 
   const showFiles = filesOpen[activeSid] ?? true;
-  const rightPanel = rightPanels[activeSid] ?? null;
+  const rightPanel = openingTab ? null : rightPanels[activeSid] ?? null;
   // 树还没进 state 时给一个稳定的临时叶子；下面的 effect 会把它落进 Map。
   const paneTree = useMemo(
     () => paneTrees[activeSid] ?? makeLeaf(activeSid),
@@ -833,7 +847,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                 <GraphicsView
                   sid={s.sid}
                   proto={s.proto}
-                  active={active}
+                  active={active && !compact}
                   onToast={onToast}
                   detached={detached}
                 />
@@ -869,8 +883,9 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
               ) : (
                 <TerminalView
                   sid={s.sid}
-                  visible={tabVisible}
-                  active={active}
+                  visible={tabVisible && !compact}
+                  active={active && !compact}
+                  reconnecting={!!reconnecting[s.sid]}
                   proto={s.proto}
                   fontSize={terminalSettings.fontSize}
                   scrollback={terminalSettings.scrollback}
@@ -896,6 +911,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
 
   // 标签状态：前端重连/错误优先，其次映射后端 SessionState。
   const tabState = (sid: number): TabState => {
+    if (openingTab && sid === 0) return "connecting";
     if (reconnecting[sid]) return "reconnecting";
     if (sessionErrors[sid]) return "failed";
     const st = sessionStates[sid];
@@ -946,6 +962,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
           </button>
         )}
         <div className="my-1.5 h-px w-6 bg-line/80" />
+        {!openingTab && <>
         {canFiles && active.proto !== "FTP" && !(active.proto === "SMB" && !active.smbWmi) && (
           <SideIcon
             label="文件工作区"
@@ -993,6 +1010,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
         >
           <BrandIcon name="ai" className="size-4" />
         </SideIcon>
+        </>}
         <div className="flex-1" />
         <SideIcon label="设置" active={false} onClick={onOpenSettings}>
           <BrandIcon name="settings" className="size-4" />
@@ -1036,6 +1054,18 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                 }}
               />
             ))}
+            {opening.map((p) => (
+              <button
+                key={`opening-${p.id}`}
+                type="button"
+                data-opening-active={openingTab?.id === p.id && !compact}
+                onClick={() => onFocusOpening(p.id)}
+                className="my-[var(--dens-tag-my)] flex h-[var(--dens-tag-h)] max-w-52 shrink-0 items-center gap-1.5 rounded-lg border border-transparent px-2.5 text-xs text-txt2 hover:bg-raised/45 data-[opening-active=true]:border-linehi/65 data-[opening-active=true]:bg-raised data-[opening-active=true]:text-txt1"
+              >
+                <Loader2 className="size-3 shrink-0 animate-spin text-accent" aria-label="连接中" />
+                <span className="truncate">{p.name}</span>
+              </button>
+            ))}
           </div>
           {!detached && (
           <button
@@ -1053,7 +1083,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
           <div className="flex-1" />
           {/* 统一导航按钮：与视图互斥，始终固定在标签栏最右侧 */}
           <div className="my-2 w-px bg-line" />
-          {compact && sessions.length > 0 ? (
+          {compact ? (
             <button
               title="返回工作区（会话保持连接）"
               onClick={onGoWorkspace}
@@ -1083,10 +1113,17 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
           )}
         </div>
 
-        {/* 主内容三栏（连接管理视图下隐藏，仅保留标签栏） */}
-        {!compact && (
-        <div className="flex min-h-0 flex-1">
-          {showFiles &&
+        {/* 返回连接管理期间保持已有终端及其输出订阅，避免切回来时重建所有窗格。 */}
+        <div className={compact ? "hidden" : "flex min-h-0 flex-1"}>
+          {openingTab && (
+            <div className="shrink-0 border-r border-line/70 bg-panel/20 p-3 text-xs text-txt3" style={{ width: filePanelWidth }}>
+              <div className="flex items-center gap-2 font-semibold text-txt2">
+                <BrandIcon name="folder" className="size-4" />远程文件
+              </div>
+              <div className="mt-4">等待 SSH 连接…</div>
+            </div>
+          )}
+          {!openingTab && showFiles &&
             canFiles &&
             active.proto !== "FTP" &&
             !(active.proto === "SMB" && !active.smbWmi) && (
@@ -1209,6 +1246,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                 </span>
               )}
               <div className="flex-1" />
+              {!openingTab && <>
               {/* 分屏控制：单窗格时直接从顶栏拆分，告别双层标题栏 */}
               <div className="flex items-center rounded-lg border border-line/60 bg-bg/50 p-0.5">
                 <button
@@ -1247,7 +1285,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                   type="button"
                   title="复制当前会话（同配置新开标签）"
                   className="grid size-6 place-items-center rounded-md text-txt3 transition hover:bg-raised hover:text-txt1"
-                  onClick={() => void api.connect(active.profileId)}
+                  onClick={() => onDuplicate(active)}
                 >
                   <Copy className="size-3.5" />
                 </button>
@@ -1516,6 +1554,7 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                   </kbd>
                 </button>
               )}
+              </>}
             </div>
             {/* 会话级状态/错误内联横幅：重连/断联/失败均保留标签与终端缓冲，可重试 / 编辑连接 / 关闭。 */}
             {sessionErrors[activeSid] && (() => {
@@ -1592,6 +1631,12 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
                 外层留出呼吸边距并用圆角卡片包裹，深浅主题下都呈现柔和精致的终端画布。 */}
             <div className="relative flex min-h-0 flex-1 flex-col bg-bg/40 p-2">
               <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line/80 shadow-[0_8px_28px_-14px_rgba(0,0,0,0.45)]">
+                {openingTab && (
+                  <div role="status" className="flex flex-1 items-start gap-2 bg-termbg p-4 font-mono text-xs text-txt2">
+                    <Loader2 className="size-4 shrink-0 animate-spin text-accent" />
+                    <span>正在连接 {openingTab.address}…</span>
+                  </div>
+                )}
                 {sessions.map((s) => {
                   const tree = paneTrees[s.sid];
                   if (!tree) return null; // ensure effect 会在下一帧补齐
@@ -1680,7 +1725,6 @@ const WorkspacePage = forwardRef<WorkspaceHandle, WorkspaceProps>(function Works
             </div>
           )}
         </div>
-      )}
 
       </div>
 
@@ -1967,6 +2011,7 @@ function SideIcon({
 
 function TerminalView({
   sid,
+  reconnecting,
   visible,
   active = true,
   proto,
@@ -1985,6 +2030,7 @@ function TerminalView({
   onPromptState,
 }: {
   sid: number;
+  reconnecting: boolean;
   /** 是否参与布局显示（同一标签内所有分屏窗格均为 true）。 */
   visible: boolean;
   /** 是否是当前窗口/标签/窗格中拥有焦点的那个终端。 */
@@ -2082,12 +2128,19 @@ function TerminalView({
   const termCursorStyle: "block" | "bar" | "underline" =
     cursorStyle === "bar" || cursorStyle === "underline" ? cursorStyle : "block";
 
+  const sentSize = useRef<{ cols: number; rows: number } | null>(null);
   const doFit = useCallback(() => {
+    if (!visibleRef.current || !containerRef.current?.clientWidth) return;
     try {
       fitRef.current?.fit();
       const t = termRef.current;
       if (t && t.cols > 0 && t.rows > 0) {
-        void api.resizeTerminal(sid, t.cols, t.rows);
+        if (sentSize.current?.cols === t.cols && sentSize.current?.rows === t.rows) return;
+        const size = { cols: t.cols, rows: t.rows };
+        sentSize.current = size;
+        void api.resizeTerminal(sid, size.cols, size.rows).catch(() => {
+          if (sentSize.current === size) sentSize.current = null;
+        });
       }
     } catch {
       /* 容器未就绪（隐藏态） */
@@ -2340,14 +2393,13 @@ function TerminalView({
       let receivedLiveOut = false;
       let fallbackFirstLine = "";
       const outDecoder = new TextDecoder("utf-8", { fatal: false });
-      const u = await onEvent(
-        "term:out",
-        (p: { sid: number; data: string }) => {
-          // 卸载竞态下监听可能晚于 cleanup 注册，此时 term 已 dispose，
-          // 继续 write() 会抛错；disposed 双检是必需的。
-          if (disposed || p.sid !== sid) return;
+      // 跳过 StrictMode 立即销毁的第一次挂载，避免它提前消费首包。
+      await Promise.resolve();
+      if (disposed) return;
+      unlistenOut = terminalOutput.subscribe(sid, (data) => {
+          if (disposed) return;
           receivedLiveOut = true;
-          const bytes = b64ToBytes(p.data);
+          const bytes = b64ToBytes(data);
 
           // Zmodem / trzsz 检测：只观察输出字节并提示，绝不改写或拦截字节流。
           // 后端 ZmodemDetector 在 crate 里前端拿不到，这里用等价的前端检测层。
@@ -2382,14 +2434,8 @@ function TerminalView({
           } else {
             term.write(bytes);
           }
-        },
-      );
-      if (disposed) {
-        u();
-        return;
-      }
-      unlistenOut = u;
-      doFit();
+      });
+      if (visibleRef.current) doFit();
       // 兜底首屏竞态：等待 260ms 给 bridge 与 ConPTY resize 正常刷新首包 term:out
       // （避免与实时输出重复写出两份提示符/版本头）；若仍未收到实时输出，再补拉后端网格。
       if (!prefill && !terminalSnapshots.has(sid) && !receivedLiveOut) {
@@ -2470,6 +2516,12 @@ function TerminalView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sid]);
 
+  // 再次显示时其它分屏可能已改变同一 PTY 的尺寸。原地重连也要重新同步。
+  useEffect(() => {
+    sentSize.current = null;
+    if (visible && !reconnecting) doFit();
+  }, [visible, reconnecting, doFit]);
+
   // 隐藏 -> 显示 或 字号/字体/行高/光标/回滚行/主题变化：应用到已存在的终端实例
   useEffect(() => {
     const t = termRef.current;
@@ -2509,14 +2561,21 @@ function TerminalView({
   useEffect(() => {
     const el = containerRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
+    let frame = 0;
     const ro = new ResizeObserver(() => {
       // 隐藏态（display:none）容器尺寸为 0，fit 会抛错；变可见时由上面的
       // visible effect 重新 fit，这里直接跳过。
-      if (!visibleRef.current) return;
-      doFit();
+      if (!visibleRef.current || frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        doFit();
+      });
     });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      cancelAnimationFrame(frame);
+    };
   }, [doFit]);
 
   // 终端成为焦点窗格时自动聚焦：连接/切换标签/切换分屏后用户可直接键入命令。

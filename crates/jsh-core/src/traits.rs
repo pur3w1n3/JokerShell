@@ -24,6 +24,13 @@ pub trait FileSystem: Send + Sync {
     async fn mkdir(&self, path: &str) -> Result<()>;
     async fn rename(&self, from: &str, to: &str) -> Result<()>;
     async fn remove(&self, path: &str) -> Result<()>;
+    /// 修改文件/目录权限（POSIX 八进制模式，如 `0o755`）。默认不支持，由 SFTP 等协议覆盖实现。
+    async fn chmod(&self, _path: &str, _mode: u32) -> Result<()> {
+        Err(crate::DomainError::protocol(
+            "fs",
+            "当前协议不支持修改文件权限",
+        ))
+    }
 }
 
 #[async_trait]

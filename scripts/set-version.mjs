@@ -20,9 +20,9 @@ if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
   process.exit(1);
 }
 
-/** 只替换 workspace.package 下的 version，避免误改依赖版本。 */
-function updateCargoToml() {
-  const file = path.join(root, "Cargo.toml");
+/** 替换指定 Cargo.toml 某 section 下的 version 字段，避免误改依赖版本。 */
+function updateCargoTomlSection(relPath, sectionHeader) {
+  const file = path.join(root, relPath);
   const text = fs.readFileSync(file, "utf8");
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
   const lines = text.split(/\r?\n/);
@@ -30,7 +30,7 @@ function updateCargoToml() {
   let replaced = false;
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim();
-    if (trimmed === "[workspace.package]") {
+    if (trimmed === sectionHeader) {
       inSection = true;
       continue;
     }
@@ -42,10 +42,11 @@ function updateCargoToml() {
     }
   }
   if (!replaced) {
-    throw new Error("Cargo.toml 中未找到 [workspace.package] version");
+    throw new Error(`${relPath} 中未找到 ${sectionHeader} version`);
   }
   fs.writeFileSync(file, lines.join(eol));
-  console.log(`Cargo.toml [workspace.package] version -> ${version}`);
+  console.log(`${relPath} ${sectionHeader} version -> ${version}`);
 }
 
-updateCargoToml();
+updateCargoTomlSection("Cargo.toml", "[workspace.package]");
+updateCargoTomlSection("desktop/Cargo.toml", "[package]");

@@ -211,27 +211,37 @@ impl RemoteShell {
 /// 任何失败（服务器禁用 exec、通道打开失败、超时）都返回 `None`，
 /// 由调用方回退 POSIX 脚本 —— 隐私登录不能因为探测失败而失效。
 async fn probe_remote_shell(session: &Handle<SshClient>) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut channel = tokio::time::timeout_at(deadline, session.channel_open_session())
+        .await
+        .ok()?
+        .ok()?;
     let probe = async {
-        let mut channel = session.channel_open_session().await.ok()?;
+        // 请求明确回复，禁用 exec 的服务端可以立即返回 Failure。此命令无需 stdin。
         channel
-            .exec(false, "echo $SHELL %COMSPEC% $env:COMSPEC")
+            .exec(true, "echo $SHELL %COMSPEC% $env:COMSPEC")
             .await
             .ok()?;
+        channel.eof().await.ok()?;
         let mut out = Vec::new();
         loop {
             match channel.wait().await {
-                Some(ChannelMsg::Data { data }) => out.extend_from_slice(&data),
-                Some(ChannelMsg::ExtendedData { data, .. }) => out.extend_from_slice(&data),
-                Some(ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                    out.extend_from_slice(&data);
+                }
+                // EOF 表示输出已完整。有些服务端等客户端先发 CLOSE。
+                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::Failure | ChannelMsg::ExitSignal { .. }) => return None,
+                Some(ChannelMsg::ExitStatus { .. }) if !out.is_empty() => break,
                 _ => {}
             }
         }
-        let _ = channel.close().await;
         Some(out)
     };
-    let out = tokio::time::timeout(std::time::Duration::from_secs(2), probe)
-        .await
-        .ok()??;
+    let result = tokio::time::timeout_at(deadline, probe).await;
+    // 拒绝或超时也尝试发送 CLOSE。发送队列满时不额外延长探测预算。
+    let _ = tokio::time::timeout_at(deadline, channel.close()).await;
+    let out = result.ok()??;
     let text = String::from_utf8_lossy(&out).trim().to_string();
     (!text.is_empty()).then_some(text)
 }
@@ -1352,7 +1362,8 @@ fn key_and_passphrase(secret: &Secret) -> Option<(&str, Option<&str>)> {
 /// 依据凭证与用户偏好构造认证计划（顺序即尝试顺序）。
 fn build_auth_plan(profile: &ConnectionProfile, creds: &[Credential]) -> Vec<AuthAttempt> {
     let mut methods: Vec<AuthMethod> = profile.options.auth_preference.clone();
-    if methods.is_empty() {
+    let auto = methods.is_empty();
+    if auto {
         // 自动模式：公钥优先，agent 随后，密码兜底，keyboard-interactive 补位。
         methods = vec![
             AuthMethod::PublicKey,
@@ -1361,6 +1372,10 @@ fn build_auth_plan(profile: &ConnectionProfile, creds: &[Credential]) -> Vec<Aut
             AuthMethod::KeyboardInteractive,
         ];
     }
+    let has_agent_cred = creds.iter().any(|c| matches!(c.secret, Secret::Agent));
+    let has_password_cred = creds
+        .iter()
+        .any(|c| matches!(c.secret, Secret::Password(_)));
     let mut plan: Vec<AuthAttempt> = Vec::new();
     for m in methods {
         match m {
@@ -1382,7 +1397,10 @@ fn build_auth_plan(profile: &ConnectionProfile, creds: &[Credential]) -> Vec<Aut
                 }
             }
             AuthMethod::Agent => {
-                if !plan.contains(&AuthAttempt::Agent(0)) {
+                // 纯密码凭证的自动模式不应先连接本机 ssh-agent 并逐个尝试身份：
+                // 既无必要，又会在 agent 运行着多把无关密钥时给每次连接增加多轮 RTT。
+                let allow_agent = !auto || has_agent_cred || !has_password_cred;
+                if allow_agent && !plan.contains(&AuthAttempt::Agent(0)) {
                     plan.push(AuthAttempt::Agent(0));
                 }
             }
@@ -1980,6 +1998,37 @@ mod tests {
     }
 
     #[test]
+    fn auto_auth_plan_skips_agent_for_password_only_credentials() {
+        let p = ConnectionProfile::new("auto-password", Protocol::Ssh, "127.0.0.1", 22);
+        let password_creds = [Credential {
+            username: "alice".into(),
+            secret: Secret::Password("pw".into()),
+        }];
+        let plan = build_auth_plan(&p, &password_creds);
+        assert!(
+            !plan.iter().any(|a| matches!(a, AuthAttempt::Agent(_))),
+            "纯密码凭证自动模式不应尝试本机 agent: {plan:?}"
+        );
+        assert!(plan.iter().any(|a| matches!(a, AuthAttempt::Password(0))));
+
+        let agent_creds = [Credential {
+            username: "alice".into(),
+            secret: Secret::Agent,
+        }];
+        let agent_plan = build_auth_plan(&p, &agent_creds);
+        assert!(agent_plan
+            .iter()
+            .any(|a| matches!(a, AuthAttempt::Agent(0))));
+
+        // 显式偏好 Agent 时仍尊重用户配置。
+        let mut explicit = p.clone();
+        explicit.options.auth_preference = vec![AuthMethod::Agent];
+        assert!(build_auth_plan(&explicit, &password_creds)
+            .iter()
+            .any(|a| matches!(a, AuthAttempt::Agent(0))));
+    }
+
+    #[test]
     fn auth_plan_includes_certificate_attempts() {
         // 带证书的凭证应纳入公钥尝试：先证书（服务端可能只收证书），再回退裸公钥。
         let mut p = ConnectionProfile::new("x", Protocol::Ssh, "127.0.0.1", 22);
@@ -2268,6 +2317,7 @@ koTyzVGduZR0l9ZnPMjEAAAABHRlc3QB
     #[derive(Clone)]
     struct TargetSrv {
         echo_tx: Arc<mpsc::UnboundedSender<Vec<u8>>>,
+        exec_count: usize,
     }
     impl SrvServer for TargetSrv {
         type Handler = Self;
@@ -2322,6 +2372,26 @@ koTyzVGduZR0l9ZnPMjEAAAABHRlc3QB
             session.channel_success(channel)?;
             Ok(())
         }
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            _data: &[u8],
+            session: &mut SrvSession,
+        ) -> std::result::Result<(), Self::Error> {
+            // 依次模拟仅发送 EOF、仅发送退出状态、拒绝 exec，均不主动发 CLOSE。
+            self.exec_count += 1;
+            if self.exec_count > 2 {
+                return session.channel_failure(channel);
+            }
+            session.channel_success(channel)?;
+            session.data(channel, bytes::Bytes::from_static(b"/bin/"))?;
+            session.data(channel, bytes::Bytes::from_static(b"sh"))?;
+            if self.exec_count == 1 {
+                session.eof(channel)
+            } else {
+                session.exit_status_request(channel, 0)
+            }
+        }
         async fn data(
             &mut self,
             channel: ChannelId,
@@ -2334,6 +2404,43 @@ koTyzVGduZR0l9ZnPMjEAAAABHRlc3QB
             session.data(channel, bytes::Bytes::from(reply))?;
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn shell_probe_finishes_without_server_close() {
+        let cfg = Arc::new(russh::server::Config {
+            keys: vec![PrivateKey::from_openssh(TEST_HOST_KEY).unwrap()],
+            auth_rejection_time: std::time::Duration::ZERO,
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut server = TargetSrv {
+            echo_tx: Arc::new(tx),
+            exec_count: 0,
+        };
+        let task = tokio::spawn(async move { server.run_on_socket(cfg, &listener).await.unwrap() });
+        let profile = ConnectionProfile::new("probe", Protocol::Ssh, "127.0.0.1", port);
+        let cred = Credential {
+            username: "test".into(),
+            secret: Secret::Password("secret".into()),
+        };
+        let session = SshSession::connect(&profile, &cred, 80, 24).await.unwrap();
+        let handle = session.client_handle();
+        let deadline = std::time::Duration::from_secs(1);
+        for event in ["EOF", "ExitStatus"] {
+            let result = tokio::time::timeout(deadline, probe_remote_shell(&handle))
+                .await
+                .unwrap_or_else(|_| panic!("收到 {event} 后仍在等待 CLOSE"));
+            assert_eq!(result.as_deref(), Some("/bin/sh"));
+        }
+        let rejected = tokio::time::timeout(deadline, probe_remote_shell(&handle))
+            .await
+            .expect("服务端拒绝 exec 后仍在等待 CLOSE");
+        assert!(rejected.is_none());
+        let _ = session.close().await;
+        task.abort();
     }
 
     #[derive(Clone)]
@@ -2480,6 +2587,7 @@ koTyzVGduZR0l9ZnPMjEAAAABHRlc3QB
             let cfg = srv_cfg.clone();
             let mut h = TargetSrv {
                 echo_tx: Arc::new(echo_tx),
+                exec_count: 0,
             };
             async move {
                 h.run_on_socket(cfg, &target_listener).await.unwrap();
@@ -2559,6 +2667,7 @@ koTyzVGduZR0l9ZnPMjEAAAABHRlc3QB
             let cfg = srv_cfg.clone();
             let mut h = TargetSrv {
                 echo_tx: Arc::new(echo_tx),
+                exec_count: 0,
             };
             async move {
                 h.run_on_socket(cfg, &target_listener).await.unwrap();

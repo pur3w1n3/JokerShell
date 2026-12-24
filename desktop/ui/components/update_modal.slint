@@ -1,0 +1,384 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { UpdateView } from "../types.slint";
+import { Icon } from "icon.slint";
+
+/// 检查与安装更新弹框（对应旧版 UpdateModal + UpdatePanel）。
+export component UpdateModal inherits Rectangle {
+    in property <UpdateView> view;
+    callback close();
+    callback check();
+    callback start-update();
+    callback open-release();
+
+    property <bool> revealed: false;
+    init => { root.revealed = true; }
+    background: Theme.scrim;
+    backdrop-blur: Theme.blur-scrim;
+    opacity: root.revealed ? 1.0 : 0.0;
+    animate opacity { duration: 160ms; easing: ease-out; }
+
+    TouchArea { clicked => { root.close(); } }
+
+    panel := Rectangle {
+        width: Math.min(root.width - 48px, 560px);
+        height: Math.min(root.height - 80px, Math.max(220px, 52px + um-body.preferred-height + 8px));
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (root.revealed ? 0px : 8px);
+        animate y { duration: 200ms; easing: ease-out; }
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: Theme.linehi.with-alpha(0.7);
+        background: Theme.panel.with-alpha(0.96);
+        backdrop-blur: Theme.blur-panel;
+        inner-shadow-color: Theme.glass-highlight;
+        inner-shadow-offset-y: 1px;
+        inner-shadow-blur: 0px;
+        inner-shadow-spread: 0px;
+        drop-shadow-blur: 54px;
+        drop-shadow-color: Theme.dialog-shadow;
+        drop-shadow-offset-y: 18px;
+        drop-shadow-spread: -6px;
+        clip: true;
+
+        // 吞掉面板内点击，避免误触遮罩关闭
+        TouchArea { }
+
+        VerticalLayout {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            spacing: 0px;
+
+            // 头部
+            Rectangle {
+                height: 52px;
+                width: parent.width;
+                background: Theme.panel.with-alpha(0.85);
+                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.line.with-alpha(0.7); }
+                HorizontalLayout {
+                    x: 16px;
+                    width: parent.width - 32px;
+                    height: parent.height;
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    Icon { name: "download"; size: 16px; tint: Theme.accent; }
+                    Text { text: "检查与安装更新"; font-size: 13px * Theme.text-scale; font-weight: 600; color: Theme.txt1; horizontal-stretch: 1; }
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        border-radius: 7px;
+                        background: um-close-ta.has-hover ? Theme.raised : transparent;
+                        um-close-ta := TouchArea { mouse-cursor: pointer; clicked => { root.close(); } }
+                        Icon { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; name: "close"; size: 14px; tint: Theme.txt3; }
+                    }
+                }
+            }
+
+            // 主体滚动区
+            um-scroll := ScrollView {
+                width: parent.width;
+                vertical-stretch: 1;
+                vertical-scrollbar-policy: as-needed;
+                horizontal-scrollbar-policy: always-off;
+
+                um-body := VerticalLayout {
+                    alignment: start;
+                    width: um-scroll.visible-width;
+                    padding: 16px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        cross-axis-alignment: center;
+                        Text {
+                            text: root.view.install-mode == "installed" ? "安装版（支持在线更新）" : "免安装版";
+                            font-size: 10px * Theme.text-scale;
+                            font-weight: 600;
+                            color: root.view.install-mode == "installed" ? Theme.ok : Theme.txt3;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: "当前版本 v" + root.view.current-version;
+                            font-family: "Consolas";
+                            font-size: 10px * Theme.text-scale;
+                            color: Theme.txt3;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        cross-axis-alignment: center;
+                        Rectangle {
+                            height: 30px;
+                            width: ucheck-txt.width + 24px;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.line.with-alpha(0.8);
+                            background: ucheck-ta.has-hover ? Theme.raised : Theme.panel.with-alpha(0.6);
+                            ucheck-ta := TouchArea {
+                                mouse-cursor: (root.view.checking || root.view.updating) ? default : pointer;
+                                clicked => { if (!root.view.checking && !root.view.updating) { root.check(); } }
+                            }
+                            ucheck-txt := Text {
+                                x: 12px;
+                                y: (parent.height - self.height) / 2;
+                                text: root.view.checking ? "检查中…" : "检查更新";
+                                font-size: 11px * Theme.text-scale;
+                                font-weight: 600;
+                                color: (root.view.checking || root.view.updating) ? Theme.txt3 : Theme.txt1;
+                            }
+                        }
+                        if root.view.has-result && root.view.release-url != "" : Rectangle {
+                            height: 30px;
+                            width: urel-txt.width + 24px;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.line.with-alpha(0.7);
+                            background: urel-ta.has-hover ? Theme.raised : transparent;
+                            urel-ta := TouchArea { mouse-cursor: pointer; clicked => { root.open-release(); } }
+                            urel-txt := Text {
+                                x: 12px;
+                                y: (parent.height - self.height) / 2;
+                                text: "GitHub Release";
+                                font-size: 10.5px * Theme.text-scale;
+                                color: Theme.txt2;
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.view.repo != "" : Text {
+                            text: root.view.repo;
+                            font-family: "Consolas";
+                            font-size: 9.5px * Theme.text-scale;
+                            color: Theme.txt3;
+                        }
+                    }
+
+                    if root.view.error != "" : Rectangle {
+                        height: uerr-text.preferred-height + 16px;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: Theme.danger.with-alpha(0.45);
+                        background: Theme.danger.with-alpha(0.08);
+                        uerr-text := Text {
+                            x: 10px;
+                            y: 8px;
+                            width: parent.width - 20px;
+                            text: root.view.error;
+                            font-size: 10.5px * Theme.text-scale;
+                            color: Theme.danger;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if !root.view.has-result && root.view.checking : Rectangle {
+                        height: 72px;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: Theme.line.with-alpha(0.6);
+                        background: Theme.input.with-alpha(0.55);
+                        Text {
+                            x: 0;
+                            y: 0;
+                            width: parent.width;
+                            height: parent.height;
+                            text: "正在检查更新…";
+                            font-size: 12px * Theme.text-scale;
+                            color: Theme.txt2;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if root.view.has-result && root.view.has-update : VerticalLayout {
+                        alignment: start;
+                        spacing: 8px;
+
+                        Rectangle {
+                            height: 24px;
+                            width: unb-txt.width + 16px;
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Theme.accent.with-alpha(0.5);
+                            background: Theme.accent-dim;
+                            unb-txt := Text {
+                                x: 8px;
+                                y: (parent.height - self.height) / 2;
+                                text: "发现新版本 v" + root.view.latest-version;
+                                font-size: 10.5px * Theme.text-scale;
+                                font-weight: 600;
+                                color: Theme.accent;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 14px;
+                            cross-axis-alignment: center;
+                            if root.view.published-at != "" : Text {
+                                text: "发布日期：" + root.view.published-at;
+                                font-size: 10px * Theme.text-scale;
+                                color: Theme.txt3;
+                            }
+                            if root.view.asset-size-label != "" : Text {
+                                text: "安装包大小：" + root.view.asset-size-label;
+                                font-size: 10px * Theme.text-scale;
+                                color: Theme.txt3;
+                            }
+                        }
+
+                        Text {
+                            text: "更新内容（v" + root.view.latest-version + "）";
+                            font-size: 11px * Theme.text-scale;
+                            font-weight: 600;
+                            color: Theme.txt2;
+                        }
+                        Rectangle {
+                            height: 128px;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.line.with-alpha(0.6);
+                            background: Theme.bg.with-alpha(0.65);
+                            clip: true;
+                            notes-scroll := ScrollView {
+                                x: 8px;
+                                y: 6px;
+                                width: parent.width - 16px;
+                                height: parent.height - 12px;
+                                vertical-scrollbar-policy: as-needed;
+                                horizontal-scrollbar-policy: always-off;
+                                VerticalLayout {
+                                    alignment: start;
+                                    width: notes-scroll.visible-width;
+                                    Text {
+                                        text: root.view.release-notes == "" ? "该版本未填写更新说明。" : root.view.release-notes;
+                                        font-size: 10.5px * Theme.text-scale;
+                                        color: Theme.txt2;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.view.can-auto-update : Rectangle {
+                            height: 36px;
+                            border-radius: 9px;
+                            background: root.view.updating ? Theme.raised.with-alpha(0.7) : (ustart-ta.has-hover ? Theme.accent-bright : Theme.accent);
+                            ustart-ta := TouchArea {
+                                mouse-cursor: (root.view.updating || root.view.checking) ? default : pointer;
+                                clicked => { if (!root.view.updating && !root.view.checking) { root.start-update(); } }
+                            }
+                            Text {
+                                x: 0;
+                                y: 0;
+                                width: parent.width;
+                                height: parent.height;
+                                text: root.view.updating ? "正在更新…" : "下载并更新 v" + root.view.latest-version;
+                                font-size: 12px * Theme.text-scale;
+                                font-weight: 600;
+                                color: root.view.updating ? Theme.txt3 : Theme.on-accent;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.view.has-update && !root.view.can-auto-update : Rectangle {
+                            height: 34px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: Theme.accent.with-alpha(0.5);
+                            background: ugo-ta.has-hover ? Theme.accent-dim : transparent;
+                            ugo-ta := TouchArea { mouse-cursor: pointer; clicked => { root.open-release(); } }
+                            Text {
+                                x: 0;
+                                y: 0;
+                                width: parent.width;
+                                height: parent.height;
+                                text: "前往下载 v" + root.view.latest-version;
+                                font-size: 11.5px * Theme.text-scale;
+                                font-weight: 600;
+                                color: Theme.accent;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.view.has-update && !root.view.can-auto-update : Text {
+                            text: root.view.install-mode == "portable"
+                                ? "当前为免安装版，请前往 GitHub Release 下载新版压缩包，或改用安装版以支持一键在线更新。"
+                                : "未在当前 Release 中找到适配本平台架构的安装包，请前往 GitHub Release 手动下载。";
+                            font-size: 10px * Theme.text-scale;
+                            color: Theme.warn;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.view.has-result && !root.view.has-update : Rectangle {
+                        height: 56px;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: Theme.ok.with-alpha(0.4);
+                        background: Theme.ok.with-alpha(0.08);
+                        Text {
+                            x: 0;
+                            y: 0;
+                            width: parent.width;
+                            height: parent.height;
+                            text: "当前已是最新版本（v" + root.view.current-version + "）";
+                            font-size: 12px * Theme.text-scale;
+                            font-weight: 600;
+                            color: Theme.ok;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if root.view.progress-active : VerticalLayout {
+                        alignment: start;
+                        spacing: 5px;
+                        Text {
+                            text: root.view.progress-message;
+                            font-size: 10.5px * Theme.text-scale;
+                            color: Theme.txt2;
+                            wrap: word-wrap;
+                        }
+                        Rectangle {
+                            height: 8px;
+                            border-radius: 4px;
+                            background: Theme.raised;
+                            Rectangle {
+                                width: parent.width * Math.max(0.0, Math.min(1.0, root.view.progress-percent / 100.0));
+                                height: 100%;
+                                border-radius: 4px;
+                                background: Theme.accent;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: Math.round(root.view.progress-percent) + "%";
+                                font-family: "Consolas";
+                                font-size: 10px * Theme.text-scale;
+                                font-weight: 600;
+                                color: Theme.accent;
+                                horizontal-stretch: 1;
+                            }
+                            if root.view.progress-size-label != "" : Text {
+                                text: root.view.progress-size-label;
+                                font-family: "Consolas";
+                                font-size: 10px * Theme.text-scale;
+                                color: Theme.txt3;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "更新包下载到临时目录并强制校验 SHA-256；校验通过后才会启动安装程序并退出当前应用。";
+                        font-size: 9.5px * Theme.text-scale;
+                        color: Theme.txt3;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}

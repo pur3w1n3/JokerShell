@@ -1,0 +1,7 @@
+里程碑,平台,Rust目标,平台负责人,基线包,候选提交与锁文件,系统与设备,显示环境,渲染器,双版本构建与启动,本轮功能,视觉对照,输入与终端,性能原始记录,安装升级与回退,证据链接,差异或阻塞原因,修复负责人,复测日期,测试签字,产品签字,结论
+待填,Windows,x86_64-pc-windows-msvc,,,,,混合DPI及低配VM,,,,,,,,,,,,,,待验收
+待填,Windows,aarch64-pc-windows-msvc,,,,,混合DPI及ARM64原生,,,,,,,,,,,,,,待验收
+待填,macOS,x86_64-apple-darwin,,,,,Intel及Retina,,,,,,,,,,,,,,待验收
+待填,macOS,aarch64-apple-darwin,,,,,Apple Silicon及Retina,,,,,,,,,,,,,,待验收
+待填,Linux,x86_64-unknown-linux-gnu,,,,,X11与Wayland及低配VM,,,,,,,,,,,,,,待验收
+待填,Linux,aarch64-unknown-linux-gnu,,,,,X11与Wayland及ARM64原生,,,,,,,,,,,,,,待验收

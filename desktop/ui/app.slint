@@ -1,0 +1,2540 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { SearchHighlight } from "terminal_view.slint";
+export { Theme }
+import { ListRow, GroupItem, TabItem, PaneChoice, PaneDivider, PaneProfileChoice, CommandItem, FileRow, TermLine, TransferRow, MetricsView, AiItemRow, ForwardRow, AiFormView, McpRow, GraphicsFormView, McpFormView, SecurityFormView, AboutFormView, ComboItem, BgItem, AccentItem, TermThemeItem, SettingsDraft, ShortcutRow, MenuItem, ArchiveEntryRow, ToastItem, ActivityItem, AiImageRow, UpdateView, PathCrumb, SyntaxLineRow, ExtraKeyRow, JumpHostRow, JumpCandidateRow, AgentIdentityRow, JsonTreeRow, MarkdownPreviewRow, CsvCellRow, HexRow } from "types.slint";
+import { Icon } from "components/icon.slint";
+import { TitleBar } from "components/title_bar.slint";
+import { HomePage } from "components/home.slint";
+import { WorkspacePage, CompactTabBar } from "components/workspace.slint";
+import { SettingsDialog } from "components/settings.slint";
+import { ConnectionEditor, FileEditorDialog, PromptDialog, ConfirmDialog, VaultSetupDialog, ServerModDialog } from "components/dialogs.slint";
+import { CommandPalette } from "components/command_palette.slint";
+import { UpdateModal } from "components/update_modal.slint";
+import { ShortcutHelpDialog } from "components/shortcut_help.slint";
+import { ContextMenu } from "components/context_menu.slint";
+
+export component AppWindow inherits Window {
+    title: "JokerShell / 远程连接工作台";
+    no-frame: true;
+    preferred-width: 1440px;
+    preferred-height: 900px;
+    min-width: 960px;
+    min-height: 600px;
+    resize-border-width: 5px;
+    default-font-family: Theme.ui-font-family;
+    default-font-size: 13px;
+    background: Theme.bg;
+    // 窗口 / 任务栏 / Alt-Tab 使用 JokerShell 吉祥物应用图标
+    icon: @image-url("../../app/icons/128x128@2x.png");
+
+    // ── page / home state ─────────────────────────────────────────────────
+    in-out property <int> page: 0;
+    in-out property <[ListRow]> rows;
+    in-out property <[GroupItem]> groups;
+    in-out property <[GroupItem]> custom-groups;
+    in-out property <[int]> proto-counts: [0, 0, 0, 0, 0, 0, 0, 0];
+    in-out property <string> search-text: "";
+    in-out property <int> proto-tab: 0;
+    in-out property <int> sort-mode: 0;
+    in-out property <bool> list-compact: false;
+    in-out property <string> current-group-name: "全部连接";
+    in-out property <int> result-count: 0;
+    in-out property <bool> has-any: true;
+    in-out property <int> session-count: 0;
+
+    // ── workspace state ───────────────────────────────────────────────────
+    in-out property <[TabItem]> tabs;
+    in-out property <int> active-tab: -1;
+    in-out property <bool> split-open: false;
+    /// 0 = horizontal (left/right columns), 1 = vertical (top/bottom rows).
+    in-out property <int> split-direction: 0;
+    in-out property <float> split-ratio: 0.5;
+    /// 0 = primary/left/top pane focused, 1 = secondary/right/bottom pane focused.
+    in-out property <int> active-pane: 0;
+    in-out property <bool> detached-window: false;
+    in-out property <bool> pane2-empty: true;
+    in-out property <string> pane2-name: "";
+    in-out property <string> pane2-protocol: "";
+    in-out property <string> pane2-user-host: "";
+    in-out property <int> pane2-state: 1;
+    in-out property <bool> pane2-term-cursor: false;
+    in-out property <[TermLine]> pane2-lines;
+    in-out property <string> pane2-prompt: "";
+    in-out property <color> pane2-prompt-color: Theme.accent;
+    in-out property <[PaneChoice]> pane-choices;
+    // Recursive pane tree: up to 4 leaf slots (slot 0 uses pane1-*, slot 1 uses pane2-*).
+    in-out property <int> pane-count: 1;
+    in-out property <int> active-leaf-id: -1;
+    in-out property <[PaneDivider]> pane-dividers;
+    in-out property <[PaneProfileChoice]> pane-profile-choices;
+    in-out property <bool> pane1-empty: true;
+    in-out property <int> pane1-leaf-id: -1;
+    in-out property <float> pane1-x: 0.0;
+    in-out property <float> pane1-y: 0.0;
+    in-out property <float> pane1-w: 1.0;
+    in-out property <float> pane1-h: 1.0;
+    in-out property <bool> pane1-active: true;
+    in-out property <string> pane1-name: "";
+    in-out property <string> pane1-protocol: "";
+    in-out property <string> pane1-user-host: "";
+    in-out property <int> pane1-state: 1;
+    in-out property <bool> pane1-term-cursor: false;
+    in-out property <[TermLine]> pane1-lines;
+    in-out property <string> pane1-prompt: "";
+    in-out property <color> pane1-prompt-color: Theme.accent;
+    in-out property <int> pane2-leaf-id: -1;
+    in-out property <float> pane2-x: 0.5;
+    in-out property <float> pane2-y: 0.0;
+    in-out property <float> pane2-w: 0.5;
+    in-out property <float> pane2-h: 1.0;
+    in-out property <bool> pane2-active: false;
+    in-out property <bool> pane3-empty: true;
+    in-out property <int> pane3-leaf-id: -1;
+    in-out property <float> pane3-x: 0.0;
+    in-out property <float> pane3-y: 0.0;
+    in-out property <float> pane3-w: 1.0;
+    in-out property <float> pane3-h: 1.0;
+    in-out property <bool> pane3-active: false;
+    in-out property <string> pane3-name: "";
+    in-out property <string> pane3-protocol: "";
+    in-out property <string> pane3-user-host: "";
+    in-out property <int> pane3-state: 1;
+    in-out property <bool> pane3-term-cursor: false;
+    in-out property <[TermLine]> pane3-lines;
+    in-out property <string> pane3-prompt: "";
+    in-out property <color> pane3-prompt-color: Theme.accent;
+    in-out property <bool> pane4-empty: true;
+    in-out property <int> pane4-leaf-id: -1;
+    in-out property <float> pane4-x: 0.0;
+    in-out property <float> pane4-y: 0.0;
+    in-out property <float> pane4-w: 1.0;
+    in-out property <float> pane4-h: 1.0;
+    in-out property <bool> pane4-active: false;
+    in-out property <string> pane4-name: "";
+    in-out property <string> pane4-protocol: "";
+    in-out property <string> pane4-user-host: "";
+    in-out property <int> pane4-state: 1;
+    in-out property <bool> pane4-term-cursor: false;
+    in-out property <[TermLine]> pane4-lines;
+    in-out property <string> pane4-prompt: "";
+    in-out property <color> pane4-prompt-color: Theme.accent;
+    in-out property <string> ws-name;
+    in-out property <string> ws-protocol;
+    in-out property <string> ws-user-host;
+    in-out property <bool> ws-files-open: true;
+    in-out property <bool> ws-can-files: true;
+    in-out property <bool> ws-can-monitor: true;
+    in-out property <bool> ws-can-forward: true;
+    in-out property <int> ws-right-panel: 0;
+    in-out property <string> ws-file-mode: "sftp";
+    in-out property <string> ws-file-badge: "SFTP";
+    in-out property <string> ws-file-path: "/";
+    in-out property <string> ws-file-filter: "";
+    in-out property <bool> ws-file-only: false;
+    in-out property <string> ws-auth-report: "";
+    in-out property <int> file-path-reset-tick: 0;
+    in-out property <int> file-filter-focus-request: 0;
+    in-out property <int> home-focused-id: -1;
+    in-out property <float> home-scroll-y: 0.0;
+    in-out property <int> os-drag-row: -2;
+    in-out property <[FileRow]> ws-files;
+    in-out property <string> ws-file-count-label: "目录树 · 7 项";
+    in-out property <bool> ws-file-tree: true;
+    in-out property <bool> ws-file-show-hidden: true;
+    in-out property <bool> ws-file-follow-cwd: true;
+    in-out property <int> ws-file-sort-mode: 0;
+    in-out property <[PathCrumb]> ws-path-crumbs;
+    // 文件属性弹框（文件面板工具栏/右键菜单）
+    in-out property <bool> file-props-open: false;
+    in-out property <string> file-props-name: "";
+    in-out property <string> file-props-path: "";
+    in-out property <string> file-props-kind: "";
+    in-out property <string> file-props-size: "";
+    in-out property <string> file-props-protocol: "";
+    in-out property <string> file-props-perms: "";
+    in-out property <bool> file-props-can-chmod: false;
+    in-out property <[TermLine]> term-lines;
+    in-out property <string> term-prompt;
+    in-out property <color> term-prompt-color: Theme.accent;
+    in-out property <bool> ws-graphics: false;
+    in-out property <string> ws-cwd: "~";
+    /// 0 = connecting, 1 = ready, 2 = failed, 3 = disconnected.
+    in-out property <int> ws-state: 1;
+    in-out property <string> ws-session-error: "";
+    in-out property <bool> ws-waiting-input: false;
+    in-out property <string> term-selection-label: "";
+    in-out property <bool> ws-files-loading: false;
+    in-out property <string> ws-file-error: "";
+    in-out property <bool> ws-term-cursor: false;
+    in-out property <bool> ws-sudo-enabled: false;
+    in-out property <int> ws-sudo-state: 0;
+    in-out property <bool> ws-smb-ram-busy: false;
+    in-out property <string> ws-smb-ram-label: "";
+    in-out property <string> ws-file-hint: "双击文件打开编辑器";
+    in-out property <[TransferRow]> ws-transfers;
+    in-out property <string> ws-transfer-summary: "活跃 0 · 已结束 0";
+    in-out property <string> ws-transfer-bar: "";
+    in-out property <bool> ws-transfer-has-terminal: false;
+    // right narrow panel: live monitor
+    in-out property <MetricsView> ws-metrics: {
+        has-data: false,
+        loading: false,
+        error: "",
+        source-label: "",
+        proto: "",
+        host: "",
+        os: "",
+        kernel: "",
+        uptime: "",
+        timezone: "",
+        cpu-text: "—",
+        cpu-pct: 0.0,
+        cpu-core-count: 0,
+        mem-pct-label: "0%",
+        mem-ratio: 0.0,
+        mem-text: "—",
+        mem-used: "—",
+        mem-cached: "—",
+        mem-free: "—",
+        disk-pct-label: "0%",
+        disk-ratio: 0.0,
+        disk-text: "—",
+        disk-read: "—",
+        disk-write: "—",
+        disk-fs: "",
+        net-up: "—",
+        net-down: "—",
+        net-up-total: "—",
+        net-down-total: "—",
+        updated-label: "",
+    };
+    in-out property <[float]> ws-metrics-cores;
+    // right narrow panel: AI assistant
+    in-out property <[AiItemRow]> ws-ai-items;
+    in-out property <bool> ws-ai-in-flight: false;
+    in-out property <string> ws-ai-input: "";
+    in-out property <bool> ws-ai-can-send: false;
+    in-out property <[AiImageRow]> ws-ai-images;
+    in-out property <string> ws-ai-status: "";
+    in-out property <int> ws-ai-scroll-request: 0;
+    // right narrow panel: port forwarding + agent forwarding
+    in-out property <[ForwardRow]> ws-forwards;
+    in-out property <int> ws-forward-kind: 2;
+    in-out property <string> ws-forward-listen: "0.0.0.0:1080";
+    in-out property <string> ws-forward-target: "";
+    in-out property <bool> ws-forward-session-ready: false;
+    in-out property <bool> ws-agent-forwarding: false;
+    in-out property <bool> ws-recording-enabled: false;
+    in-out property <[TermThemeItem]> ws-term-quick;
+    in-out property <[TermThemeItem]> ws-term-themes;
+    in-out property <string> ws-term-theme-label: "";
+    in-out property <bool> ws-term-auto: false;
+    in-out property <bool> ws-term-picker-open: false;
+    in-out property <string> ws-recording-status: "";
+    // real slint-term terminal view state
+    in-out property <bool> term-ready: false;
+    in-out property <[image]> term-rows;
+    in-out property <length> term-cell-width: 8px;
+    in-out property <length> term-cell-height: 18px;
+    in-out property <int> term-history-lines: 0;
+    in-out property <int> term-history-offset: 0;
+    in-out property <string> term-preedit: "";
+    in-out property <int> term-cursor-col: 0;
+    in-out property <int> term-cursor-row: 0;
+    in-out property <[SearchHighlight]> term-search-highlights;
+    in-out property <bool> term-search-open: false;
+    in-out property <string> term-search-text: "";
+    in-out property <string> term-search-result: "";
+    in-out property <int> term-search-focus-request: 0;
+    in-out property <int> term-focus-request: 0;
+    // second split pane terminal view state (mirrors term-*)
+    in-out property <bool> term2-ready: false;
+    in-out property <[image]> term2-rows;
+    in-out property <length> term2-cell-width: 8px;
+    in-out property <length> term2-cell-height: 18px;
+    in-out property <int> term2-history-lines: 0;
+    in-out property <int> term2-history-offset: 0;
+    in-out property <string> term2-preedit: "";
+    in-out property <int> term2-cursor-col: 0;
+    in-out property <int> term2-cursor-row: 0;
+    in-out property <[SearchHighlight]> term2-search-highlights;
+    in-out property <bool> term2-search-open: false;
+    in-out property <string> term2-search-text: "";
+    in-out property <string> term2-search-result: "";
+    in-out property <int> term2-search-focus-request: 0;
+    in-out property <int> term2-focus-request: 0;
+    // third / fourth leaf terminal view state (mirrors term-*)
+    in-out property <bool> term3-ready: false;
+    in-out property <[image]> term3-rows;
+    in-out property <length> term3-cell-width: 8px;
+    in-out property <length> term3-cell-height: 18px;
+    in-out property <int> term3-history-lines: 0;
+    in-out property <int> term3-history-offset: 0;
+    in-out property <string> term3-preedit: "";
+    in-out property <int> term3-cursor-col: 0;
+    in-out property <int> term3-cursor-row: 0;
+    in-out property <[SearchHighlight]> term3-search-highlights;
+    in-out property <bool> term3-search-open: false;
+    in-out property <string> term3-search-text: "";
+    in-out property <string> term3-search-result: "";
+    in-out property <int> term3-search-focus-request: 0;
+    in-out property <int> term3-focus-request: 0;
+    in-out property <bool> term4-ready: false;
+    in-out property <[image]> term4-rows;
+    in-out property <length> term4-cell-width: 8px;
+    in-out property <length> term4-cell-height: 18px;
+    in-out property <int> term4-history-lines: 0;
+    in-out property <int> term4-history-offset: 0;
+    in-out property <string> term4-preedit: "";
+    in-out property <int> term4-cursor-col: 0;
+    in-out property <int> term4-cursor-row: 0;
+    in-out property <[SearchHighlight]> term4-search-highlights;
+    in-out property <bool> term4-search-open: false;
+    in-out property <string> term4-search-text: "";
+    in-out property <string> term4-search-result: "";
+    in-out property <int> term4-search-focus-request: 0;
+    in-out property <int> term4-focus-request: 0;
+    // Native RDP/VNC graphics surface (rendered by jsh-frame-view → Slint Image).
+    in-out property <image> gfx-image;
+    in-out property <bool> gfx-has-frame: false;
+    in-out property <int> gfx-fb-width: 0;
+    in-out property <int> gfx-fb-height: 0;
+    in-out property <string> gfx-status: "";
+    in-out property <int> gfx-focus-request: 0;
+    in-out property <int> gfx-unfocus-request: 0;
+    in-out property <int> gfx-files-count: 0;
+    in-out property <length> ws-file-width: 272px;
+    in-out property <float> ws-file-scroll-y: 0.0;
+    in-out property <[string]> workspaces;
+    in-out property <string> status-left: "就绪";
+
+    // ── settings state ────────────────────────────────────────────────────
+    in-out property <bool> settings-open: false;
+    in-out property <string> settings-search-text: "";
+    in-out property <bool> settings-search-empty: false;
+    in-out property <bool> settings-show-page-0: true;
+    in-out property <bool> settings-show-page-1: true;
+    in-out property <bool> settings-show-page-2: true;
+    in-out property <bool> settings-show-page-3: true;
+    in-out property <bool> settings-show-page-4: true;
+    in-out property <bool> settings-show-page-5: true;
+    in-out property <bool> settings-show-page-6: true;
+    in-out property <bool> settings-show-page-7: true;
+    in-out property <bool> settings-show-page-8: true;
+    in-out property <bool> settings-show-page-9: true;
+    in-out property <bool> settings-show-page-10: true;
+    in-out property <bool> settings-show-group-0: true;
+    in-out property <bool> settings-show-group-1: true;
+    in-out property <bool> settings-show-group-2: true;
+    in-out property <bool> settings-show-group-3: true;
+    in-out property <bool> settings-show-group-4: true;
+    in-out property <int> settings-page: 0;
+    in-out property <bool> settings-dirty: false;
+    in-out property <SettingsDraft> draft: {
+        background: "joker",
+        background-name: "Joker 深色",
+        accent: "joker",
+        accent-name: "Joker 青绿",
+        accent-hex: "#2dd4a7",
+        accent-light: false,
+        bg-filter: 0,
+        term-theme: "joker-dark",
+        term-theme-name: "Joker Dark（默认）",
+        ui-scale: 100,
+        ui-font: 13,
+        compact: false,
+        term-font-size: 13,
+        term-line-height: 125,
+        line-height-label: "1.25",
+        term-cursor: "block",
+        term-scrollback: "5000",
+        term-font: "",
+        confirm-multiline: true,
+        term-font-bytes: 0,
+    };
+    in-out property <[ComboItem]> combo-a;
+    in-out property <[ComboItem]> combo-b;
+    in-out property <[ComboItem]> combo-c;
+    in-out property <[BgItem]> bg-a;
+    in-out property <[BgItem]> bg-b;
+    in-out property <[BgItem]> bg-c;
+    in-out property <[AccentItem]> acc-a;
+    in-out property <[AccentItem]> acc-b;
+    in-out property <[AccentItem]> acc-c;
+    in-out property <[AccentItem]> acc-d;
+    in-out property <[AccentItem]> acc-e;
+    in-out property <string> tt-query: "";
+    in-out property <int> tt-filter: 0;
+    in-out property <string> tt-count-label: "";
+    in-out property <[TermThemeItem]> tq-a;
+    in-out property <[TermThemeItem]> tq-b;
+    in-out property <[TermThemeItem]> tq-c;
+    in-out property <[TermThemeItem]> tt-a;
+    in-out property <[TermThemeItem]> tt-b;
+    in-out property <[TermThemeItem]> tt-c;
+    in-out property <string> settings-font-text: "";
+    in-out property <string> settings-scrollback-text: "5000";
+    in-out property <length> settings-dialog-w: 944px;
+    in-out property <length> settings-dialog-h: 716px;
+    in-out property <AiFormView> ai-form: {
+        enabled: false,
+        provider: "OpenAI",
+        base-url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        key-input: "",
+        key-placeholder: "sk-…",
+        key-status: "未设置密钥（仅保存在本机，不写入日志）",
+        key-clear-pending: false,
+        key-can-clear: false,
+        show-base-url: true,
+        show-key: true,
+        show-model: true,
+        show-max-tokens: false,
+        max-tokens: "4096",
+        system-prompt: "",
+        prompt-preset: "ops",
+        thinking: "off",
+        allowed-hosts: "",
+        allow-read-terminal: true,
+        allow-write-terminal: true,
+        allow-list-sessions: true,
+        allow-file-list: true,
+        allow-file-read: true,
+        require-confirm-write: true,
+        auto-tools: true,
+        max-rounds: "8",
+        max-calls: "16",
+        test-busy: false,
+        test-status: "",
+        status-text: "",
+    };
+    in-out property <GraphicsFormView> graphics-form: {
+        resolution: "1600x900",
+        fps: "30",
+        decode: "auto",
+        effective: "",
+        rdp-share-enabled: false,
+        rdp-share-directory: "",
+        rdp-share-read-only: true,
+        rdp-share-confirm: "",
+        gfx-error: "",
+    };
+    in-out property <McpFormView> mcp-form: {
+        rows: [],
+        editor-open: false,
+        editor-title: "",
+        edit-id: "",
+        edit-name: "",
+        edit-command: "",
+        edit-args: "",
+        edit-env: "",
+        edit-enabled: true,
+        edit-auto-start: false,
+        editor-error: "",
+        server-version: "",
+        server-exe: "",
+        server-transport: "stdio",
+        server-running: false,
+        server-tools-count: 0,
+        server-tools-text: "",
+        server-auth-note: "",
+        server-allow-flags: "",
+        client-kind: 0,
+        client-config-path: "",
+        config-json: "{}",
+        http-running: false,
+        http-enabled: false,
+        http-host: "127.0.0.1",
+        http-port: "18923",
+        http-grant-level: "read",
+        http-allow-local-fs: false,
+        http-allowed-tags: "",
+        http-allowed-hosts: "",
+        http-busy: false,
+        http-error: "",
+        http-status-label: "已停止",
+        http-bind-addr: "",
+        http-url: "",
+        http-has-token: false,
+        http-token-mask: "",
+        http-auth-requires-pass: true,
+        http-visible-token: "",
+        audit-tail: "",
+        audit-path: "",
+        mcp-error: "",
+        scope-query: "",
+        scope-profiles: [],
+        scope-tags: [],
+    };
+    in-out property <SecurityFormView> security-form: {
+        vault-old-pass: "",
+        vault-new-pass: "",
+        vault-new-confirm: "",
+        vault-export-pass: "",
+        vault-change-error: "",
+        vault-export-status: "",
+        vault-aux-busy: false,
+        known-hosts-text: "",
+        known-hosts-summary: "",
+        known-hosts-conflicts: "",
+        known-hosts-has-result: false,
+        known-hosts-has-conflicts: false,
+        known-hosts-error: "",
+        logging-enabled: false,
+        logging-transfer: true,
+        logging-command: true,
+        cleanup-enabled: false,
+        cleanup-purge-audit: true,
+        cleanup-server: true,
+        cleanup-confirm: "",
+    };
+    in-out property <AboutFormView> about-form: {
+        version: "v0.0.4",
+        build-info: "Rust + Slint 原生桌面",
+        data-dir: "",
+        licenses: "",
+        update-status: "",
+        update-channel: "",
+        update-channel-note: "",
+        close-action: "ask",
+        close-action-note: "",
+        prefs-status: "",
+        prefs-protected: false,
+        prefs-can-retry: false,
+        prefs-attention: false,
+        data-migration-note: "",
+    };
+    // MCP 授权范围辅助字段初始值（Rust 每次推送完整 McpFormView）。
+    // （由 Rust 侧构造 McpFormView，此处不重复默认初始化）
+    // 凭证保险库（真实服务状态）
+    in-out property <string> vault-mode: "vault";
+    in-out property <bool> vault-initialized: false;
+    in-out property <bool> vault-unlocked: false;
+    in-out property <bool> vault-busy: false;
+    in-out property <string> vault-pass: "";
+    // 首次启动强制设置主口令弹窗的输入与校验状态
+    in-out property <string> vault-setup-pass: "";
+    in-out property <string> vault-setup-confirm: "";
+    in-out property <bool> vault-setup-ack: false;
+    in-out property <string> vault-setup-error: "";
+    // 快捷键总览 / 快捷键设置页：Rust 构建的行模型（按 全局/终端内/终端外 分组）
+    in-out property <[ShortcutRow]> settings-shortcut-rows-global;
+    in-out property <[ShortcutRow]> settings-shortcut-rows-terminal;
+    in-out property <[ShortcutRow]> settings-shortcut-rows-outside;
+    in-out property <[ShortcutRow]> help-shortcut-rows-global;
+    in-out property <[ShortcutRow]> help-shortcut-rows-terminal;
+    in-out property <[ShortcutRow]> help-shortcut-rows-outside;
+    in-out property <bool> shortcut-help-open: false;
+    // 通用右键上下文菜单状态
+    in-out property <bool> ctx-open: false;
+    in-out property <[MenuItem]> ctx-items;
+    in-out property <int> ctx-selected: -1;
+    in-out property <length> ctx-x: 0px;
+    in-out property <length> ctx-y: 0px;
+    in-out property <string> ctx-header-title: "";
+    in-out property <string> ctx-header-subtitle: "";
+    in-out property <string> ctx-header-icon: "";
+
+    // ── connection editor state ───────────────────────────────────────────
+    in-out property <bool> editor-open: false;
+    in-out property <string> editor-title: "新建连接";
+    in-out property <string> ed-name: "";
+    in-out property <string> ed-host: "";
+    in-out property <string> ed-port: "";
+    in-out property <string> ed-user: "";
+    in-out property <string> ed-group: "";
+    in-out property <string> ed-protocol: "SSH";
+    in-out property <string> ed-auth: "password";
+    in-out property <bool> ed-fav: false;
+    in-out property <string> ed-password: "";
+    in-out property <string> ed-domain: "";
+    in-out property <string> ed-auth-note: "";
+    in-out property <string> ed-error: "";
+    in-out property <bool> ed-test-busy: false;
+    in-out property <string> ed-test-status: "";
+    in-out property <string> ed-test-logs: "";
+    in-out property <string> ed-save-label: "保存";
+    in-out property <[string]> ed-groups;
+    // 连接编辑器高级选项（与现版 ConnectionEditor 表单字段对齐）
+    in-out property <string> ed-key-text: "";
+    in-out property <string> ed-key-passphrase: "";
+    in-out property <string> ed-key-certificate: "";
+    in-out property <string> ed-otp-text: "";
+    in-out property <string> ed-jump-note: "";
+    in-out property <bool> ed-clear-jump-hosts: false;
+    in-out property <[ExtraKeyRow]> ed-extra-keys;
+    in-out property <[JumpHostRow]> ed-jump-hosts;
+    in-out property <bool> ed-confirm-login-cleanup: false;
+    in-out property <bool> ed-agent-loading: false;
+    in-out property <string> ed-agent-error: "";
+    in-out property <[AgentIdentityRow]> ed-agent-rows;
+
+    // ── SSH 服务端登录审计面修改 ─────────────────────────────────────────
+    in-out property <bool> sm-open: false;
+    in-out property <bool> sm-loading: false;
+    in-out property <bool> sm-busy: false;
+    in-out property <string> sm-error: "";
+    in-out property <string> sm-result: "";
+    in-out property <string> sm-confirming: "";
+    in-out property <string> sm-uid: "?";
+    in-out property <string> sm-username: "";
+    in-out property <bool> sm-sudo: false;
+    in-out property <bool> sm-pam-present: false;
+    in-out property <bool> sm-lastlog-active: false;
+    in-out property <bool> sm-auditctl: false;
+    in-out property <bool> sm-audit-exclude-self: false;
+    in-out property <bool> ed-privacy: false;
+    in-out property <bool> ed-login-cleanup: false;
+    in-out property <bool> ed-legacy-algorithms: false;
+    in-out property <string> ed-client-banner: "";
+    in-out property <string> ed-init-commands: "";
+    in-out property <string> ed-color-depth: "";
+    in-out property <string> ed-rdp-resolution: "";
+    in-out property <string> ed-rdp-fps: "";
+    in-out property <bool> ed-auto-restricted-admin: false;
+    in-out property <bool> ed-vnc-username-auth: false;
+    in-out property <string> ed-vnc-tls-policy: "acceptAny";
+    in-out property <bool> ed-ftps: false;
+    in-out property <bool> ed-ftps-accept-invalid: false;
+    in-out property <bool> ed-smb-wmi: false;
+    in-out property <string> ed-smb-share: "";
+    in-out property <string> ed-serial-baud: "115200";
+    in-out property <string> ed-serial-data-bits: "8";
+    in-out property <string> ed-serial-stop-bits: "1";
+    in-out property <string> ed-serial-parity: "none";
+    in-out property <string> ed-serial-flow: "none";
+    in-out property <[string]> ed-serial-ports;
+    in-out property <[JumpCandidateRow]> ed-jump-candidates;
+    in-out property <string> ed-proxy-kind: "";
+    in-out property <string> ed-proxy-host: "";
+    in-out property <string> ed-proxy-port: "";
+    in-out property <string> ed-proxy-user: "";
+    in-out property <string> ed-proxy-pass: "";
+    in-out property <string> ed-agent-fingerprints: "";
+
+    // ── prompt (new / rename group) ───────────────────────────────────────
+    in-out property <bool> prompt-open: false;
+    in-out property <string> prompt-title;
+    in-out property <string> prompt-message;
+    in-out property <string> prompt-placeholder;
+    in-out property <string> prompt-confirm-label: "确定";
+    in-out property <string> prompt-value: "";
+    in-out property <string> prompt-error: "";
+    in-out property <bool> prompt-password: false;
+    in-out property <string> prompt-choices-label: "";
+    in-out property <[string]> prompt-choices;
+
+    // ── native file editor / preview ──────────────────────────────────────
+    in-out property <bool> fe-open: false;
+    in-out property <string> fe-title: "";
+    in-out property <string> fe-name: "";
+    in-out property <string> fe-content: "";
+    in-out property <string> fe-gutter: "1";
+    in-out property <int> fe-lines: 1;
+    in-out property <bool> fe-dirty: false;
+    in-out property <bool> fe-binary: false;
+    in-out property <bool> fe-loading: false;
+    in-out property <bool> fe-saving: false;
+    in-out property <bool> fe-readonly: false;
+    in-out property <string> fe-error: "";
+    in-out property <string> fe-size-label: "";
+    in-out property <string> fe-save-label: "保存";
+    in-out property <string> fe-kind: "text";
+    in-out property <string> fe-mime: "";
+    in-out property <int> fe-view-mode: 0;
+    in-out property <string> fe-render-content: "";
+    in-out property <string> fe-highlight-content: "";
+    in-out property <[SyntaxLineRow]> fe-highlight-lines;
+    in-out property <bool> fe-json-available: false;
+    in-out property <bool> fe-json-tree: false;
+    in-out property <string> fe-json-query: "";
+    in-out property <[JsonTreeRow]> fe-json-rows;
+    in-out property <float> fe-image-zoom: 1.0;
+    in-out property <int> fe-image-rotation: 0;
+    in-out property <int> fe-image-bg: 0;
+    in-out property <bool> fe-image-checker: false;
+    in-out property <bool> fe-image-one-to-one: false;
+    in-out property <int> fe-image-natural-w: 0;
+    in-out property <int> fe-image-natural-h: 0;
+    in-out property <float> fe-image-pan-x: 0.0;
+    in-out property <float> fe-image-pan-y: 0.0;
+    in-out property <string> fe-archive-query: "";
+    in-out property <[MarkdownPreviewRow]> fe-md-rows;
+    in-out property <bool> fe-csv-preview: false;
+    in-out property <[CsvCellRow]> fe-csv-cells;
+    in-out property <bool> fe-hex-truncated: false;
+    in-out property <[HexRow]> fe-hex-rows;
+    in-out property <length> fe-csv-width: 0px;
+    in-out property <length> fe-csv-height: 0px;
+    in-out property <bool> fe-preview-markdown: false;
+    in-out property <bool> fe-editable: true;
+    in-out property <image> fe-preview-image;
+    in-out property <bool> fe-has-preview-image: false;
+    in-out property <string> fe-archive-format: "";
+    in-out property <string> fe-archive-path-label: "";
+    in-out property <[ArchiveEntryRow]> fe-archive-entries;
+    in-out property <bool> fe-find-open: false;
+    in-out property <string> fe-find-text: "";
+    in-out property <string> fe-find-result: "";
+    in-out property <string> fe-find-preview: "";
+    in-out property <string> fe-lang-label: "";
+    in-out property <bool> fe-can-beautify: false;
+    in-out property <bool> fe-can-minify: false;
+    in-out property <bool> fe-svg-preview: false;
+    in-out property <string> fe-csv-truncated-label: "";
+    in-out property <bool> fe-archive-truncated: false;
+
+    // ── confirm dialog ────────────────────────────────────────────────────
+    in-out property <bool> confirm-open: false;
+    in-out property <string> confirm-title;
+    in-out property <string> confirm-message;
+    in-out property <string> confirm-label: "确认";
+    in-out property <string> confirm-third-label: "";
+    in-out property <bool> confirm-third-primary: false;
+    in-out property <bool> confirm-danger: true;
+    in-out property <string> confirm-check-label: "";
+    in-out property <bool> confirm-checked: false;
+
+    // ── command palette ──────────────────────────────────────────────────
+    in-out property <bool> command-open: false;
+    in-out property <[CommandItem]> command-items;
+    in-out property <string> command-query: "";
+    in-out property <int> command-selected: 0;
+    in-out property <int> command-focus-request: 0;
+    in-out property <float> command-scroll-y: 0.0;
+
+    // ── toast / window ────────────────────────────────────────────────────
+    in-out property <string> toast-text: "";
+    in-out property <bool> toast-visible: false;
+    in-out property <int> toast-kind: 0;
+    in-out property <string> toast-action-label: "";
+    in-out property <[ToastItem]> toast-items;
+    // ── 活动中心（错误/信息记录）────────────────────────────────────────
+    in-out property <bool> activity-open: false;
+    // ── 在线更新 ───────────────────────────────────────────────────────────
+    in-out property <UpdateView> update-view;
+    in-out property <bool> update-modal-open: false;
+    in-out property <bool> os-drag-active: false;
+    in-out property <int> os-drag-target: 0;
+    in-out property <string> os-drag-hint: "";
+    in-out property <[ActivityItem]> activity-items;
+    in-out property <bool> activity-has-error: false;
+    in-out property <bool> win-maximized: false;
+
+    // ── callbacks ─────────────────────────────────────────────────────────
+    callback win-minimize();
+    callback win-maximize();
+    callback win-close();
+
+    callback search-edited(string);
+    callback home-search-focus-changed(bool);
+    callback home-card-context(int, float, float);
+    callback home-group-context(string, float, float);
+    callback home-blank-context(float, float);
+    callback clear-search();
+    callback group-selected(string);
+    callback new-group();
+    callback rename-group(string);
+    callback delete-group(string);
+    callback proto-changed(int);
+    callback sort-changed(int);
+    callback density-changed(bool);
+    callback connect(int);
+    callback toggle-fav(int);
+    callback edit-connection(int);
+    callback set-connection-group(int);
+    callback delete-connection(int);
+    callback new-connection();
+    callback open-settings();
+    callback goto-workspace();
+    callback more-action(int);
+    callback load-workspace(string);
+    callback open-local-terminal();
+    callback reset-filters();
+
+    callback tab-selected(int);
+    callback tab-closed(int);
+    callback tab-detach(int);
+    callback tab-move(int, int);
+    callback tab-drag-ended(int, float, float);
+    callback new-tab();
+    callback back-home();
+    callback merge-to-main();
+    callback pane-split(int);
+    callback pane-focus(int);
+    callback pane-close(int);
+    callback pane-ratio-changed(float);
+    callback pane-empty-new-local(int);
+    callback pane-empty-move(int, int);
+    callback pane-pointer(int, float, float, PointerEvent);
+    callback pane-motion(int, float, float);
+    callback pane-wheel(int, float, float, float, KeyboardModifiers);
+    callback pane-scroll-to(int, float);
+    callback pane-focus-changed(int, bool);
+    callback pane-geometry(int, length, length, length, length);
+    callback pane-search-changed(int, string);
+    callback pane-search-next(int);
+    callback pane-search-prev(int);
+    callback pane-search-close(int);
+    callback pane-search-open-request(int);
+    callback pane-divider-ratio-changed(int, float);
+    callback pane-leaf-split(int, int);
+    callback pane-leaf-close(int);
+    callback pane-leaf-focus(int);
+    callback pane-leaf-detach(int);
+    callback pane-leaf-new-local(int);
+    callback pane-leaf-move(int, int);
+    callback pane-leaf-connect(int, int);
+    callback toggle-files();
+    callback toggle-panel(int);
+    callback close-panel();
+    callback file-path-edited(string);
+    callback file-path-commit(string);
+    callback file-path-cancel();
+    callback file-path-focus-changed(bool);
+    callback file-filter-edited(string);
+    callback file-input-focus-changed(bool);
+    callback file-width-reset();
+    callback workspace-tab-context(int, float, float);
+    callback workspace-file-context(int, float, float);
+    callback workspace-file-blank-context(float, float);
+    callback workspace-selection-copy();
+    callback workspace-selection-clear();
+    callback workspace-file-panel-focused();
+    callback session-duplicate();
+    callback session-copy-ip();
+    callback session-reconnect();
+    callback file-selected(int);
+    callback file-activated(int);
+    callback file-view-changed(bool);
+    callback file-refresh();
+    callback file-width-changed(length);
+    callback file-up();
+    callback file-new-folder();
+    callback file-new-file();
+    callback file-rename();
+    callback file-delete();
+    callback file-upload();
+    callback file-download();
+    callback file-copy-path();
+    callback file-sudo();
+    callback file-smb-ram();
+    callback file-drag-out(int);
+    callback file-toggle-hidden();
+    callback file-toggle-follow-cwd();
+    callback file-collapse-all();
+    callback file-cycle-sort();
+    callback file-crumb-selected(string);
+    callback file-props();
+    callback file-compress-upload();
+    callback file-compress-download();
+    callback file-upload-dir();
+    callback file-props-close();
+    callback file-props-copy-name();
+    callback file-props-copy-path();
+    callback file-props-apply-chmod(string);
+    callback transfer-action(int, int);
+    callback transfer-clear();
+    callback transfer-refresh();
+    callback transfer-copy-error(string);
+    callback metrics-copy-host();
+    callback open-workspace-settings();
+    callback open-ai-settings();
+    callback check-update();
+    callback update-close();
+    callback update-open();
+    callback update-check();
+    callback update-start();
+    callback update-open-release();
+    callback update-dismiss-banner();
+    callback panel-input-focused(bool);
+    callback ai-input-edited(string);
+    callback ai-attach-image();
+    callback ai-paste-image();
+    callback ai-remove-image(int);
+    callback ai-send();
+    callback ai-quick-prompt(int);
+    callback ai-stop();
+    callback ai-clear();
+    callback ai-thinking-toggle(int);
+    callback ai-result-toggle(int);
+    callback ai-confirm-tool(int, string, bool);
+    callback forward-pick-kind(int);
+    callback forward-listen-edited(string);
+    callback forward-target-edited(string);
+    callback forward-add();
+    callback forward-remove(int);
+    callback toggle-agent-forwarding();
+    callback ws-toggle-recording();
+    callback ws-pick-term-theme(string);
+    callback ws-session-dismiss-error();
+    callback ws-session-edit-connection();
+
+    callback term-pointer(float, float, PointerEvent);
+    callback term-motion(float, float);
+    callback term-wheel(float, float, float, KeyboardModifiers);
+    callback term-scroll-to(float);
+    callback term-focus-changed(bool);
+    callback term-geometry(length, length, length, length);
+    callback term-search-changed(string);
+    callback term-search-next();
+    callback term-search-prev();
+    callback term-search-close();
+    callback term-search-open-request();
+    callback gfx-pointer(float, float, int, int);
+    callback gfx-motion(float, float);
+    callback gfx-wheel(float, float, float);
+    callback gfx-pointer-leave();
+    callback gfx-key(string, bool, bool, bool, bool, bool, bool);
+    callback gfx-focus-changed(bool);
+    callback gfx-geometry(length, length, length, length);
+    callback gfx-sync-clipboard();
+    callback gfx-drag-out-files();
+
+    callback settings-close();
+    callback settings-page-selected(int);
+    callback settings-search-edited(string);
+    callback settings-search-cleared();
+    callback settings-resized(float, float);
+    callback settings-pick-combo(int);
+    callback settings-pick-bg(string);
+    callback settings-pick-accent(string);
+    callback settings-set-bg-filter(int);
+    callback settings-pick-term(string);
+    callback term-query-edited(string);
+    callback term-filter-picked(int);
+    callback settings-set-ui-scale(int);
+    callback settings-set-ui-font(int);
+    callback settings-set-density(bool);
+    callback settings-reset-defaults();
+    callback settings-save();
+    callback settings-cancel();
+    callback settings-step-font-size(int);
+    callback settings-step-line-height(int);
+    callback settings-set-term-cursor(string);
+    callback settings-set-term-scrollback(string);
+    callback settings-set-term-font(string);
+    callback settings-set-multiline(bool);
+    callback ai-field-edited(string, string);
+    callback ai-pick(string, string);
+    callback ai-toggle(string, bool);
+    callback ai-clear-key();
+    callback ai-test();
+    callback ai-fetch-models();
+    callback settings-extra-edit(string, string);
+    callback settings-extra-action(string, string);
+    callback vault-init();
+    callback vault-unlock();
+    callback vault-lock();
+    callback vault-setup-submit();
+    callback shortcut-record(string);
+    callback shortcut-reset();
+    callback shortcut-help-close();
+    callback ctx-close();
+    callback ctx-pick(string, int);
+    callback ctx-hover(int);
+
+    callback editor-close();
+    callback editor-save(string, string, string, string, string, string, string, bool);
+    callback editor-pick-protocol(string);
+    callback editor-pick-auth(string);
+    callback editor-test-connection();
+    callback editor-field-changed();
+    callback editor-key-add();
+    callback editor-key-remove(int);
+    callback editor-pick-key-file(int);
+    callback editor-pick-cert-file();
+    callback editor-pick-extra-cert-file(int);
+    callback editor-key-edit(int, string, string, string);
+    callback editor-jump-add();
+    callback editor-jump-remove(int);
+    callback editor-jump-move(int, int);
+    callback editor-jump-edit(int, string, string, string, string, string, string);
+    callback editor-refresh-serial-ports();
+    callback editor-pick-serial-port(string);
+    callback editor-agent-toggle(string, bool);
+    callback editor-agent-select-all();
+    callback editor-agent-select-none();
+    callback editor-login-cleanup-request();
+    callback editor-login-cleanup-cancel();
+    callback editor-login-cleanup-confirm();
+    callback sm-close();
+    callback sm-refresh();
+    callback sm-action(string);
+
+    callback prompt-close();
+    callback prompt-confirm(string);
+    callback confirm-close();
+    callback confirm-accept();
+    callback confirm-third();
+    callback confirm-check-changed(bool);
+    callback toast-action();
+    callback toast-dismiss();
+    callback toast-item-action(int);
+    callback toast-item-dismiss(int);
+    callback activity-toggle();
+    callback activity-close();
+    callback activity-clear();
+    callback activity-copy-all();
+    callback activity-copy-item(int);
+
+    callback file-editor-edited(string);
+    callback file-editor-save();
+    callback file-editor-close();
+    callback file-editor-view-mode(int);
+    callback file-editor-beautify();
+    callback file-editor-compress();
+    callback file-editor-toggle-find();
+    callback file-editor-find-changed(string);
+    callback file-editor-find-next();
+    callback file-editor-find-prev();
+    callback file-editor-archive-enter(string);
+    callback file-editor-archive-up();
+    callback file-editor-archive-query-edited(string);
+    callback file-editor-json-toggle();
+    callback file-editor-json-expand-all();
+    callback file-editor-json-collapse-all();
+    callback file-editor-json-row-toggle(string);
+    callback file-editor-json-copy-value(string);
+    callback file-editor-json-copy-node(string);
+    callback file-editor-json-query-edited(string);
+    callback file-editor-image-zoom-in();
+    callback file-editor-image-zoom-out();
+    callback file-editor-image-reset();
+    callback file-editor-image-rotate();
+    callback file-editor-image-cycle-bg();
+    callback file-editor-image-one-to-one();
+    callback file-editor-image-wheel(float);
+    callback file-editor-image-pan-by(float, float);
+    callback file-editor-copy-all();
+    callback file-editor-copy-path();
+
+    callback open-command-palette();
+    callback command-close();
+    callback command-query-edited(string);
+    callback command-selection-moved(int);
+    callback command-selection-set(int);
+    callback command-execute(int);
+
+    frame := Rectangle {
+        width: root.width;
+        height: root.height;
+        background: Theme.bg;
+
+        // ── 环境光晕：对应原版 #root 叠加的两层低透明度径向渐变 ─────────────
+        // 右上角薄荷强调色光晕（accent 7%）与左下角蓝色光晕（icon-blue 5%）。
+        Rectangle {
+            x: frame.width * 0.88 - self.width / 2;
+            y: -frame.height * 0.12 - self.height / 2;
+            width: 1100px;
+            height: 520px;
+            background: @radial-gradient(circle, Theme.accent.with-alpha(0.07) 0%, Theme.accent.with-alpha(0.0) 62%, Theme.accent.with-alpha(0.0) 100%);
+        }
+        Rectangle {
+            x: -frame.width * 0.12 - self.width / 2;
+            y: frame.height * 1.12 - self.height / 2;
+            width: 900px;
+            height: 480px;
+            background: @radial-gradient(circle, Theme.icon-blue.with-alpha(0.05) 0%, Theme.icon-blue.with-alpha(0.0) 60%, Theme.icon-blue.with-alpha(0.0) 100%);
+        }
+
+        VerticalLayout {
+            width: parent.width;
+            height: parent.height;
+        TitleBar {
+            height: 36px;
+            maximized: root.win-maximized;
+            minimize => { root.win-minimize(); }
+            maximize => { root.win-maximize(); }
+            close => { root.win-close(); }
+        }
+
+        // main page area
+        Rectangle {
+            vertical-stretch: 1;
+            background: transparent;
+            clip: true;
+
+            // 首页紧凑标签条：后台存在会话时显示，可切换/关闭/新建标签。
+            if root.page == 0 && root.session-count > 0 : CompactTabBar {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 36px;
+                tabs: root.tabs;
+                session-count: root.session-count;
+                tab-selected(id) => { root.tab-selected(id); }
+                tab-closed(id) => { root.tab-closed(id); }
+                new-tab => { root.new-tab(); }
+                goto-workspace => { root.goto-workspace(); }
+            }
+
+            if root.page == 0 : HomePage {
+                x: 0;
+                y: root.session-count > 0 ? 36px : 0px;
+                width: parent.width;
+                height: root.session-count > 0 ? parent.height - 36px : parent.height;
+
+                rows: root.rows;
+                groups: root.groups;
+                custom-groups: root.custom-groups;
+                proto-counts: root.proto-counts;
+                proto-tab: root.proto-tab;
+                sort-mode: root.sort-mode;
+                list-compact: root.list-compact;
+                current-group-name: root.current-group-name;
+                result-count: root.result-count;
+                session-count: root.session-count;
+                has-any: root.has-any;
+                workspaces: root.workspaces;
+                search-text <=> root.search-text;
+                focused-id: root.home-focused-id;
+                scroll-y: root.home-scroll-y;
+
+                search-edited(t) => { root.search-edited(t); }
+                search-focus-changed(f) => { root.home-search-focus-changed(f); }
+                card-context(id, x, y) => { root.home-card-context(id, x, y); }
+                group-context(name, x, y) => { root.home-group-context(name, x, y); }
+                blank-context(x, y) => { root.home-blank-context(x, y); }
+                clear-search => { root.clear-search(); }
+                group-selected(k) => { root.group-selected(k); }
+                new-group => { root.new-group(); }
+                rename-group(n) => { root.rename-group(n); }
+                delete-group(n) => { root.delete-group(n); }
+                proto-changed(i) => { root.proto-changed(i); }
+                sort-changed(i) => { root.sort-changed(i); }
+                density-changed(c) => { root.density-changed(c); }
+                connect(id) => { root.connect(id); }
+                toggle-fav(id) => { root.toggle-fav(id); }
+                edit-connection(id) => { root.edit-connection(id); }
+                set-connection-group(id) => { root.set-connection-group(id); }
+                delete-connection(id) => { root.delete-connection(id); }
+                new-connection => { root.new-connection(); }
+                open-settings => { root.open-settings(); }
+                goto-workspace => { root.goto-workspace(); }
+                more-action(i) => { root.more-action(i); }
+                load-workspace(w) => { root.load-workspace(w); }
+                open-local-terminal => { root.open-local-terminal(); }
+                reset-filters => { root.reset-filters(); }
+            }
+
+            if root.page == 1 : WorkspacePage {
+                detached-window: root.detached-window;
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+
+                tabs: root.tabs;
+                active-tab: root.active-tab;
+                split-open: root.split-open;
+                split-direction: root.split-direction;
+                split-ratio <=> root.split-ratio;
+                active-pane: root.active-pane;
+                pane2-empty: root.pane2-empty;
+                pane2-name: root.pane2-name;
+                pane2-protocol: root.pane2-protocol;
+                pane2-user-host: root.pane2-user-host;
+                pane2-state: root.pane2-state;
+                pane2-term-cursor: root.pane2-term-cursor;
+                pane2-lines: root.pane2-lines;
+                pane2-prompt: root.pane2-prompt;
+                pane2-prompt-color: root.pane2-prompt-color;
+                pane-choices: root.pane-choices;
+                pane-count: root.pane-count;
+                active-leaf-id: root.active-leaf-id;
+                pane-dividers: root.pane-dividers;
+                pane-profile-choices: root.pane-profile-choices;
+                pane1-empty: root.pane1-empty;
+                pane1-leaf-id: root.pane1-leaf-id;
+                pane1-x: root.pane1-x;
+                pane1-y: root.pane1-y;
+                pane1-w: root.pane1-w;
+                pane1-h: root.pane1-h;
+                pane1-active: root.pane1-active;
+                pane1-name: root.pane1-name;
+                pane1-protocol: root.pane1-protocol;
+                pane1-user-host: root.pane1-user-host;
+                pane1-state: root.pane1-state;
+                pane1-term-cursor: root.pane1-term-cursor;
+                pane1-lines: root.pane1-lines;
+                pane1-prompt: root.pane1-prompt;
+                pane1-prompt-color: root.pane1-prompt-color;
+                pane2-leaf-id: root.pane2-leaf-id;
+                pane2-x: root.pane2-x;
+                pane2-y: root.pane2-y;
+                pane2-w: root.pane2-w;
+                pane2-h: root.pane2-h;
+                pane2-active: root.pane2-active;
+                pane3-empty: root.pane3-empty;
+                pane3-leaf-id: root.pane3-leaf-id;
+                pane3-x: root.pane3-x;
+                pane3-y: root.pane3-y;
+                pane3-w: root.pane3-w;
+                pane3-h: root.pane3-h;
+                pane3-active: root.pane3-active;
+                pane3-name: root.pane3-name;
+                pane3-protocol: root.pane3-protocol;
+                pane3-user-host: root.pane3-user-host;
+                pane3-state: root.pane3-state;
+                pane3-term-cursor: root.pane3-term-cursor;
+                pane3-lines: root.pane3-lines;
+                pane3-prompt: root.pane3-prompt;
+                pane3-prompt-color: root.pane3-prompt-color;
+                pane4-empty: root.pane4-empty;
+                pane4-leaf-id: root.pane4-leaf-id;
+                pane4-x: root.pane4-x;
+                pane4-y: root.pane4-y;
+                pane4-w: root.pane4-w;
+                pane4-h: root.pane4-h;
+                pane4-active: root.pane4-active;
+                pane4-name: root.pane4-name;
+                pane4-protocol: root.pane4-protocol;
+                pane4-user-host: root.pane4-user-host;
+                pane4-state: root.pane4-state;
+                pane4-term-cursor: root.pane4-term-cursor;
+                pane4-lines: root.pane4-lines;
+                pane4-prompt: root.pane4-prompt;
+                pane4-prompt-color: root.pane4-prompt-color;
+                ws-name: root.ws-name;
+                ws-protocol: root.ws-protocol;
+                ws-user-host: root.ws-user-host;
+                files-open: root.ws-files-open;
+                can-files: root.ws-can-files;
+                can-monitor: root.ws-can-monitor;
+                can-forward: root.ws-can-forward;
+                right-panel: root.ws-right-panel;
+                file-mode: root.ws-file-mode;
+                file-badge: root.ws-file-badge;
+                file-only: root.ws-file-only;
+                auth-report: root.ws-auth-report;
+                os-drag-row: root.os-drag-row;
+                file-path-reset-tick: root.file-path-reset-tick;
+                file-path <=> root.ws-file-path;
+                file-filter <=> root.ws-file-filter;
+                files: root.ws-files;
+                file-count-label: root.ws-file-count-label;
+                file-tree-view: root.ws-file-tree;
+                file-show-hidden: root.ws-file-show-hidden;
+                file-follow-cwd: root.ws-file-follow-cwd;
+                file-sort-mode: root.ws-file-sort-mode;
+                path-crumbs: root.ws-path-crumbs;
+                term-lines: root.term-lines;
+                term-prompt: root.term-prompt;
+                term-prompt-color: root.term-prompt-color;
+                graphics: root.ws-graphics;
+                session-count: root.session-count;
+                cwd: root.ws-cwd;
+                session-state: root.ws-state;
+                waiting-input: root.ws-waiting-input;
+                selection-label: root.term-selection-label;
+                session-error: root.ws-session-error;
+                files-loading: root.ws-files-loading;
+                file-error: root.ws-file-error;
+                sudo-enabled: root.ws-sudo-enabled;
+                sudo-state: root.ws-sudo-state;
+                smb-ram-busy: root.ws-smb-ram-busy;
+                smb-ram-label: root.ws-smb-ram-label;
+                file-hint: root.ws-file-hint;
+                transfers: root.ws-transfers;
+                transfer-summary: root.ws-transfer-summary;
+                transfer-bar: root.ws-transfer-bar;
+                transfer-has-terminal: root.ws-transfer-has-terminal;
+                metrics: root.ws-metrics;
+                metrics-cores: root.ws-metrics-cores;
+                ai-items: root.ws-ai-items;
+                ai-in-flight: root.ws-ai-in-flight;
+                ai-input <=> root.ws-ai-input;
+                ai-can-send: root.ws-ai-can-send;
+                ai-images: root.ws-ai-images;
+                ai-status: root.ws-ai-status;
+                ai-scroll-request: root.ws-ai-scroll-request;
+                forwards: root.ws-forwards;
+                forward-kind: root.ws-forward-kind;
+                forward-listen <=> root.ws-forward-listen;
+                forward-target <=> root.ws-forward-target;
+                forward-session-ready: root.ws-forward-session-ready;
+                agent-forwarding: root.ws-agent-forwarding;
+                recording-enabled: root.ws-recording-enabled;
+                os-drag-active: root.os-drag-active;
+                os-drag-target: root.os-drag-target;
+                os-drag-hint: root.os-drag-hint;
+                term-quick: root.ws-term-quick;
+                term-themes: root.ws-term-themes;
+                term-theme-label: root.ws-term-theme-label;
+                term-auto-active: root.ws-term-auto;
+                term-picker-open <=> root.ws-term-picker-open;
+                recording-status: root.ws-recording-status;
+                term-cursor-visible: root.ws-term-cursor;
+                term-ready: root.term-ready;
+                term-rows: root.term-rows;
+                term-cell-width: root.term-cell-width;
+                term-cell-height: root.term-cell-height;
+                term-history-lines: root.term-history-lines;
+                term-history-offset: root.term-history-offset;
+                term-preedit: root.term-preedit;
+                term-cursor-col: root.term-cursor-col;
+                term-cursor-row: root.term-cursor-row;
+                term-search-highlights: root.term-search-highlights;
+                term-search-open: root.term-search-open;
+                term-search-text <=> root.term-search-text;
+                term-search-result: root.term-search-result;
+                term-search-focus-request: root.term-search-focus-request;
+                term-focus-request: root.term-focus-request;
+                term2-ready: root.term2-ready;
+                term2-rows: root.term2-rows;
+                term2-cell-width: root.term2-cell-width;
+                term2-cell-height: root.term2-cell-height;
+                term2-history-lines: root.term2-history-lines;
+                term2-history-offset: root.term2-history-offset;
+                term2-preedit: root.term2-preedit;
+                term2-cursor-col: root.term2-cursor-col;
+                term2-cursor-row: root.term2-cursor-row;
+                term2-search-highlights: root.term2-search-highlights;
+                term2-search-open: root.term2-search-open;
+                term2-search-text <=> root.term2-search-text;
+                term2-search-result: root.term2-search-result;
+                term2-search-focus-request: root.term2-search-focus-request;
+                term2-focus-request: root.term2-focus-request;
+                term3-ready: root.term3-ready;
+                term3-rows: root.term3-rows;
+                term3-cell-width: root.term3-cell-width;
+                term3-cell-height: root.term3-cell-height;
+                term3-history-lines: root.term3-history-lines;
+                term3-history-offset: root.term3-history-offset;
+                term3-preedit: root.term3-preedit;
+                term3-cursor-col: root.term3-cursor-col;
+                term3-cursor-row: root.term3-cursor-row;
+                term3-search-highlights: root.term3-search-highlights;
+                term3-search-open: root.term3-search-open;
+                term3-search-text <=> root.term3-search-text;
+                term3-search-result: root.term3-search-result;
+                term3-search-focus-request: root.term3-search-focus-request;
+                term3-focus-request: root.term3-focus-request;
+                term4-ready: root.term4-ready;
+                term4-rows: root.term4-rows;
+                term4-cell-width: root.term4-cell-width;
+                term4-cell-height: root.term4-cell-height;
+                term4-history-lines: root.term4-history-lines;
+                term4-history-offset: root.term4-history-offset;
+                term4-preedit: root.term4-preedit;
+                term4-cursor-col: root.term4-cursor-col;
+                term4-cursor-row: root.term4-cursor-row;
+                term4-search-highlights: root.term4-search-highlights;
+                term4-search-open: root.term4-search-open;
+                term4-search-text <=> root.term4-search-text;
+                term4-search-result: root.term4-search-result;
+                term4-search-focus-request: root.term4-search-focus-request;
+                term4-focus-request: root.term4-focus-request;
+                gfx-image: root.gfx-image;
+                gfx-has-frame: root.gfx-has-frame;
+                gfx-fb-width: root.gfx-fb-width;
+                gfx-fb-height: root.gfx-fb-height;
+                gfx-status: root.gfx-status;
+                gfx-focus-request: root.gfx-focus-request;
+                gfx-unfocus-request: root.gfx-unfocus-request;
+                gfx-files-count: root.gfx-files-count;
+                file-width <=> root.ws-file-width;
+                file-scroll-y <=> root.ws-file-scroll-y;
+
+                term-pointer(x, y, e) => { root.term-pointer(x, y, e); }
+                term-motion(x, y) => { root.term-motion(x, y); }
+                term-wheel(x, y, dx, m) => { root.term-wheel(x, y, dx, m); }
+                term-scroll-to(f) => { root.term-scroll-to(f); }
+                term-focus-changed(f) => { root.term-focus-changed(f); }
+                term-geometry(w, h, x, y) => { root.term-geometry(w, h, x, y); }
+                term-search-changed(t) => { root.term-search-changed(t); }
+                term-search-next => { root.term-search-next(); }
+                term-search-prev => { root.term-search-prev(); }
+                term-search-close => { root.term-search-close(); }
+                term-search-open-request => { root.term-search-open-request(); }
+                pane-split(d) => { root.pane-split(d); }
+                pane-focus(p) => { root.pane-focus(p); }
+                pane-close(p) => { root.pane-close(p); }
+                pane-ratio-changed(r) => { root.pane-ratio-changed(r); }
+                pane-empty-new-local(p) => { root.pane-empty-new-local(p); }
+                pane-empty-move(p, id) => { root.pane-empty-move(p, id); }
+                pane-pointer(p, x, y, e) => { root.pane-pointer(p, x, y, e); }
+                pane-motion(p, x, y) => { root.pane-motion(p, x, y); }
+                pane-wheel(p, x, y, dx, m) => { root.pane-wheel(p, x, y, dx, m); }
+                pane-scroll-to(p, f) => { root.pane-scroll-to(p, f); }
+                pane-focus-changed(p, f) => { root.pane-focus-changed(p, f); }
+                pane-geometry(p, w, h, x, y) => { root.pane-geometry(p, w, h, x, y); }
+                pane-search-changed(p, t) => { root.pane-search-changed(p, t); }
+                pane-search-next(p) => { root.pane-search-next(p); }
+                pane-search-prev(p) => { root.pane-search-prev(p); }
+                pane-search-close(p) => { root.pane-search-close(p); }
+                pane-search-open-request(p) => { root.pane-search-open-request(p); }
+                pane-divider-ratio-changed(id, r) => { root.pane-divider-ratio-changed(id, r); }
+                pane-leaf-split(id, d) => { root.pane-leaf-split(id, d); }
+                pane-leaf-close(id) => { root.pane-leaf-close(id); }
+                pane-leaf-focus(id) => { root.pane-leaf-focus(id); }
+                pane-leaf-detach(id) => { root.pane-leaf-detach(id); }
+                pane-leaf-new-local(id) => { root.pane-leaf-new-local(id); }
+                pane-leaf-move(id, src) => { root.pane-leaf-move(id, src); }
+                pane-leaf-connect(id, p) => { root.pane-leaf-connect(id, p); }
+                gfx-pointer(x, y, k, b) => { root.gfx-pointer(x, y, k, b); }
+                gfx-motion(x, y) => { root.gfx-motion(x, y); }
+                gfx-wheel(x, y, d) => { root.gfx-wheel(x, y, d); }
+                gfx-pointer-leave => { root.gfx-pointer-leave(); }
+                gfx-key(t, c, s, a, m, d, r) => { root.gfx-key(t, c, s, a, m, d, r); }
+                gfx-focus-changed(f) => { root.gfx-focus-changed(f); }
+                gfx-geometry(w, h, x, y) => { root.gfx-geometry(w, h, x, y); }
+                gfx-sync-clipboard => { root.gfx-sync-clipboard(); }
+                gfx-drag-out-files => { root.gfx-drag-out-files(); }
+
+                tab-selected(id) => { root.tab-selected(id); }
+                tab-closed(id) => { root.tab-closed(id); }
+                tab-detach(id) => { root.tab-detach(id); }
+                tab-move(id, delta) => { root.tab-move(id, delta); }
+                tab-drag-ended(id, dx, dy) => { root.tab-drag-ended(id, dx, dy); }
+                new-tab => { root.new-tab(); }
+                back-home => { root.back-home(); }
+                merge-to-main => { root.merge-to-main(); }
+                toggle-files => { root.toggle-files(); }
+                toggle-panel(p) => { root.toggle-panel(p); }
+                close-panel => { root.close-panel(); }
+                file-path-edited(p) => { root.file-path-edited(p); }
+                file-path-commit(p) => { root.file-path-commit(p); }
+                file-path-cancel => { root.file-path-cancel(); }
+                file-path-focus-changed(f) => { root.file-path-focus-changed(f); }
+                file-width-reset => { root.file-width-reset(); }
+                file-filter-edited(f) => { root.file-filter-edited(f); }
+                file-input-focus-changed(f) => { root.file-input-focus-changed(f); }
+                file-panel-focused => { root.workspace-file-panel-focused(); }
+                tab-context(id, x, y) => { root.workspace-tab-context(id, x, y); }
+                file-context(i, x, y) => { root.workspace-file-context(i, x, y); }
+                file-blank-context(x, y) => { root.workspace-file-blank-context(x, y); }
+                selection-copy => { root.workspace-selection-copy(); }
+                selection-clear => { root.workspace-selection-clear(); }
+                session-duplicate => { root.session-duplicate(); }
+                session-copy-ip => { root.session-copy-ip(); }
+                session-reconnect => { root.session-reconnect(); }
+                file-filter-focus-request: root.file-filter-focus-request;
+                file-selected(i) => { root.file-selected(i); }
+                file-activated(i) => { root.file-activated(i); }
+                file-view-changed(t) => { root.file-view-changed(t); }
+                file-refresh => { root.file-refresh(); }
+                file-width-changed(w) => { root.file-width-changed(w); }
+                file-up => { root.file-up(); }
+                file-new-folder => { root.file-new-folder(); }
+                file-new-file => { root.file-new-file(); }
+                file-rename => { root.file-rename(); }
+                file-delete => { root.file-delete(); }
+                file-upload => { root.file-upload(); }
+                file-download => { root.file-download(); }
+                file-copy-path => { root.file-copy-path(); }
+                file-sudo => { root.file-sudo(); }
+                file-smb-ram => { root.file-smb-ram(); }
+                file-drag-out(i) => { root.file-drag-out(i); }
+                file-toggle-hidden => { root.file-toggle-hidden(); }
+                file-toggle-follow-cwd => { root.file-toggle-follow-cwd(); }
+                file-collapse-all => { root.file-collapse-all(); }
+                file-cycle-sort => { root.file-cycle-sort(); }
+                file-crumb-selected(t) => { root.file-crumb-selected(t); }
+                file-props => { root.file-props(); }
+                file-compress-upload => { root.file-compress-upload(); }
+                file-compress-download => { root.file-compress-download(); }
+                file-upload-dir => { root.file-upload-dir(); }
+                transfer-action(a, id) => { root.transfer-action(a, id); }
+                transfer-clear => { root.transfer-clear(); }
+                transfer-refresh => { root.transfer-refresh(); }
+                transfer-copy-error(e) => { root.transfer-copy-error(e); }
+                metrics-copy-host => { root.metrics-copy-host(); }
+                open-settings => { root.open-workspace-settings(); }
+                open-ai-settings => { root.open-ai-settings(); }
+                check-update => { root.check-update(); }
+                panel-input-focused(f) => { root.panel-input-focused(f); }
+                ai-input-edited(t) => { root.ai-input-edited(t); }
+                ai-attach-image => { root.ai-attach-image(); }
+                ai-paste-image => { root.ai-paste-image(); }
+                ai-remove-image(i) => { root.ai-remove-image(i); }
+                ai-send => { root.ai-send(); }
+                ai-quick-prompt(i) => { root.ai-quick-prompt(i); }
+                ai-stop => { root.ai-stop(); }
+                ai-clear => { root.ai-clear(); }
+                ai-thinking-toggle(i) => { root.ai-thinking-toggle(i); }
+                ai-result-toggle(i) => { root.ai-result-toggle(i); }
+                ai-confirm-tool(id, call, allow) => { root.ai-confirm-tool(id, call, allow); }
+                forward-pick-kind(k) => { root.forward-pick-kind(k); }
+                forward-listen-edited(t) => { root.forward-listen-edited(t); }
+                forward-target-edited(t) => { root.forward-target-edited(t); }
+                forward-add => { root.forward-add(); }
+                forward-remove(id) => { root.forward-remove(id); }
+                toggle-agent-forwarding => { root.toggle-agent-forwarding(); }
+                toggle-recording => { root.ws-toggle-recording(); }
+                pick-term-theme(id) => { root.ws-pick-term-theme(id); }
+                session-dismiss-error => { root.ws-session-dismiss-error(); }
+                session-edit-connection => { root.ws-session-edit-connection(); }
+            }
+
+            // Toasts：底部居中堆叠，最新在下方，最多 5 条（同原版 slice(-4)+新）
+            if root.toast-items.length > 0 : VerticalLayout {
+                x: (parent.width - self.width) / 2;
+                y: parent.height - self.height - 14px;
+                width: Math.min(parent.width - 32px, 520px);
+                spacing: 8px;
+                alignment: end;
+
+                for t in root.toast-items : Rectangle {
+                    height: 38px;
+                    width: parent.width;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: t.kind == 1 ? Theme.danger.with-alpha(0.45) : Theme.linehi.with-alpha(0.7);
+                    // 液态玻璃 Toast：半透明面板 + 毛玻璃 + 顶边高光 + 深度投影
+                    background: Theme.panel.with-alpha(0.95);
+                    backdrop-blur: Theme.blur-bar;
+                    inner-shadow-color: Theme.glass-highlight;
+                    inner-shadow-offset-y: 1px;
+                    inner-shadow-blur: 0px;
+                    inner-shadow-spread: 0px;
+                    drop-shadow-blur: 36px;
+                    drop-shadow-color: Theme.dialog-shadow;
+                    drop-shadow-offset-y: 10px;
+                    drop-shadow-spread: -4px;
+
+                    HorizontalLayout {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        spacing: 8px;
+                        cross-axis-alignment: center;
+                        Icon {
+                            name: t.kind == 1 ? "alert-triangle" : "dot";
+                            size: t.kind == 1 ? 13px : 9px;
+                            tint: t.kind == 1 ? Theme.danger : Theme.accent;
+                        }
+                        Text {
+                            text: t.text;
+                            font-size: 12px * Theme.text-scale;
+                            color: Theme.txt1;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        if t.action-label != "" : Rectangle {
+                            height: 24px;
+                            width: toast-action-text.width + 16px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.accent.with-alpha(0.45);
+                            background: action-ta.has-hover ? Theme.accent-dim : transparent;
+                            action-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toast-item-action(t.id); }
+                            }
+                            toast-action-text := Text {
+                                x: 8px;
+                                y: (parent.height - self.height) / 2;
+                                text: t.action-label;
+                                font-size: 11px * Theme.text-scale;
+                                font-weight: 600;
+                                color: Theme.accent;
+                            }
+                        }
+                        Rectangle {
+                            width: 22px;
+                            height: 22px;
+                            border-radius: 6px;
+                            background: toast-close-ta.has-hover ? Theme.raised : transparent;
+                            toast-close-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toast-item-dismiss(t.id); }
+                            }
+                            Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: "close";
+                                size: 11px;
+                                tint: Theme.txt3;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 活动中心：错误/信息记录，不随 Toast 消失（可复制全部/单条、清空）
+            if root.activity-open : Rectangle {
+                x: parent.width - self.width - 12px;
+                y: parent.height - self.height - 14px;
+                width: Math.min(parent.width - 24px, 560px);
+                height: Math.min(parent.height - 28px, 340px);
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.linehi.with-alpha(0.7);
+                background: Theme.panel.with-alpha(0.96);
+                backdrop-blur: Theme.blur-bar;
+                inner-shadow-color: Theme.glass-highlight;
+                inner-shadow-offset-y: 1px;
+                inner-shadow-blur: 0px;
+                inner-shadow-spread: 0px;
+                drop-shadow-blur: 40px;
+                drop-shadow-color: Theme.dialog-shadow;
+                drop-shadow-offset-y: 12px;
+                drop-shadow-spread: -4px;
+                clip: true;
+
+                VerticalLayout {
+                    width: parent.width;
+                    height: parent.height;
+                    spacing: 0px;
+
+                    Rectangle {
+                        height: 38px;
+                        width: parent.width;
+                        background: transparent;
+                        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.line.with-alpha(0.7); }
+                        HorizontalLayout {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            spacing: 8px;
+                            cross-axis-alignment: center;
+                            Icon { name: "alert-triangle"; size: 13px; tint: Theme.accent; }
+                            Text { text: "活动中心"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+                            Rectangle {
+                                height: 18px;
+                                width: act-count.width + 10px;
+                                border-radius: 5px;
+                                background: Theme.raised;
+                                act-count := Text {
+                                    x: 5px;
+                                    y: (parent.height - self.height) / 2;
+                                    text: root.activity-items.length;
+                                    font-family: "Consolas";
+                                    font-size: 10px * Theme.text-scale;
+                                    color: Theme.txt3;
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Rectangle {
+                                height: 22px;
+                                width: copy-all-text.width + 12px;
+                                border-radius: 5px;
+                                background: copy-all-ta.has-hover && root.activity-items.length > 0 ? Theme.raised : transparent;
+                                copy-all-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { if root.activity-items.length > 0 { root.activity-copy-all(); } }
+                                }
+                                copy-all-text := Text {
+                                    x: 6px;
+                                    y: (parent.height - self.height) / 2;
+                                    text: "复制全部";
+                                    font-size: 10.5px * Theme.text-scale;
+                                    color: root.activity-items.length > 0 ? Theme.txt2 : Theme.txt3.with-alpha(0.4);
+                                }
+                            }
+                            Rectangle {
+                                height: 22px;
+                                width: clear-all-text.width + 12px;
+                                border-radius: 5px;
+                                background: clear-all-ta.has-hover && root.activity-items.length > 0 ? Theme.raised : transparent;
+                                clear-all-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { if root.activity-items.length > 0 { root.activity-clear(); } }
+                                }
+                                clear-all-text := Text {
+                                    x: 6px;
+                                    y: (parent.height - self.height) / 2;
+                                    text: "清空";
+                                    font-size: 10.5px * Theme.text-scale;
+                                    color: root.activity-items.length > 0 ? Theme.txt2 : Theme.txt3.with-alpha(0.4);
+                                }
+                            }
+                            Rectangle {
+                                width: 22px;
+                                height: 22px;
+                                border-radius: 5px;
+                                background: act-close-ta.has-hover ? Theme.raised : transparent;
+                                act-close-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.activity-close(); }
+                                }
+                                Icon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    name: "close";
+                                    size: 11px;
+                                    tint: Theme.txt3;
+                                }
+                            }
+                        }
+                    }
+
+                    if root.activity-items.length == 0 : VerticalLayout {
+                        alignment: center;
+                        vertical-stretch: 1;
+                        spacing: 6px;
+                        Icon { name: "shield"; size: 26px; tint: Theme.txt3.with-alpha(0.55); }
+                        Text { text: "暂无活动记录"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                    }
+
+                    if root.activity-items.length > 0 : ScrollView {
+                        vertical-stretch: 1;
+                        width: parent.width;
+                        vertical-scrollbar-policy: as-needed;
+                        horizontal-scrollbar-policy: always-off;
+                        VerticalLayout {
+                            alignment: start;
+                            width: parent.width - 8px;
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            padding-top: 6px;
+                            padding-bottom: 10px;
+                            spacing: 1px;
+                            for a in root.activity-items : Rectangle {
+                                height: 30px;
+                                width: parent.width;
+                                border-radius: 7px;
+                                background: act-row-ta.has-hover ? Theme.raised.with-alpha(0.6) : transparent;
+                                act-row-ta := TouchArea { mouse-cursor: pointer; }
+                                HorizontalLayout {
+                                    x: 6px;
+                                    width: parent.width - 12px;
+                                    height: parent.height;
+                                    spacing: 6px;
+                                    cross-axis-alignment: center;
+                                    Icon {
+                                        name: a.kind == 1 ? "alert-triangle" : "dot";
+                                        size: a.kind == 1 ? 12px : 8px;
+                                        tint: a.kind == 1 ? Theme.danger : Theme.accent;
+                                    }
+                                    Text {
+                                        text: a.time;
+                                        font-family: "Consolas";
+                                        font-size: 10px * Theme.text-scale;
+                                        color: Theme.txt3;
+                                    }
+                                    if a.sid != "" : Text {
+                                        text: a.sid;
+                                        font-family: "Consolas";
+                                        font-size: 10px * Theme.text-scale;
+                                        color: Theme.txt3;
+                                    }
+                                    Text {
+                                        text: a.text;
+                                        font-size: 11px * Theme.text-scale;
+                                        color: Theme.txt2;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    Rectangle {
+                                        width: 20px;
+                                        height: 20px;
+                                        border-radius: 5px;
+                                        background: act-copy-ta.has-hover ? Theme.raised : transparent;
+                                        act-copy-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.activity-copy-item(a.id); }
+                                        }
+                                        Icon {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            name: "copy";
+                                            size: 11px;
+                                            tint: Theme.txt3;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 系统文件拖入遮罩
+            if root.os-drag-active && root.os-drag-target == 0 : Rectangle {
+                x: 12px;
+                y: 42px;
+                width: parent.width - 24px;
+                height: 46px;
+                border-radius: 10px;
+                border-width: 2px;
+                border-color: Theme.accent.with-alpha(0.75);
+                background: Theme.panel.with-alpha(0.96);
+                backdrop-blur: Theme.blur-bar;
+                drop-shadow-blur: 28px;
+                drop-shadow-color: Theme.dialog-shadow;
+                drop-shadow-offset-y: 10px;
+                drop-shadow-spread: -2px;
+                HorizontalLayout {
+                    x: 14px;
+                    width: parent.width - 28px;
+                    height: parent.height;
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    Icon { name: "upload"; size: 15px; tint: Theme.accent; }
+                    Text {
+                        text: root.os-drag-hint;
+                        font-size: 11.5px * Theme.text-scale;
+                        font-weight: 600;
+                        color: Theme.txt1;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // 启动更新横幅（发现新版本且未关闭时浮在内容顶部）
+            if root.update-view.has-update && !root.update-view.banner-dismissed && !root.update-modal-open : Rectangle {
+                x: 12px;
+                y: 6px;
+                width: parent.width - 24px;
+                height: 38px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.accent.with-alpha(0.5);
+                background: Theme.panel.with-alpha(0.96);
+                backdrop-blur: Theme.blur-bar;
+                drop-shadow-blur: 24px;
+                drop-shadow-color: Theme.dialog-shadow;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-spread: -2px;
+                HorizontalLayout {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    height: parent.height;
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    Icon { name: "download"; size: 13px; tint: Theme.accent; }
+                    Text {
+                        text: "发现新版本 v" + root.update-view.latest-version + "（当前 v" + root.update-view.current-version + "）— 可查看更新内容并完整下载后安装";
+                        font-size: 11px * Theme.text-scale;
+                        color: Theme.txt1;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        height: 24px;
+                        width: ubanner-btn.width + 16px;
+                        border-radius: 6px;
+                        background: ubanner-ta.has-hover ? Theme.accent-bright : Theme.accent;
+                        ubanner-ta := TouchArea { mouse-cursor: pointer; clicked => { root.update-open(); } }
+                        ubanner-btn := Text {
+                            x: 8px;
+                            y: (parent.height - self.height) / 2;
+                            text: "立即更新";
+                            font-size: 10.5px * Theme.text-scale;
+                            font-weight: 600;
+                            color: Theme.on-accent;
+                        }
+                    }
+                    Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 6px;
+                        background: ubanner-close-ta.has-hover ? Theme.raised : transparent;
+                        ubanner-close-ta := TouchArea { mouse-cursor: pointer; clicked => { root.update-dismiss-banner(); } }
+                        Icon { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; name: "close"; size: 11px; tint: Theme.txt3; }
+                    }
+                }
+            }
+        }
+
+
+        // 应用级状态栏（28px，与原版 h-7 一致）
+        Rectangle {
+            height: 28px;
+            background: Theme.panel.with-alpha(0.70);
+
+            Rectangle {
+                y: 0;
+                height: 1px;
+                width: 100%;
+                background: Theme.line.with-alpha(0.8);
+            }
+
+            HorizontalLayout {
+                x: 10px;
+                width: parent.width - 20px;
+                height: parent.height;
+                spacing: 6px;
+                cross-axis-alignment: center;
+
+                Icon {
+                    name: "dot";
+                    size: 7px;
+                    tint: root.page != 1
+                        ? Theme.ok.with-alpha(0.75)
+                        : (root.ws-state == 0
+                            ? Theme.warn
+                            : (root.ws-state == 2
+                                ? Theme.danger
+                                : (root.ws-state == 3 ? Theme.txt3 : Theme.ok)));
+                }
+                Text {
+                    text: root.status-left;
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.txt2;
+                }
+                if root.page == 1 : Text {
+                    text: root.ws-cwd;
+                    font-family: "Consolas";
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.txt3;
+                }
+                if root.page == 1 && root.ws-transfer-bar != "" : Rectangle {
+                    height: 18px;
+                    width: tbar-row.width + 10px;
+                    border-radius: 4px;
+                    background: tbar-ta.has-hover ? Theme.raised : transparent;
+                    tbar-ta := TouchArea { mouse-cursor: pointer; clicked => { root.toggle-panel(4); } }
+                    tbar-row := HorizontalLayout {
+                        x: 5px;
+                        height: parent.height;
+                        width: tbar-row.preferred-width;
+                        spacing: 4px;
+                        cross-axis-alignment: center;
+                        Icon { name: "transfer"; size: 10px; tint: Theme.accent; }
+                        Text { text: root.ws-transfer-bar; font-size: 10px * Theme.text-scale; color: Theme.txt2; }
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                if root.activity-items.length > 0 : Rectangle {
+                    height: 18px;
+                    width: activity-row.width + 10px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: root.activity-has-error ? Theme.danger.with-alpha(0.4) : Theme.line.with-alpha(0.7);
+                    background: activity-ta.has-hover ? Theme.raised : transparent;
+                    activity-ta := TouchArea { mouse-cursor: pointer; clicked => { root.activity-toggle(); } }
+                    activity-row := HorizontalLayout {
+                        x: 5px;
+                        width: activity-row.preferred-width;
+                        height: parent.height;
+                        spacing: 4px;
+                        cross-axis-alignment: center;
+                        Icon { name: "alert-triangle"; size: 10px; tint: root.activity-has-error ? Theme.danger : Theme.txt3; }
+                        Text { text: "活动 " + root.activity-items.length; font-size: 10px * Theme.text-scale; color: root.activity-has-error ? Theme.danger : Theme.txt3; }
+                    }
+                }
+                Text {
+                    text: "会话 " + root.session-count;
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.txt3;
+                }
+                Rectangle { width: 1px; height: 10px; background: Theme.line.with-alpha(0.9); }
+                Rectangle {
+                    height: 18px;
+                    width: cmd-row.width + 10px;
+                    border-radius: 4px;
+                    background: cmd-ta.has-hover ? Theme.raised : transparent;
+                    cmd-ta := TouchArea { mouse-cursor: pointer; clicked => { root.open-command-palette(); } }
+                    cmd-row := HorizontalLayout {
+                        alignment: start;
+                        width: cmd-row.preferred-width;
+                        x: 5px;
+                        height: parent.height;
+                        spacing: 4px;
+                        cross-axis-alignment: center;
+                        Icon { name: "grid"; size: 10px; stroke-w: 1.2px; tint: Theme.txt3; }
+                        Text { text: "命令面板"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                        Text { text: "Ctrl+K"; font-family: "Consolas"; font-size: 10px * Theme.text-scale; color: Theme.txt3; }
+                    }
+                }
+                Rectangle { width: 1px; height: 10px; background: Theme.line.with-alpha(0.9); }
+                Rectangle {
+                    height: 18px;
+                    width: upd-row.width + 10px;
+                    border-radius: 4px;
+                    background: upd-ta.has-hover ? Theme.raised : transparent;
+                    upd-ta := TouchArea { mouse-cursor: pointer; clicked => { root.check-update(); } }
+                    upd-row := HorizontalLayout {
+                        alignment: start;
+                        width: upd-row.preferred-width;
+                        x: 5px;
+                        height: parent.height;
+                        spacing: 4px;
+                        cross-axis-alignment: center;
+                        Icon { name: "download"; size: 10px; stroke-w: 1.2px; tint: root.update-view.has-update ? Theme.accent : Theme.txt3; }
+                        Text {
+                            text: root.update-view.has-update
+                                ? "更新 v" + root.update-view.latest-version
+                                : (root.update-view.checking ? "检查更新中…" : "检查更新");
+                            font-size: 11px * Theme.text-scale;
+                            color: root.update-view.has-update ? Theme.accent : Theme.txt3;
+                        }
+                    }
+                }
+                Rectangle { width: 1px; height: 10px; background: Theme.line.with-alpha(0.9); }
+                Text {
+                    text: root.about-form.version;
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.txt3;
+                }
+            }
+        }
+        }
+
+            // ── overlays ──────────────────────────────────────────────────
+            if root.settings-open : SettingsDialog {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                draft: root.draft;
+                combo-a: root.combo-a;
+                combo-b: root.combo-b;
+                combo-c: root.combo-c;
+                bg-a: root.bg-a;
+                bg-b: root.bg-b;
+                bg-c: root.bg-c;
+                acc-a: root.acc-a;
+                acc-b: root.acc-b;
+                acc-c: root.acc-c;
+                acc-d: root.acc-d;
+                acc-e: root.acc-e;
+                tq-a: root.tq-a;
+                tq-b: root.tq-b;
+                tq-c: root.tq-c;
+                tt-a: root.tt-a;
+                tt-b: root.tt-b;
+                tt-c: root.tt-c;
+                dirty: root.settings-dirty;
+                active-page: root.settings-page;
+                search-text <=> root.settings-search-text;
+                search-empty: root.settings-search-empty;
+                show-page-0: root.settings-show-page-0;
+                show-page-1: root.settings-show-page-1;
+                show-page-2: root.settings-show-page-2;
+                show-page-3: root.settings-show-page-3;
+                show-page-4: root.settings-show-page-4;
+                show-page-5: root.settings-show-page-5;
+                show-page-6: root.settings-show-page-6;
+                show-page-7: root.settings-show-page-7;
+                show-page-8: root.settings-show-page-8;
+                show-page-9: root.settings-show-page-9;
+                show-page-10: root.settings-show-page-10;
+                show-group-0: root.settings-show-group-0;
+                show-group-1: root.settings-show-group-1;
+                show-group-2: root.settings-show-group-2;
+                show-group-3: root.settings-show-group-3;
+                show-group-4: root.settings-show-group-4;
+                search-edited(t) => { root.settings-search-edited(t); }
+                search-cleared => { root.settings-search-cleared(); }
+                resize-committed(w, h) => { root.settings-resized(w, h); }
+                dialog-w: root.settings-dialog-w;
+                dialog-h: root.settings-dialog-h;
+                vault-mode: root.vault-mode;
+                vault-initialized: root.vault-initialized;
+                vault-unlocked: root.vault-unlocked;
+                vault-busy: root.vault-busy;
+                vault-pass <=> root.vault-pass;
+                shortcut-rows-global: root.settings-shortcut-rows-global;
+                shortcut-rows-terminal: root.settings-shortcut-rows-terminal;
+                shortcut-rows-outside: root.settings-shortcut-rows-outside;
+                shortcut-record(id) => { root.shortcut-record(id); }
+                shortcut-reset => { root.shortcut-reset(); }
+                font-text <=> root.settings-font-text;
+                scrollback-text <=> root.settings-scrollback-text;
+                ai-form: root.ai-form;
+                graphics-form: root.graphics-form;
+                mcp-form: root.mcp-form;
+                security-form: root.security-form;
+                about-form: root.about-form;
+
+                close => { root.settings-close(); }
+                page-selected(p) => { root.settings-page-selected(p); }
+                pick-combo(i) => { root.settings-pick-combo(i); }
+                pick-bg(id) => { root.settings-pick-bg(id); }
+                pick-accent(id) => { root.settings-pick-accent(id); }
+                set-bg-filter(f) => { root.settings-set-bg-filter(f); }
+                pick-term-theme(id) => { root.settings-pick-term(id); }
+                tt-query <=> root.tt-query;
+                tt-filter <=> root.tt-filter;
+                tt-count-label: root.tt-count-label;
+                term-query-edited(t) => { root.term-query-edited(t); }
+                term-filter-picked(f) => { root.term-filter-picked(f); }
+                set-ui-scale(v) => { root.settings-set-ui-scale(v); }
+                set-ui-font(v) => { root.settings-set-ui-font(v); }
+                set-density(c) => { root.settings-set-density(c); }
+                reset-defaults => { root.settings-reset-defaults(); }
+                save => { root.settings-save(); }
+                cancel => { root.settings-cancel(); }
+                step-term-font-size(d) => { root.settings-step-font-size(d); }
+                step-term-line-height(d) => { root.settings-step-line-height(d); }
+                set-term-cursor(c) => { root.settings-set-term-cursor(c); }
+                set-term-scrollback(s) => { root.settings-set-term-scrollback(s); }
+                set-term-font(s) => { root.settings-set-term-font(s); }
+                set-multiline-paste(b) => { root.settings-set-multiline(b); }
+                ai-field-edited(f, v) => { root.ai-field-edited(f, v); }
+                ai-pick(k, v) => { root.ai-pick(k, v); }
+                ai-toggle(f, v) => { root.ai-toggle(f, v); }
+                ai-clear-key => { root.ai-clear-key(); }
+                ai-test => { root.ai-test(); }
+                ai-fetch-models => { root.ai-fetch-models(); }
+                settings-extra-edit(f, v) => { root.settings-extra-edit(f, v); }
+                settings-extra-action(a, v) => { root.settings-extra-action(a, v); }
+                vault-init => { root.vault-init(); }
+                vault-unlock => { root.vault-unlock(); }
+                vault-lock => { root.vault-lock(); }
+            }
+
+            if root.editor-open : ConnectionEditor {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                title: root.editor-title;
+                name-text <=> root.ed-name;
+                host-text <=> root.ed-host;
+                port-text <=> root.ed-port;
+                user-text <=> root.ed-user;
+                group-text <=> root.ed-group;
+                protocol <=> root.ed-protocol;
+                auth <=> root.ed-auth;
+                fav <=> root.ed-fav;
+                password-text <=> root.ed-password;
+                domain-text <=> root.ed-domain;
+                auth-note: root.ed-auth-note;
+                error-text: root.ed-error;
+                test-busy: root.ed-test-busy;
+                test-status: root.ed-test-status;
+                test-logs: root.ed-test-logs;
+                save-label: root.ed-save-label;
+                groups: root.ed-groups;
+                key-text <=> root.ed-key-text;
+                key-passphrase <=> root.ed-key-passphrase;
+                key-certificate <=> root.ed-key-certificate;
+                otp-text <=> root.ed-otp-text;
+                jump-note: root.ed-jump-note;
+                clear-jump-hosts <=> root.ed-clear-jump-hosts;
+                extra-keys <=> root.ed-extra-keys;
+                jump-hosts <=> root.ed-jump-hosts;
+                confirm-login-cleanup: root.ed-confirm-login-cleanup;
+                agent-loading: root.ed-agent-loading;
+                agent-error: root.ed-agent-error;
+                agent-rows: root.ed-agent-rows;
+                privacy <=> root.ed-privacy;
+                login-cleanup <=> root.ed-login-cleanup;
+                legacy-algorithms <=> root.ed-legacy-algorithms;
+                client-banner <=> root.ed-client-banner;
+                init-commands <=> root.ed-init-commands;
+                color-depth <=> root.ed-color-depth;
+                rdp-resolution <=> root.ed-rdp-resolution;
+                rdp-fps <=> root.ed-rdp-fps;
+                auto-restricted-admin <=> root.ed-auto-restricted-admin;
+                vnc-username-auth <=> root.ed-vnc-username-auth;
+                vnc-tls-policy <=> root.ed-vnc-tls-policy;
+                ftps <=> root.ed-ftps;
+                ftps-accept-invalid <=> root.ed-ftps-accept-invalid;
+                smb-wmi <=> root.ed-smb-wmi;
+                smb-share <=> root.ed-smb-share;
+                serial-baud <=> root.ed-serial-baud;
+                serial-data-bits <=> root.ed-serial-data-bits;
+                serial-stop-bits <=> root.ed-serial-stop-bits;
+                serial-parity <=> root.ed-serial-parity;
+                serial-flow <=> root.ed-serial-flow;
+                serial-ports: root.ed-serial-ports;
+                jump-candidates: root.ed-jump-candidates;
+                proxy-kind <=> root.ed-proxy-kind;
+                proxy-host <=> root.ed-proxy-host;
+                proxy-port <=> root.ed-proxy-port;
+                proxy-user <=> root.ed-proxy-user;
+                proxy-pass <=> root.ed-proxy-pass;
+                agent-fingerprints <=> root.ed-agent-fingerprints;
+
+                close => { root.editor-close(); }
+                save(n, p, h, po, u, a, g, f) => { root.editor-save(n, p, h, po, u, a, g, f); }
+                pick-protocol(p) => { root.editor-pick-protocol(p); }
+                pick-auth(a) => { root.editor-pick-auth(a); }
+                test-connection => { root.editor-test-connection(); }
+                field-changed => { root.editor-field-changed(); }
+                key-add => { root.editor-key-add(); }
+                key-remove(i) => { root.editor-key-remove(i); }
+                pick-key-file(i) => { root.editor-pick-key-file(i); }
+                pick-cert-file => { root.editor-pick-cert-file(); }
+                pick-extra-cert-file(i) => { root.editor-pick-extra-cert-file(i); }
+                key-edit(i, c, p, cert) => { root.editor-key-edit(i, c, p, cert); }
+                jump-add => { root.editor-jump-add(); }
+                jump-remove(i) => { root.editor-jump-remove(i); }
+                jump-move(i, d) => { root.editor-jump-move(i, d); }
+                jump-edit(i, ref, h, p, u, a, s) => { root.editor-jump-edit(i, ref, h, p, u, a, s); }
+                refresh-serial-ports => { root.editor-refresh-serial-ports(); }
+                pick-serial-port(p) => { root.editor-pick-serial-port(p); }
+                agent-toggle(fp, sel) => { root.editor-agent-toggle(fp, sel); }
+                agent-select-all => { root.editor-agent-select-all(); }
+                agent-select-none => { root.editor-agent-select-none(); }
+                login-cleanup-request => { root.editor-login-cleanup-request(); }
+                login-cleanup-cancel => { root.editor-login-cleanup-cancel(); }
+                login-cleanup-confirm => { root.editor-login-cleanup-confirm(); }
+            }
+
+            if root.sm-open : ServerModDialog {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                loading: root.sm-loading;
+                busy: root.sm-busy;
+                error-text: root.sm-error;
+                result-text: root.sm-result;
+                confirming: root.sm-confirming;
+                uid-text: root.sm-uid;
+                username: root.sm-username;
+                sudo: root.sm-sudo;
+                pam-present: root.sm-pam-present;
+                lastlog-active: root.sm-lastlog-active;
+                auditctl: root.sm-auditctl;
+                audit-exclude-self: root.sm-audit-exclude-self;
+                close => { root.sm-close(); }
+                refresh => { root.sm-refresh(); }
+                action(a) => { root.sm-action(a); }
+            }
+
+            if root.fe-open : FileEditorDialog {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                title: root.fe-title;
+                name: root.fe-name;
+                content <=> root.fe-content;
+                gutter: root.fe-gutter;
+                line-count: root.fe-lines;
+                dirty: root.fe-dirty;
+                binary: root.fe-binary;
+                loading: root.fe-loading;
+                saving: root.fe-saving;
+                readonly: root.fe-readonly;
+                error-text: root.fe-error;
+                size-label: root.fe-size-label;
+                save-label: root.fe-save-label;
+                kind: root.fe-kind;
+                mime: root.fe-mime;
+                view-mode: root.fe-view-mode;
+                render-content: root.fe-render-content;
+                highlight-content: root.fe-highlight-content;
+                highlight-lines: root.fe-highlight-lines;
+                json-available: root.fe-json-available;
+                json-tree: root.fe-json-tree;
+                json-query <=> root.fe-json-query;
+                json-rows: root.fe-json-rows;
+                image-zoom: root.fe-image-zoom;
+                image-rotation: root.fe-image-rotation;
+                image-bg: root.fe-image-bg;
+                image-one-to-one: root.fe-image-one-to-one;
+                image-natural-w: root.fe-image-natural-w;
+                image-natural-h: root.fe-image-natural-h;
+                image-pan-x: root.fe-image-pan-x;
+                image-pan-y: root.fe-image-pan-y;
+                archive-query <=> root.fe-archive-query;
+                markdown-preview: root.fe-preview-markdown;
+                md-rows: root.fe-md-rows;
+                csv-preview: root.fe-csv-preview;
+                csv-cells: root.fe-csv-cells;
+                hex-truncated: root.fe-hex-truncated;
+                hex-rows: root.fe-hex-rows;
+                csv-width: root.fe-csv-width;
+                csv-height: root.fe-csv-height;
+                editable: root.fe-editable;
+                preview-image: root.fe-preview-image;
+                has-preview-image: root.fe-has-preview-image;
+                archive-format: root.fe-archive-format;
+                archive-path-label: root.fe-archive-path-label;
+                archive-entries: root.fe-archive-entries;
+                find-open: root.fe-find-open;
+                find-text <=> root.fe-find-text;
+                find-result: root.fe-find-result;
+                find-preview: root.fe-find-preview;
+                lang-label: root.fe-lang-label;
+                can-beautify: root.fe-can-beautify;
+                can-minify: root.fe-can-minify;
+                svg-preview: root.fe-svg-preview;
+                csv-truncated-label: root.fe-csv-truncated-label;
+                archive-truncated: root.fe-archive-truncated;
+
+                edited(t) => { root.file-editor-edited(t); }
+                save => { root.file-editor-save(); }
+                close => { root.file-editor-close(); }
+                view-mode-changed(m) => { root.file-editor-view-mode(m); }
+                beautify => { root.file-editor-beautify(); }
+                compress-json => { root.file-editor-compress(); }
+                toggle-find => { root.file-editor-toggle-find(); }
+                find-changed(t) => { root.file-editor-find-changed(t); }
+                find-next => { root.file-editor-find-next(); }
+                find-prev => { root.file-editor-find-prev(); }
+                archive-enter(p) => { root.file-editor-archive-enter(p); }
+                archive-up => { root.file-editor-archive-up(); }
+                archive-query-edited(t) => { root.file-editor-archive-query-edited(t); }
+                json-toggle => { root.file-editor-json-toggle(); }
+                json-expand-all => { root.file-editor-json-expand-all(); }
+                json-collapse-all => { root.file-editor-json-collapse-all(); }
+                json-row-toggle(p) => { root.file-editor-json-row-toggle(p); }
+                json-copy-value(p) => { root.file-editor-json-copy-value(p); }
+                json-copy-node(p) => { root.file-editor-json-copy-node(p); }
+                json-query-edited(t) => { root.file-editor-json-query-edited(t); }
+                image-zoom-in => { root.file-editor-image-zoom-in(); }
+                image-zoom-out => { root.file-editor-image-zoom-out(); }
+                image-reset => { root.file-editor-image-reset(); }
+                image-rotate => { root.file-editor-image-rotate(); }
+                image-cycle-bg => { root.file-editor-image-cycle-bg(); }
+                image-one-to-one-toggle => { root.file-editor-image-one-to-one(); }
+                image-wheel(d) => { root.file-editor-image-wheel(d); }
+                image-pan-by(dx, dy) => { root.file-editor-image-pan-by(dx, dy); }
+                copy-all => { root.file-editor-copy-all(); }
+                copy-path => { root.file-editor-copy-path(); }
+            }
+
+            if root.prompt-open : PromptDialog {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                title: root.prompt-title;
+                message: root.prompt-message;
+                placeholder: root.prompt-placeholder;
+                confirm-label: root.prompt-confirm-label;
+                password: root.prompt-password;
+                value <=> root.prompt-value;
+                error-text: root.prompt-error;
+                choices-label: root.prompt-choices-label;
+                choices: root.prompt-choices;
+
+                close => { root.prompt-close(); }
+                confirm(v) => { root.prompt-confirm(v); }
+            }
+
+            if root.confirm-open : ConfirmDialog {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                title: root.confirm-title;
+                message: root.confirm-message;
+                confirm-label: root.confirm-label;
+                third-label: root.confirm-third-label;
+                third-primary: root.confirm-third-primary;
+                danger: root.confirm-danger;
+                check-label: root.confirm-check-label;
+                checked: root.confirm-checked;
+
+                close => { root.confirm-close(); }
+                confirm => { root.confirm-accept(); }
+                third => { root.confirm-third(); }
+                check-changed(v) => { root.confirm-check-changed(v); }
+            }
+
+            // 文件属性弹框
+            if root.file-props-open : Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                background: Theme.scrim;
+                backdrop-blur: Theme.blur-scrim;
+                TouchArea { clicked => { root.file-props-close(); } }
+                Rectangle {
+                    width: Math.min(root.width - 48px, 420px);
+                    height: fp-panel.height + 32px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: Theme.linehi.with-alpha(0.7);
+                    background: Theme.panel.with-alpha(0.97);
+                    backdrop-blur: Theme.blur-panel;
+                    drop-shadow-blur: 44px;
+                    drop-shadow-color: Theme.dialog-shadow;
+                    drop-shadow-offset-y: 14px;
+                    drop-shadow-spread: -4px;
+                    TouchArea { }
+
+                    fp-panel := VerticalLayout {
+                        x: 16px;
+                        y: 16px;
+                        width: parent.width - 32px;
+                        height: fp-panel.preferred-height;
+                        alignment: start;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            width: parent.width;
+                            spacing: 8px;
+                            cross-axis-alignment: center;
+                            Icon { name: "info"; size: 15px; tint: Theme.accent; }
+                            Text { text: "属性"; font-size: 13px * Theme.text-scale; font-weight: 600; color: Theme.txt1; horizontal-stretch: 1; }
+                            Rectangle {
+                                width: 24px;
+                                height: 24px;
+                                border-radius: 6px;
+                                background: fp-close-ta.has-hover ? Theme.raised : transparent;
+                                fp-close-ta := TouchArea { mouse-cursor: pointer; clicked => { root.file-props-close(); } }
+                                Icon { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; name: "close"; size: 12px; tint: Theme.txt3; }
+                            }
+                        }
+                        Rectangle { height: 1px; width: parent.width; background: Theme.line.with-alpha(0.6); }
+                        Text { text: "文件名：" + root.file-props-name; font-size: 11px * Theme.text-scale; color: Theme.txt1; wrap: word-wrap; }
+                        Text { text: "完整路径：" + root.file-props-path; font-family: "Consolas"; font-size: 10.5px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
+                        if root.file-props-size != "" : Text { text: "大小：" + root.file-props-size; font-size: 11px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
+                        Text { text: "类型：" + root.file-props-kind; font-size: 11px * Theme.text-scale; color: Theme.txt2; }
+                        Text { text: "协议：" + root.file-props-protocol; font-size: 11px * Theme.text-scale; color: Theme.txt2; }
+                        if root.file-props-can-chmod : VerticalLayout {
+                            width: parent.width;
+                            spacing: 6px;
+                            Rectangle { height: 1px; width: parent.width; background: Theme.line.with-alpha(0.5); }
+                            Text { text: "权限（POSIX 八进制 chmod，如 0755 / 0644）："; font-size: 11px * Theme.text-scale; color: Theme.txt2; }
+                            HorizontalLayout {
+                                width: parent.width;
+                                spacing: 6px;
+                                cross-axis-alignment: center;
+                                Rectangle {
+                                    height: 28px;
+                                    width: 78px;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: fp-perm-in.has-focus ? Theme.accent : Theme.line.with-alpha(0.8);
+                                    background: Theme.input;
+                                    fp-perm-in := TextInput {
+                                        x: 8px;
+                                        y: 0;
+                                        width: parent.width - 16px;
+                                        height: parent.height;
+                                        text <=> root.file-props-perms;
+                                        font-family: "Consolas";
+                                        font-size: 11.5px * Theme.text-scale;
+                                        color: Theme.txt1;
+                                        vertical-alignment: center;
+                                        accepted => { root.file-props-apply-chmod(self.text); }
+                                    }
+                                }
+                                for preset in ["0644", "0755", "0600"] : Rectangle {
+                                    height: 26px;
+                                    width: 44px;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: root.file-props-perms == preset ? Theme.accent.with-alpha(0.6) : Theme.line.with-alpha(0.7);
+                                    background: root.file-props-perms == preset ? Theme.accent-dim : (fp-pre-ta.has-hover ? Theme.raised : transparent);
+                                    fp-pre-ta := TouchArea { mouse-cursor: pointer; clicked => { root.file-props-perms = preset; } }
+                                    Text { width: parent.width; height: parent.height; text: preset; font-family: "Consolas"; font-size: 10.5px * Theme.text-scale; color: root.file-props-perms == preset ? Theme.accent : Theme.txt2; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                                Rectangle { horizontal-stretch: 1; background: transparent; }
+                                Rectangle {
+                                    height: 28px;
+                                    width: fp-chmod-txt.width + 18px;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Theme.accent.with-alpha(0.6);
+                                    background: fp-chmod-ta.has-hover ? Theme.accent-dim : Theme.accent.with-alpha(0.12);
+                                    fp-chmod-ta := TouchArea { mouse-cursor: pointer; clicked => { root.file-props-apply-chmod(root.file-props-perms); } }
+                                    fp-chmod-txt := Text { x: 9px; y: (parent.height - self.height) / 2; text: "应用权限"; font-size: 11px * Theme.text-scale; font-weight: 600; color: Theme.accent; }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            width: parent.width;
+                            spacing: 8px;
+                            alignment: end;
+                            Rectangle {
+                                height: 30px;
+                                width: fp-copy-name-txt.width + 20px;
+                                border-radius: 7px;
+                                border-width: 1px;
+                                border-color: Theme.line.with-alpha(0.8);
+                                background: fp-copy-name-ta.has-hover ? Theme.raised : transparent;
+                                fp-copy-name-ta := TouchArea { mouse-cursor: pointer; clicked => { root.file-props-copy-name(); } }
+                                fp-copy-name-txt := Text { x: 10px; y: (parent.height - self.height) / 2; text: "复制文件名"; font-size: 11px * Theme.text-scale; color: Theme.txt1; }
+                            }
+                            Rectangle {
+                                height: 30px;
+                                width: fp-copy-path-txt.width + 20px;
+                                border-radius: 7px;
+                                border-width: 1px;
+                                border-color: Theme.line.with-alpha(0.8);
+                                background: fp-copy-path-ta.has-hover ? Theme.raised : transparent;
+                                fp-copy-path-ta := TouchArea { mouse-cursor: pointer; clicked => { root.file-props-copy-path(); } }
+                                fp-copy-path-txt := Text { x: 10px; y: (parent.height - self.height) / 2; text: "复制路径"; font-size: 11px * Theme.text-scale; color: Theme.txt1; }
+                            }
+                            Rectangle {
+                                height: 30px;
+                                width: 52px;
+                                border-radius: 7px;
+                                background: fp-ok-ta.has-hover ? Theme.accent-bright : Theme.accent;
+                                fp-ok-ta := TouchArea { mouse-cursor: pointer; clicked => { root.file-props-close(); } }
+                                Text { x: 0; y: 0; width: parent.width; height: parent.height; text: "关闭"; font-size: 11px * Theme.text-scale; font-weight: 600; color: Theme.on-accent; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.update-modal-open : UpdateModal {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                view: root.update-view;
+                close => { root.update-close(); }
+                check => { root.update-check(); }
+                start-update => { root.update-start(); }
+                open-release => { root.update-open-release(); }
+            }
+
+            if root.command-open : CommandPalette {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                items: root.command-items;
+                query <=> root.command-query;
+                selected: root.command-selected;
+                focus-request: root.command-focus-request;
+                scroll-y: root.command-scroll-y;
+
+                close => { root.command-close(); }
+                query-edited(t) => { root.command-query-edited(t); }
+                selection-moved(d) => { root.command-selection-moved(d); }
+                selection-set(i) => { root.command-selection-set(i); }
+                execute(i) => { root.command-execute(i); }
+            }
+
+            // 快捷键总览弹层（Ctrl+Shift+/）
+            if root.shortcut-help-open : ShortcutHelpDialog {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                rows-global: root.help-shortcut-rows-global;
+                rows-terminal: root.help-shortcut-rows-terminal;
+                rows-outside: root.help-shortcut-rows-outside;
+                close => { root.shortcut-help-close(); }
+            }
+
+            // 通用右键上下文菜单（最上层，需盖住工作区/首页与弹层内部）
+            if root.ctx-open : ContextMenu {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                items: root.ctx-items;
+                selected: root.ctx-selected;
+                menu-x: root.ctx-x;
+                menu-y: root.ctx-y;
+                header-title: root.ctx-header-title;
+                header-subtitle: root.ctx-header-subtitle;
+                header-icon: root.ctx-header-icon;
+                close => { root.ctx-close(); }
+                pick(id, i) => { root.ctx-pick(id, i); }
+                hover(i) => { root.ctx-hover(i); }
+            }
+
+            // 首次启动强制门禁：优先于其它弹层绘制，未初始化主口令前不可绕过。
+            if root.vault-mode == "vault" && !root.vault-initialized : VaultSetupDialog {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                pass <=> root.vault-setup-pass;
+                confirm <=> root.vault-setup-confirm;
+                ack <=> root.vault-setup-ack;
+                busy: root.vault-busy;
+                error-text: root.vault-setup-error;
+
+                submit => { root.vault-setup-submit(); }
+            }
+    }
+}

@@ -1,0 +1,46 @@
+[package]
+name = "jsh-app-service"
+description = "JokerShell 共享应用服务层（无 Tauri/Slint 依赖）：运行时、配置、传输、AI/MCP 与连接管理"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jsh-core = { path = "../jsh-core" }
+jsh-protocol = { path = "../jsh-protocol" }
+jsh-pty = { path = "../jsh-pty" }
+jsh-ssh = { path = "../jsh-ssh" }
+jsh-rdp = { path = "../jsh-rdp" }
+jsh-telnet = { path = "../jsh-telnet" }
+jsh-vnc = { path = "../jsh-vnc" }
+jsh-forward = { path = "../jsh-forward" }
+jsh-mcp = { path = "../jsh-mcp" }
+jsh-smb = { path = "../jsh-smb" }
+russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
+jsh-sftp = { path = "../jsh-sftp" }
+jsh-ftp = { path = "../jsh-ftp" }
+jsh-ai = { path = "../jsh-ai" }
+jsh-serial = { path = "../jsh-serial" }
+jsh-session = { path = "../jsh-session" }
+jsh-store = { path = "../jsh-store" }
+jsh-clipboard = { path = "../jsh-clipboard" }
+rusqlite = { version = "0.43", features = ["bundled", "backup"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+base64 = "0.22"
+flate2 = "1.1"
+tar = "0.4"
+async-trait.workspace = true
+tokio-socks = "0.5"
+sysinfo = "0.37"
+chrono.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+futures-util = "0.3"
+sha2 = "0.10"
+rand.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+dashmap.workspace = true

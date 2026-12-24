@@ -1,0 +1,77 @@
+// Public terminal surface for JokerShell.
+//
+// Import from downstream Slint files with:
+//   import { TerminalView } from "terminal_view.slint";
+// and add DEP_JSH_TERMINAL_VIEW_UI (emitted by jsh-terminal-view/build.rs) plus
+// DEP_SLINT_TERM_UI_UI to slint-build's include paths.
+//
+// Wraps slint-term's `TerminalView` (imported with an alias so this component can keep the
+// product-facing name and property names: rows / cell-height instead of bands / line-height).
+
+import { TerminalView as SlintTermView } from "terminal.slint";
+
+export struct SearchHighlight {
+    row: int,
+    col: int,
+    len: int,
+    active: bool,
+}
+
+export component TerminalView inherits Rectangle {
+    in property <[image]> rows;
+    in property <length> cell-width: 8px;
+    in property <length> cell-height: 18px;
+    in property <int> history-lines;
+    in property <int> history-offset;
+    in property <string> preedit;
+    in property <int> cursor-col;
+    in property <int> cursor-row;
+    in property <length> font-size: 13px;
+    in property <color> text-color: #d8e2ec;
+    in property <[SearchHighlight]> search-highlights;
+    in property <bool> search-highlight-visible: true;
+
+    callback pointer(float, float, PointerEvent);
+    callback motion(float, float);
+    callback wheel(float, float, float, KeyboardModifiers);
+    callback scroll-to(float);
+    callback focus-changed(bool);
+
+    out property <bool> focused: inner.focused;
+    forward-focus: inner;
+
+    clip: true;
+    background: transparent;
+
+    inner := SlintTermView {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        bands: root.rows;
+        cell-width: root.cell-width;
+        line-height: root.cell-height;
+        history-lines: root.history-lines;
+        history-offset: root.history-offset;
+        preedit: root.preedit;
+        cursor-col: root.cursor-col;
+        cursor-row: root.cursor-row;
+        font-size: root.font-size;
+        text-color: root.text-color;
+        pointer(x, y, e) => { root.pointer(x, y, e); }
+        motion(x, y) => { root.motion(x, y); }
+        wheel(x, y, dx, mods) => { root.wheel(x, y, dx, mods); }
+        scroll-to(f) => { root.scroll-to(f); }
+        focus-changed(f) => { root.focus-changed(f); }
+    }
+
+    // Search highlights are drawn as translucent overlays on top of the cell rows.
+    for h in root.search-highlights: Rectangle {
+        visible: root.search-highlight-visible;
+        x: h.col * root.cell-width;
+        y: h.row * root.cell-height;
+        width: h.len * root.cell-width;
+        height: root.cell-height;
+        background: h.active ? #fbbf2466 : #fbbf2433;
+    }
+}

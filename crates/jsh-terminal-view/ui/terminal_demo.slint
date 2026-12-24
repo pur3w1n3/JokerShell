@@ -1,0 +1,187 @@
+// Demo window used by examples/demo.rs. Downstream applications can either use this
+// component as a reference or embed `TerminalView` from "terminal_view.slint" directly.
+
+import { TerminalView, SearchHighlight } from "terminal_view.slint";
+
+component IconButton inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    background: touch.pressed ? #1e293b : (touch.has-hover ? #16212d : #111a24);
+    Text {
+        text: root.label;
+        color: #cbd5e1;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component TerminalDemoWindow inherits Window {
+    title: "JokerShell · jsh-terminal-view";
+    width: 1206px;
+    height: 720px;
+    background: #0a0e13;
+
+    in property <[image]> rows;
+    in property <length> cell-width: 8px;
+    in property <length> cell-height: 18px;
+    in property <int> history-lines;
+    in property <int> history-offset;
+    in property <string> preedit;
+    in property <int> cursor-col;
+    in property <int> cursor-row;
+    in property <[SearchHighlight]> search-highlights;
+    in property <color> text-color: #d8e2ec;
+
+    in-out property <string> search-text;
+    in property <string> search-result: "";
+    in property <string> status-text: "";
+    in property <string> theme-name: "";
+    in property <bool> search-open: true;
+
+    callback search-changed(string);
+    callback search-next();
+    callback search-prev();
+    callback search-close();
+    callback term-pointer(float, float, PointerEvent);
+    callback term-motion(float, float);
+    callback term-wheel(float, float, float, KeyboardModifiers);
+    callback term-scroll-to(float);
+    callback term-focus-changed(bool);
+
+    forward-focus: term;
+
+    public function focus-terminal() {
+        term.focus();
+    }
+
+    VerticalLayout {
+        padding: 0;
+        spacing: 0;
+
+        // Top bar: title, status and search box.
+        Rectangle {
+            height: 42px;
+            background: #0e141c;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: start;
+
+                Text {
+                    text: "JokerShell terminal";
+                    color: #2dd4a7;
+                    font-size: 13px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.theme-name;
+                    color: #64748b;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+                Rectangle { width: 1px; background: #1e293b; }
+                Text {
+                    text: root.status-text;
+                    color: #93c5fd;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                if root.search-open: HorizontalLayout {
+                    spacing: 4px;
+                    alignment: end;
+                    Rectangle {
+                        background: #111a24;
+                        border-color: #1e293b;
+                        border-width: 1px;
+                        border-radius: 6px;
+                        width: 240px;
+                        height: 28px;
+                        search-input := TextInput {
+                            x: 8px;
+                            y: 0;
+                            width: parent.width - 16px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            font-size: 12px;
+                            text <=> root.search-text;
+                            edited => { root.search-changed(search-input.text); }
+                            accepted => { root.search-next(); }
+                            key-pressed(event) => {
+                                if (event.text == Key.Escape) {
+                                    root.search-close();
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+                    }
+                    Text {
+                        text: root.search-result;
+                        color: #94a3b8;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                    IconButton { label: "↑"; clicked => { root.search-prev(); } }
+                    IconButton { label: "↓"; clicked => { root.search-next(); } }
+                    IconButton { label: "×"; clicked => { root.search-close(); } }
+                }
+            }
+        }
+
+        term := TerminalView {
+            vertical-stretch: 1;
+            horizontal-stretch: 1;
+            rows: root.rows;
+            cell-width: root.cell-width;
+            cell-height: root.cell-height;
+            history-lines: root.history-lines;
+            history-offset: root.history-offset;
+            preedit: root.preedit;
+            cursor-col: root.cursor-col;
+            cursor-row: root.cursor-row;
+            text-color: root.text-color;
+            search-highlights: root.search-highlights;
+            pointer(x, y, e) => { root.term-pointer(x, y, e); }
+            motion(x, y) => { root.term-motion(x, y); }
+            wheel(x, y, dx, mods) => { root.term-wheel(x, y, dx, mods); }
+            scroll-to(f) => { root.term-scroll-to(f); }
+            focus-changed(f) => { root.term-focus-changed(f); }
+        }
+
+        // Bottom status bar.
+        Rectangle {
+            height: 26px;
+            background: #0e141c;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 12px;
+                alignment: start;
+                Text {
+                    text: root.status-text;
+                    color: #64748b;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: "Ctrl+F 搜索 · Ctrl+± 缩放 · Ctrl+Shift+V 粘贴 · Ctrl+鼠标滚轮 缩放";
+                    color: #475569;
+                    font-size: 10px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

@@ -168,7 +168,8 @@ async fn load_raw_bytes(
             }
             let fs = state
                 .runtime
-                .sftp_of(sid_num)
+                .ensure_sftp(sid_num)
+                .await
                 .ok_or("当前会话不支持 SFTP，无法在内置查看器中打开")?;
             let meta = fs.stat(path).await.map_err(|e| e.to_string())?;
             if meta.size > max_bytes {

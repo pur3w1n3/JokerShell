@@ -212,6 +212,9 @@ async fn run_transfer(
 
         // 关键：按“实际读/写字节数”推进 offset。SFTP 单次 read 常小于请求长度
         // （受服务端包大小限制），若按请求长度推进会静默跳过后半段，导致下载截断。
+        // 弱网自动断点续传：单块远端读写遇到瞬时网络抖动时，从当前 offset 自动退避重试
+        // 最多 3 次（1s / 2s / 4s），期间随时响应取消令牌；仍失败则保留 bytes_done 供手动点击「重试」继续。
+        const CHUNK_RETRY_DELAYS_MS: [u64; 3] = [1000, 2000, 4000];
         let advance = match task.direction {
             TransferDirection::Upload => {
                 // 分块读：只读取当前块，避免重复读整个文件。
@@ -230,11 +233,53 @@ async fn run_transfer(
                 if filled == 0 {
                     break; // 文件提前结束（大小不匹配）
                 }
-                fs.write(&task.remote_path, offset, &buf[..filled]).await?;
+                let mut attempt = 0usize;
+                loop {
+                    match fs.write(&task.remote_path, offset, &buf[..filled]).await {
+                        Ok(()) => break,
+                        Err(e)
+                            if !matches!(e, DomainError::Cancelled)
+                                && attempt < CHUNK_RETRY_DELAYS_MS.len()
+                                && !cancel.is_cancelled() => {
+                            let delay = CHUNK_RETRY_DELAYS_MS[attempt];
+                            attempt += 1;
+                            info!(
+                                "SFTP 上传分块失败（offset={offset}），{delay}ms 后第 {attempt}/{} 次断点重试: {e}",
+                                CHUNK_RETRY_DELAYS_MS.len()
+                            );
+                            tokio::select! {
+                                _ = cancel.cancelled() => return Err(DomainError::Cancelled),
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
                 filled
             }
             TransferDirection::Download => {
-                let data = fs.read(&task.remote_path, offset, len).await?;
+                let mut attempt = 0usize;
+                let data = loop {
+                    match fs.read(&task.remote_path, offset, len).await {
+                        Ok(d) => break d,
+                        Err(e)
+                            if !matches!(e, DomainError::Cancelled)
+                                && attempt < CHUNK_RETRY_DELAYS_MS.len()
+                                && !cancel.is_cancelled() => {
+                            let delay = CHUNK_RETRY_DELAYS_MS[attempt];
+                            attempt += 1;
+                            info!(
+                                "SFTP 下载分块失败（offset={offset}），{delay}ms 后第 {attempt}/{} 次断点重试: {e}",
+                                CHUNK_RETRY_DELAYS_MS.len()
+                            );
+                            tokio::select! {
+                                _ = cancel.cancelled() => return Err(DomainError::Cancelled),
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
                 if data.is_empty() {
                     break;
                 }

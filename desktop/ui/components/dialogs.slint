@@ -1,0 +1,3385 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Icon } from "icon.slint";
+import { Chip, CheckRow, TextField, TextArea } from "primitives.slint";
+import { Mascot } from "mascot.slint";
+import { ArchiveEntryRow, SyntaxLineRow, ExtraKeyRow, JumpHostRow, JumpCandidateRow, AgentIdentityRow, JsonTreeRow, MarkdownPreviewRow, CsvCellRow, HexRow } from "../types.slint";
+
+component FormInput inherits Rectangle {
+    in-out property <string> value: "";
+    in property <string> placeholder;
+    in property <bool> mono: false;
+    in property <bool> password: false;
+    in property <float> font-size: 12;
+    callback edited(string);
+    callback accepted();
+
+    /// 供父组件在打开弹窗时把键盘焦点交给内部输入框。
+    public function focus-input() { field.focus-input(); }
+
+    height: 32px;
+    background: transparent;
+
+    field := TextField {
+        width: parent.width;
+        height: parent.height;
+        text <=> root.value;
+        placeholder: root.placeholder;
+        mono: root.mono;
+        password: root.password;
+        font-size: root.font-size;
+        edited(t) => { root.edited(t); }
+        accepted => { root.accepted(); }
+    }
+}
+
+component FieldLabel inherits Text {
+    font-size: 11px * Theme.text-scale;
+    color: Theme.txt3;
+}
+
+component ProtoChoice inherits Rectangle {
+    in property <string> label;
+    in property <string> proto;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 54px;
+    horizontal-stretch: 1;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.active ? Theme.accent.with-alpha(0.6) : (ta.has-hover ? Theme.linehi : Theme.line.with-alpha(0.7));
+    background: root.active ? Theme.accent-dim : (ta.has-hover ? Theme.raised : Theme.raised.with-alpha(0.3));
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        alignment: center;
+        spacing: 4px;
+        HorizontalLayout {
+            alignment: center;
+            Icon {
+                name: Theme.proto-icon(root.proto);
+                size: 16px;
+                tint: root.active ? Theme.accent : Theme.proto-color(root.proto);
+            }
+        }
+        Text {
+            text: root.label;
+            font-size: 11px * Theme.text-scale;
+            font-weight: root.active ? 600 : 400;
+            color: root.active ? Theme.accent : (ta.has-hover ? Theme.txt1 : Theme.txt2);
+            horizontal-alignment: center;
+        }
+    }
+}
+
+component ConnSectionTitle inherits HorizontalLayout {
+    in property <string> title;
+    alignment: start;
+    spacing: 8px;
+    height: 24px;
+    Rectangle {
+        width: 3px;
+        height: 12px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+    Text {
+        text: root.title;
+        font-size: 11px * Theme.text-scale;
+        font-weight: 600;
+        color: Theme.txt2;
+        vertical-alignment: center;
+    }
+}
+
+component ConnSectionPane inherits Rectangle {
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.line.with-alpha(0.7);
+    background: Theme.panel.with-alpha(0.7);
+    @children
+}
+
+component ConnNavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 6px;
+    background: root.active ? Theme.accent-dim : (ta.has-hover ? Theme.raised : transparent);
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    if root.active : Rectangle {
+        x: 0;
+        y: (parent.height - 16px) / 2;
+        width: 2px;
+        height: 16px;
+        border-radius: 1px;
+        background: Theme.accent;
+    }
+    HorizontalLayout {
+        x: 8px;
+        width: parent.width - 14px;
+        height: parent.height;
+        spacing: 8px;
+        alignment: start;
+        cross-axis-alignment: center;
+        Icon { name: root.icon; size: 13px; tint: root.active ? Theme.accent : (ta.has-hover ? Theme.txt1 : Theme.txt2); }
+        Text {
+            text: root.label;
+            font-size: 12px * Theme.text-scale;
+            font-weight: root.active ? 600 : 400;
+            color: root.active ? Theme.accent : (ta.has-hover ? Theme.txt1 : Theme.txt2);
+            overflow: elide;
+        }
+    }
+}
+
+component DialogButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    callback clicked();
+
+    height: 32px;
+    width: btn-text.width + 28px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.primary
+        ? transparent
+        : (ta.has-hover ? (root.danger ? Theme.danger.with-alpha(0.6) : Theme.linehi) : Theme.line.with-alpha(0.8));
+    background: root.primary
+        ? (ta.has-hover ? Theme.accent-bright : Theme.accent)
+        : (root.danger
+            ? (ta.has-hover ? Theme.danger.with-alpha(0.25) : Theme.danger.with-alpha(0.15))
+            : (ta.has-hover ? Theme.raised : Theme.raised.with-alpha(0.6)));
+
+    // 主按钮强调色柔光 + 顶部高光（次按钮 / 危险按钮不发光）
+    drop-shadow-blur: root.primary ? 14px : 0px;
+    drop-shadow-color: Theme.accent-glow;
+    drop-shadow-offset-y: root.primary ? 4px : 0px;
+    drop-shadow-spread: root.primary ? -4px : 0px;
+    inner-shadow-color: root.primary ? #ffffff38 : transparent;
+    inner-shadow-offset-y: root.primary ? 1px : 0px;
+    inner-shadow-blur: 0px;
+    inner-shadow-spread: 0px;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    btn-text := Text {
+        x: 14px;
+        y: (parent.height - self.height) / 2;
+        text: root.label;
+        font-size: 12px * Theme.text-scale;
+        font-weight: 600;
+        color: root.primary ? Theme.on-accent : (root.danger ? Theme.danger : Theme.txt1);
+    }
+}
+
+// ── 新建 / 编辑连接 ───────────────────────────────────────────────────────
+export component ConnectionEditor inherits Rectangle {
+    in property <string> title: "新建连接";
+    in-out property <string> name-text: "";
+    in-out property <string> host-text: "";
+    in-out property <string> port-text: "";
+    in-out property <string> user-text: "";
+    in-out property <string> group-text: "";
+    in-out property <string> password-text: "";
+    in-out property <string> domain-text: "";
+    in-out property <string> protocol: "SSH";
+    in-out property <string> auth: "password";
+    in-out property <bool> fav: false;
+    in property <string> error-text: "";
+    in property <string> auth-note: "";
+    in property <bool> test-busy: false;
+    in property <string> test-status: "";
+    in property <string> test-logs: "";
+    in property <[string]> groups;
+    in property <string> save-label: "保存";
+    // ── 高级连接选项（与现版 ConnectionEditor 表单字段对齐）──
+    in-out property <string> key-text: "";
+    in-out property <string> key-passphrase: "";
+    in-out property <string> key-certificate: "";
+    in-out property <string> otp-text: "";
+    in property <string> jump-note: "";
+    in-out property <bool> clear-jump-hosts: false;
+    in-out property <[ExtraKeyRow]> extra-keys;
+    in-out property <[JumpHostRow]> jump-hosts;
+    in property <[JumpCandidateRow]> jump-candidates;
+    in property <bool> agent-loading: false;
+    in property <string> agent-error: "";
+    in property <[AgentIdentityRow]> agent-rows;
+    in property <bool> confirm-login-cleanup: false;
+    in-out property <bool> privacy: false;
+    in-out property <bool> login-cleanup: false;
+    in-out property <bool> legacy-algorithms: false;
+    in-out property <string> client-banner: "";
+    in-out property <string> init-commands: "";
+    in-out property <string> color-depth: "";
+    in-out property <string> rdp-resolution: "";
+    in-out property <string> rdp-fps: "";
+    in-out property <bool> auto-restricted-admin: false;
+    in-out property <bool> vnc-username-auth: false;
+    in-out property <string> vnc-tls-policy: "acceptAny";
+    in-out property <bool> ftps: false;
+    in-out property <bool> ftps-accept-invalid: false;
+    in-out property <bool> smb-wmi: false;
+    in-out property <string> smb-share: "";
+    in-out property <string> serial-baud: "115200";
+    in-out property <string> serial-data-bits: "8";
+    in-out property <string> serial-stop-bits: "1";
+    in-out property <string> serial-parity: "none";
+    in-out property <string> serial-flow: "none";
+    in property <[string]> serial-ports;
+    in-out property <string> proxy-kind: "";
+    in-out property <string> proxy-host: "";
+    in-out property <string> proxy-port: "";
+    in-out property <string> proxy-user: "";
+    in-out property <string> proxy-pass: "";
+    in-out property <string> agent-fingerprints: "";
+
+    callback close();
+    callback save(string, string, string, string, string, string, string, bool);
+    callback pick-protocol(string);
+    callback pick-auth(string);
+    callback test-connection();
+    callback field-changed();
+
+    // Any edit that can change the test-connection target invalidates stale
+    // in-flight/previous test results (Rust also fingerprints the full input).
+    changed protocol => { root.field-changed(); }
+    changed auth => { root.field-changed(); }
+    changed name-text => { root.field-changed(); }
+    changed host-text => { root.field-changed(); }
+    changed port-text => { root.field-changed(); }
+    changed user-text => { root.field-changed(); }
+    changed group-text => { root.field-changed(); }
+    changed password-text => { root.field-changed(); }
+    changed domain-text => { root.field-changed(); }
+    changed key-text => { root.field-changed(); }
+    changed key-passphrase => { root.field-changed(); }
+    changed key-certificate => { root.field-changed(); }
+    changed otp-text => { root.field-changed(); }
+    changed proxy-kind => { root.field-changed(); }
+    changed proxy-host => { root.field-changed(); }
+    changed proxy-port => { root.field-changed(); }
+    changed proxy-user => { root.field-changed(); }
+    changed proxy-pass => { root.field-changed(); }
+    changed smb-share => { root.field-changed(); }
+    changed vnc-username-auth => { root.field-changed(); }
+    changed vnc-tls-policy => { root.field-changed(); }
+    changed ftps => { root.field-changed(); }
+    changed ftps-accept-invalid => { root.field-changed(); }
+    changed serial-baud => { root.field-changed(); }
+    changed serial-data-bits => { root.field-changed(); }
+    changed serial-stop-bits => { root.field-changed(); }
+    changed serial-parity => { root.field-changed(); }
+    changed serial-flow => { root.field-changed(); }
+    changed legacy-algorithms => { root.field-changed(); }
+    changed login-cleanup => { root.field-changed(); }
+    changed clear-jump-hosts => { root.field-changed(); }
+    changed jump-hosts => { root.field-changed(); }
+    callback key-add();
+    callback key-remove(int);
+    callback pick-key-file(int);
+    callback pick-cert-file();
+    callback pick-extra-cert-file(int);
+    callback key-edit(int, string, string, string);
+    callback jump-add();
+    callback jump-remove(int);
+    callback jump-move(int, int);
+    callback jump-edit(int, string, string, string, string, string, string);
+    callback refresh-serial-ports();
+    callback pick-serial-port(string);
+    callback agent-toggle(string, bool);
+    callback agent-select-all();
+    callback agent-select-none();
+    callback login-cleanup-request();
+    callback login-cleanup-cancel();
+    callback login-cleanup-confirm();
+
+    // 入场动画：对应原版 animate-jsh-pop（遮罩淡入 + 面板 8px 上滑）
+    property <bool> revealed: false;
+    init => { root.revealed = true; }
+    background: Theme.scrim;
+    backdrop-blur: Theme.blur-scrim;
+    opacity: root.revealed ? 1.0 : 0.0;
+    animate opacity { duration: 160ms; easing: ease-out; }
+
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    function syntax-color(k: int) -> color {
+        if (k == 1) { return Theme.accent; }
+        if (k == 2) { return Theme.ok; }
+        if (k == 3) { return Theme.txt3; }
+        if (k == 4) { return Theme.warn; }
+        if (k == 5) { return Theme.txt2; }
+        return Theme.txt1;
+    }
+
+    property <string> active-section: "core";
+    property <bool> test-log-open: true;
+    property <bool> is-ssh: root.protocol == "SSH";
+    property <bool> show-proto-sec: root.protocol != "SSH" && root.protocol != "LOCAL";
+    property <bool> show-advanced-sec: root.protocol == "SSH";
+
+    editor-panel := Rectangle {
+        width: Math.min(720px, Math.max(320px, root.width - 24px));
+        height: Math.min(680px, Math.max(360px, root.height * 0.88));
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (root.revealed ? 0px : 8px);
+        animate y { duration: 200ms; easing: ease-out; }
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: Theme.linehi.with-alpha(0.6);
+        clip: true;
+        // 液态玻璃弹窗：半透明面板 + 毛玻璃 + 顶部高光 + 深度投影
+        background: Theme.panel.with-alpha(0.95);
+        backdrop-blur: Theme.blur-panel;
+        inner-shadow-color: Theme.glass-highlight;
+        inner-shadow-offset-y: 1px;
+        inner-shadow-blur: 0px;
+        inner-shadow-spread: 0px;
+        drop-shadow-blur: 54px;
+        drop-shadow-color: Theme.dialog-shadow;
+        drop-shadow-offset-y: 18px;
+        drop-shadow-spread: -6px;
+
+        // swallow clicks so they do not reach the scrim TouchArea
+        TouchArea { }
+
+        // ── 固定头部（对齐原版 NewConnectionDialog）──
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: 56px;
+            background: transparent;
+            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.line.with-alpha(0.7); }
+
+            HorizontalLayout {
+                x: 20px;
+                width: parent.width - 40px;
+                height: parent.height;
+                spacing: 10px;
+                cross-axis-alignment: center;
+
+                Rectangle {
+                    width: 32px;
+                    height: 32px;
+                    border-radius: 8px;
+                    background: Theme.accent-dim;
+                    Icon { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; name: "connect"; size: 16px; tint: Theme.accent; }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: root.title;
+                        font-size: 14px * Theme.text-scale;
+                        font-weight: 700;
+                        color: Theme.txt1;
+                    }
+                    Text {
+                        text: root.title == "编辑连接"
+                            ? "修改连接配置并保存；密码留空表示不修改"
+                            : "配置连接信息，保存后可立即建立会话";
+                        font-size: 11px * Theme.text-scale;
+                        color: Theme.txt3;
+                        overflow: elide;
+                    }
+                }
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 7px;
+                    background: cl-ta.has-hover ? Theme.raised : transparent;
+                    cl-ta := TouchArea { mouse-cursor: pointer; clicked => { root.close(); } }
+                    Icon { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; name: "close"; size: 14px; tint: cl-ta.has-hover ? Theme.txt1 : Theme.txt3; }
+                }
+            }
+        }
+
+        // ── 固定协议选择区（不随下方内容滚动，单行图标卡片，对齐原版）──
+        Rectangle {
+            x: 0;
+            y: 56px;
+            width: parent.width;
+            height: 100px;
+            background: transparent;
+            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.line.with-alpha(0.6); }
+
+            VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 10px;
+                padding-bottom: 12px;
+                spacing: 8px;
+                alignment: start;
+
+                HorizontalLayout {
+                    height: 16px;
+                    alignment: space-between;
+                    cross-axis-alignment: center;
+                    Text { text: "协议"; font-size: 11px * Theme.text-scale; color: Theme.txt2; vertical-alignment: center; }
+                    Text { text: "切换协议将重置认证方式与默认端口"; font-size: 11px * Theme.text-scale; color: Theme.txt3; vertical-alignment: center; }
+                }
+                HorizontalLayout {
+                    height: 54px;
+                    spacing: 5px;
+                    ProtoChoice { label: "SSH"; proto: "SSH"; active: root.protocol == "SSH"; clicked => { root.active-section = "core"; conn-scroll.content-y = 0px; root.pick-protocol("SSH"); } }
+                    ProtoChoice { label: "RDP"; proto: "RDP"; active: root.protocol == "RDP"; clicked => { root.active-section = "core"; conn-scroll.content-y = 0px; root.pick-protocol("RDP"); } }
+                    ProtoChoice { label: "VNC"; proto: "VNC"; active: root.protocol == "VNC"; clicked => { root.active-section = "core"; conn-scroll.content-y = 0px; root.pick-protocol("VNC"); } }
+                    ProtoChoice { label: "Telnet"; proto: "TELNET"; active: root.protocol == "TELNET"; clicked => { root.active-section = "core"; conn-scroll.content-y = 0px; root.pick-protocol("TELNET"); } }
+                    ProtoChoice { label: "FTP"; proto: "FTP"; active: root.protocol == "FTP"; clicked => { root.active-section = "core"; conn-scroll.content-y = 0px; root.pick-protocol("FTP"); } }
+                    ProtoChoice { label: "SMB"; proto: "SMB"; active: root.protocol == "SMB"; clicked => { root.active-section = "core"; conn-scroll.content-y = 0px; root.pick-protocol("SMB"); } }
+                    ProtoChoice { label: "串口"; proto: "SERIAL"; active: root.protocol == "SERIAL"; clicked => { root.active-section = "core"; conn-scroll.content-y = 0px; root.pick-protocol("SERIAL"); } }
+                    if root.protocol == "LOCAL" : ProtoChoice { label: "LOCAL"; proto: "LOCAL"; active: true; clicked => { root.active-section = "core"; conn-scroll.content-y = 0px; root.pick-protocol("LOCAL"); } }
+                }
+            }
+        }
+
+        // ── 两栏主体：左侧固定分区导航（132px）+ 右侧单栏滚动表单 ──
+        Rectangle {
+            x: 0;
+            y: 156px;
+            width: 132px;
+            height: parent.height - 156px - 56px - feedback.preferred-height;
+            background: Theme.raised.with-alpha(0.10);
+            Rectangle { x: parent.width - 1px; y: 0; width: 1px; height: parent.height; background: Theme.line.with-alpha(0.6); }
+
+            VerticalLayout {
+                padding: 8px;
+                alignment: start;
+                spacing: 3px;
+
+                Text {
+                    text: "分区导航";
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.txt3;
+                    height: 20px;
+                    vertical-alignment: center;
+                }
+                ConnNavItem {
+                    label: "连接核心";
+                    icon: "connect";
+                    active: root.active-section == "core";
+                    clicked => { root.active-section = "core"; conn-scroll.content-y = 0px; }
+                }
+                ConnNavItem {
+                    label: "认证";
+                    icon: "shield";
+                    active: root.active-section == "auth";
+                    clicked => { root.active-section = "auth"; conn-scroll.content-y = -sec-auth.y + 8px; }
+                }
+                if root.show-proto-sec : ConnNavItem {
+                    label: "协议设置";
+                    icon: "grid";
+                    active: root.active-section == "proto";
+                    clicked => { root.active-section = "proto"; conn-scroll.content-y = -sec-proto.y + 8px; }
+                }
+                if root.is-ssh : ConnNavItem {
+                    label: "跳板与代理";
+                    icon: "forward";
+                    active: root.active-section == "net";
+                    clicked => { root.active-section = "net"; conn-scroll.content-y = -sec-net.y + 8px; }
+                }
+                ConnNavItem {
+                    label: "会话信息";
+                    icon: "folder";
+                    active: root.active-section == "session";
+                    clicked => { root.active-section = "session"; conn-scroll.content-y = -sec-session.y + 8px; }
+                }
+                if root.show-advanced-sec : ConnNavItem {
+                    label: "高级";
+                    icon: "settings";
+                    active: root.active-section == "advanced";
+                    clicked => { root.active-section = "advanced"; conn-scroll.content-y = -sec-advanced.y + 8px; }
+                }
+            }
+        }
+
+        // 右侧单栏滚动表单
+        conn-scroll := ScrollView {
+            x: 132px;
+            y: 156px;
+            width: parent.width - 132px;
+            height: parent.height - 156px - 56px - feedback.preferred-height;
+            vertical-scrollbar-policy: as-needed;
+            horizontal-scrollbar-policy: always-off;
+            changed content-y => {
+                let top = -self.content-y + 24px;
+                if (root.show-advanced-sec && top >= sec-advanced.y) {
+                    root.active-section = "advanced";
+                } else if (top >= sec-session.y) {
+                    root.active-section = "session";
+                } else if (root.is-ssh && top >= sec-net.y) {
+                    root.active-section = "net";
+                } else if (root.show-proto-sec && top >= sec-proto.y) {
+                    root.active-section = "proto";
+                } else if (top >= sec-auth.y) {
+                    root.active-section = "auth";
+                } else {
+                    root.active-section = "core";
+                }
+            }
+
+            VerticalLayout {
+                alignment: start;
+                width: parent.width;
+                padding-left: 18px;
+                padding-right: 18px;
+                padding-top: 10px;
+                padding-bottom: 16px;
+                spacing: 8px;
+
+                // ① 连接核心
+                ConnSectionTitle { title: "连接核心"; }
+                ConnSectionPane {
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 12px;
+                        padding-bottom: 12px;
+                        spacing: 8px;
+                        alignment: start;
+
+                        if root.protocol != "SERIAL" && root.protocol != "LOCAL" : VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                VerticalLayout {
+                                    alignment: start;
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+                                    FieldLabel { text: "主机"; }
+                                    FormInput { value <=> root.host-text; placeholder: "192.168.1.10"; mono: true; }
+                                }
+                                VerticalLayout {
+                                    alignment: start;
+                                    width: 96px;
+                                    spacing: 4px;
+                                    FieldLabel { text: "端口"; }
+                                    FormInput { value <=> root.port-text; placeholder: "22 / 3389"; mono: true; }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 4px;
+                                FieldLabel { text: root.protocol == "RDP" ? "用户名（域账号请同时填写「协议设置」中的域）" : "用户名"; }
+                                FormInput { value <=> root.user-text; placeholder: "root"; mono: true; }
+                            }
+                        }
+                        if root.protocol == "SERIAL" : Text {
+                            text: "串口直连无需主机与用户名，端口及通信参数请在下方「协议设置」中配置。";
+                            font-size: 11px * Theme.text-scale;
+                            color: Theme.txt3;
+                            wrap: word-wrap;
+                        }
+                        if root.protocol == "LOCAL" : Text {
+                            text: "本地终端使用系统默认 shell，无需主机、端口或认证配置。";
+                            font-size: 11px * Theme.text-scale;
+                            color: Theme.txt3;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // ② 认证
+                sec-auth := ConnSectionTitle { title: "认证"; }
+                ConnSectionPane {
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 12px;
+                        padding-bottom: 12px;
+                        spacing: 8px;
+                        alignment: start;
+
+                        if root.protocol != "SERIAL" && root.protocol != "LOCAL" : VerticalLayout {
+                            alignment: start;
+                            spacing: 5px;
+                            FieldLabel { text: "认证方式"; }
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 6px;
+                                cross-axis-alignment: center;
+                                if root.protocol == "SSH" : Chip { label: "自动"; active: root.auth == "auto"; clicked => { root.pick-auth("auto"); } }
+                                Chip { label: "密码"; active: root.auth == "password"; clicked => { root.pick-auth("password"); } }
+                                if root.protocol == "SSH" : Chip { label: "私钥"; active: root.auth == "publickey"; clicked => { root.pick-auth("publickey"); } }
+                                if root.protocol == "SSH" : Chip { label: "Agent"; active: root.auth == "agent"; clicked => { root.pick-auth("agent"); } }
+                                if root.protocol == "RDP" || root.protocol == "SMB" : Chip { label: "NT hash"; active: root.auth == "nthash"; clicked => { root.pick-auth("nthash"); } }
+                            }
+                        }
+
+                        if root.auth-note != "" : Text {
+                            text: root.auth-note;
+                            font-size: 11px * Theme.text-scale;
+                            color: Theme.warn;
+                            wrap: word-wrap;
+                        }
+
+                        if root.protocol != "SERIAL" && root.protocol != "LOCAL" && root.auth != "agent" : VerticalLayout {
+                            alignment: start;
+                            spacing: 4px;
+                            FieldLabel { text: root.auth == "nthash" ? "NT hash（编辑时留空 = 保留原凭证）" : "密码 / 口令（编辑时留空 = 保留原凭证）"; }
+                            FormInput {
+                                value <=> root.password-text;
+                                placeholder: root.auth == "nthash" ? "输入 NT hash（加密保存在本机凭证保险库）" : "输入密码（加密保存在本机凭证保险库）";
+                                password: root.auth != "nthash";
+                            }
+                        }
+
+                        // RDP NT hash 专属：连接前自动启用受限管理员（紧跟 NT hash 输入框下方）
+                        if root.protocol == "RDP" && root.auth == "nthash" : CheckRow {
+                            label: "连接前自动启用受限管理员（经 SMB/MS-RRP 修改目标注册表）";
+                            checked: root.auto-restricted-admin;
+                            clicked => { root.auto-restricted-admin = !root.auto-restricted-admin; }
+                        }
+
+                        if root.protocol == "SSH" : VerticalLayout {
+                            alignment: start;
+                            spacing: 4px;
+                            FieldLabel { text: "一次性 OTP（可选；keyboard-interactive 第二因素，连接/测试时使用一次后清除）"; }
+                            FormInput { value <=> root.otp-text; placeholder: "例如 123456 或恢复码"; mono: true; }
+                        }
+
+                        // ── 私钥认证（SSH）：主私钥 + 证书 + 附加密钥 ─────────
+                        if root.protocol == "SSH" && root.auth == "publickey" : VerticalLayout {
+                            alignment: start;
+                            spacing: 5px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                FieldLabel { text: "私钥内容（PEM / OpenSSH；编辑留空保留原私钥）"; horizontal-stretch: 1; }
+                                Chip { label: "选择私钥文件"; clicked => { root.pick-key-file(-1); } }
+                            }
+                            TextArea {
+                                text <=> root.key-text;
+                                placeholder: "粘贴 PEM / OpenSSH 私钥全文";
+                                mono: true;
+                                height: 82px;
+                                font-size: 11;
+                            }
+                            FieldLabel { text: "私钥口令（可选；无口令留空）"; }
+                            FormInput { value <=> root.key-passphrase; placeholder: "私钥口令"; password: true; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                FieldLabel { text: "OpenSSH 用户证书（可选，-cert.pub 全文）"; horizontal-stretch: 1; }
+                                Chip { label: "选择证书文件"; clicked => { root.pick-cert-file(); } }
+                            }
+                            TextArea {
+                                text <=> root.key-certificate;
+                                placeholder: "ssh-ed25519-cert-v01@openssh.com AAAA...";
+                                mono: true;
+                                height: 44px;
+                                font-size: 11;
+                            }
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 4px;
+                                FieldLabel { text: "更多私钥（按顺序尝试；新增/填写将替换已保存私钥集）"; }
+                                for k in root.extra-keys : Rectangle {
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Theme.line.with-alpha(0.7);
+                                    background: Theme.bg.with-alpha(0.4);
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 5px;
+                                        alignment: start;
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 6px;
+                                            Text { text: "私钥 #" + (k.index + 2); font-size: 10.5px; color: Theme.txt3; horizontal-stretch: 1; }
+                                            Rectangle {
+                                                width: 68px; height: 20px; border-radius: 5px; border-width: 1px; border-color: Theme.line.with-alpha(0.8);
+                                                background: kpick.has-hover ? Theme.raised : transparent;
+                                                kpick := TouchArea { mouse-cursor: pointer; clicked => { root.pick-key-file(k.index); } }
+                                                Text { text: "选择私钥"; font-size: 10px; color: Theme.accent; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                            Rectangle {
+                                                width: 68px; height: 20px; border-radius: 5px; border-width: 1px; border-color: Theme.line.with-alpha(0.8);
+                                                background: kcert.has-hover ? Theme.raised : transparent;
+                                                kcert := TouchArea { mouse-cursor: pointer; clicked => { root.pick-extra-cert-file(k.index); } }
+                                                Text { text: "选择证书"; font-size: 10px; color: Theme.accent; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                            Rectangle {
+                                                width: 48px; height: 20px; border-radius: 5px; border-width: 1px; border-color: Theme.line.with-alpha(0.8);
+                                                background: krm.has-hover ? Theme.danger.with-alpha(0.15) : transparent;
+                                                krm := TouchArea { mouse-cursor: pointer; clicked => { root.key-remove(k.index); } }
+                                                Text { text: "移除"; font-size: 10px; color: Theme.danger; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                        }
+                                        TextArea {
+                                            text: k.content;
+                                            placeholder: "-----BEGIN ... PRIVATE KEY-----";
+                                            mono: true;
+                                            height: 54px;
+                                            font-size: 10.5;
+                                            edited(t) => { root.key-edit(k.index, t, k.passphrase, k.certificate); }
+                                        }
+                                        FormInput {
+                                            value: k.passphrase;
+                                            placeholder: "私钥口令（可选）";
+                                            password: true;
+                                            edited(t) => { root.key-edit(k.index, k.content, t, k.certificate); }
+                                        }
+                                        TextArea {
+                                            text: k.certificate;
+                                            placeholder: "用户证书（可选）";
+                                            mono: true;
+                                            height: 38px;
+                                            font-size: 10.5;
+                                            edited(t) => { root.key-edit(k.index, k.content, k.passphrase, t); }
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    height: 28px;
+                                    width: key-add-txt.width + 20px;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Theme.line.with-alpha(0.8);
+                                    background: key-add-ta.has-hover ? Theme.raised : transparent;
+                                    key-add-ta := TouchArea { mouse-cursor: pointer; clicked => { root.key-add(); } }
+                                    key-add-txt := Text { x: 8px; y: (parent.height - self.height) / 2; text: "+ 添加私钥"; font-size: 10.5px; color: Theme.accent; }
+                                }
+                            }
+                        }
+
+                        // ── SSH Agent 身份多选 ─────────────────────────────────
+                        if root.protocol == "SSH" && root.auth == "agent" : VerticalLayout {
+                            alignment: start;
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                FieldLabel { text: "Agent 身份（默认全部；未选择 = 尝试全部身份）"; horizontal-stretch: 1; }
+                                if root.agent-rows.length > 0 : Chip { label: "全选"; clicked => { root.agent-select-all(); } }
+                                if root.agent-rows.length > 0 : Chip { label: "全不选"; clicked => { root.agent-select-none(); } }
+                            }
+                            if root.agent-loading : Text { text: "正在连接 ssh-agent…"; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; }
+                            if root.agent-error != "" : Text { text: "无法读取 ssh-agent 身份：" + root.agent-error; font-size: 10.5px * Theme.text-scale; color: Theme.warn; wrap: word-wrap; }
+                            if !root.agent-loading && root.agent-error == "" && root.agent-rows.length == 0 : Text {
+                                text: "ssh-agent 中没有身份（可用 ssh-add 添加，或改用私钥认证）";
+                                font-size: 10.5px * Theme.text-scale;
+                                color: Theme.txt3;
+                            }
+                            for id in root.agent-rows : Rectangle {
+                                height: 34px;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: id.selected ? Theme.accent.with-alpha(0.5) : Theme.line.with-alpha(0.6);
+                                background: id.selected ? Theme.accent-dim : Theme.input.with-alpha(0.5);
+                                idta := TouchArea { mouse-cursor: pointer; clicked => { root.agent-toggle(id.fingerprint, !id.selected); } }
+                                Rectangle {
+                                    x: 8px; y: (parent.height - self.height) / 2; width: 14px; height: 14px;
+                                    border-radius: 4px; border-width: 1px;
+                                    border-color: id.selected ? Theme.accent : Theme.linehi;
+                                    background: id.selected ? Theme.accent : Theme.input;
+                                    if id.selected : Icon { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; name: "check"; size: 9px; tint: Theme.on-accent; }
+                                }
+                                VerticalLayout {
+                                    x: 29px; y: 3px; width: parent.width - 37px; spacing: 0px;
+                                    Text { text: id.fingerprint; font-family: "Consolas"; font-size: 10.5px; color: Theme.txt1; overflow: elide; }
+                                    Text { text: id.algorithm + id.detail; font-size: 9.5px * Theme.text-scale; color: Theme.txt3; overflow: elide; }
+                                }
+                            }
+                            FieldLabel { text: "手动填写 / 已选指纹（逗号分隔；留空 = 全部身份）"; }
+                            FormInput { value <=> root.agent-fingerprints; placeholder: "SHA256:... , SHA256:..."; mono: true; }
+                        }
+
+                        if root.protocol == "SERIAL" || root.protocol == "LOCAL" : Text {
+                            text: "当前协议无需认证凭证。";
+                            font-size: 11px * Theme.text-scale;
+                            color: Theme.txt3;
+                        }
+                    }
+                }
+
+                // ③ 协议设置（非 SSH、非 LOCAL）
+                sec-proto := VerticalLayout {
+                    spacing: root.show-proto-sec ? 8px : 0px;
+                    if root.show-proto-sec : ConnSectionTitle { title: "协议设置"; }
+                    if root.show-proto-sec : ConnSectionPane {
+                        VerticalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 12px;
+                            padding-bottom: 12px;
+                            spacing: 8px;
+                            alignment: start;
+
+                                // ── RDP ──
+                                if root.protocol == "RDP" : VerticalLayout {
+                                    alignment: start;
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        FieldLabel { text: "域（Domain，可选；例如 CORP）"; }
+                                        FormInput { value <=> root.domain-text; placeholder: "CORP"; mono: true; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: start;
+                                        spacing: 5px;
+                                        FieldLabel { text: "色彩深度"; }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
+                                            Chip { label: "默认"; active: root.color-depth == ""; clicked => { root.color-depth = ""; } }
+                                            Chip { label: "8 位"; active: root.color-depth == "8"; clicked => { root.color-depth = "8"; } }
+                                            Chip { label: "16 位"; active: root.color-depth == "16"; clicked => { root.color-depth = "16"; } }
+                                            Chip { label: "24 位"; active: root.color-depth == "24"; clicked => { root.color-depth = "24"; } }
+                                            Chip { label: "32 位"; active: root.color-depth == "32"; clicked => { root.color-depth = "32"; } }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: start;
+                                        spacing: 5px;
+                                        FieldLabel { text: "会话分辨率"; }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
+                                            Chip { label: "跟随全局"; active: root.rdp-resolution == ""; clicked => { root.rdp-resolution = ""; } }
+                                            Chip { label: "1280×720"; active: root.rdp-resolution == "1280x720"; clicked => { root.rdp-resolution = "1280x720"; } }
+                                            Chip { label: "1600×900"; active: root.rdp-resolution == "1600x900"; clicked => { root.rdp-resolution = "1600x900"; } }
+                                            Chip { label: "1920×1080"; active: root.rdp-resolution == "1920x1080"; clicked => { root.rdp-resolution = "1920x1080"; } }
+                                            Chip { label: "跟随窗口"; active: root.rdp-resolution == "window"; clicked => { root.rdp-resolution = "window"; } }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: start;
+                                        spacing: 5px;
+                                        FieldLabel { text: "帧率上限"; }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
+                                            Chip { label: "跟随全局"; active: root.rdp-fps == ""; clicked => { root.rdp-fps = ""; } }
+                                            Chip { label: "30 fps"; active: root.rdp-fps == "30"; clicked => { root.rdp-fps = "30"; } }
+                                            Chip { label: "60 fps"; active: root.rdp-fps == "60"; clicked => { root.rdp-fps = "60"; } }
+                                        }
+                                    }
+                                }
+
+                                // ── VNC ──
+                                if root.protocol == "VNC" : VerticalLayout {
+                                    alignment: start;
+                                    spacing: 10px;
+                                    CheckRow {
+                                        label: "用户名 + 密码认证（VeNCrypt Plain）";
+                                        checked: root.vnc-username-auth;
+                                        clicked => { root.vnc-username-auth = !root.vnc-username-auth; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: start;
+                                        spacing: 5px;
+                                        FieldLabel { text: "TLS 证书校验"; }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
+                                            Chip { label: "接受任意证书（兼容自签）"; active: root.vnc-tls-policy != "systemRoots"; clicked => { root.vnc-tls-policy = "acceptAny"; } }
+                                            Chip { label: "系统根证书（严格）"; active: root.vnc-tls-policy == "systemRoots"; clicked => { root.vnc-tls-policy = "systemRoots"; } }
+                                        }
+                                    }
+                                }
+
+                                // ── FTP / FTPS ──
+                                if root.protocol == "FTP" : VerticalLayout {
+                                    alignment: start;
+                                    spacing: 6px;
+                                    CheckRow {
+                                        label: "FTPS（显式 TLS）";
+                                        checked: root.ftps;
+                                        clicked => { root.ftps = !root.ftps; }
+                                    }
+                                    if root.ftps : CheckRow {
+                                        label: "信任自签 / 无效证书（仅测试环境使用）";
+                                        checked: root.ftps-accept-invalid;
+                                        clicked => { root.ftps-accept-invalid = !root.ftps-accept-invalid; }
+                                    }
+                                }
+
+                                // ── SMB ──
+                                if root.protocol == "SMB" : VerticalLayout {
+                                    alignment: start;
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        FieldLabel { text: "域（可选）"; }
+                                        FormInput { value <=> root.domain-text; placeholder: "WORKGROUP / CORP"; mono: true; }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        FieldLabel { text: "共享名（可选；留空连接时自动选择第一个可用共享）"; }
+                                        FormInput { value <=> root.smb-share; placeholder: "例如：SHARE"; mono: true; }
+                                    }
+                                    CheckRow {
+                                        label: "启用 WMI 终端页面";
+                                        checked: root.smb-wmi;
+                                        clicked => { root.smb-wmi = !root.smb-wmi; }
+                                    }
+                                }
+
+                                // ── SERIAL ──
+                                if root.protocol == "SERIAL" : VerticalLayout {
+                                    alignment: start;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        cross-axis-alignment: center;
+                                        FieldLabel { text: "串口设备名（如 COM3 或 /dev/ttyUSB0）"; horizontal-stretch: 1; }
+                                        Chip { label: "刷新设备列表"; clicked => { root.refresh-serial-ports(); } }
+                                    }
+                                    FormInput { value <=> root.host-text; placeholder: "COM3"; mono: true; }
+                                    if root.serial-ports.length > 0 : ScrollView {
+                                        width: parent.width;
+                                        height: 28px;
+                                        vertical-scrollbar-policy: always-off;
+                                        horizontal-scrollbar-policy: as-needed;
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 4px;
+                                            for p in root.serial-ports : Chip {
+                                                label: p;
+                                                active: root.host-text == p;
+                                                clicked => { root.pick-serial-port(p); }
+                                            }
+                                        }
+                                    }
+                                    if root.serial-ports.length == 0 : Text {
+                                        text: "未检测到串口设备（可点击刷新，或在上方手动输入设备名）";
+                                        font-size: 10.5px * Theme.text-scale;
+                                        color: Theme.txt3;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; spacing: 4px;
+                                            FieldLabel { text: "波特率"; }
+                                            FormInput { value <=> root.serial-baud; placeholder: "115200"; mono: true; }
+                                        }
+                                        VerticalLayout {
+                                            width: 80px; spacing: 4px;
+                                            FieldLabel { text: "数据位"; }
+                                            FormInput { value <=> root.serial-data-bits; placeholder: "8"; mono: true; }
+                                        }
+                                        VerticalLayout {
+                                            width: 80px; spacing: 4px;
+                                            FieldLabel { text: "停止位"; }
+                                            FormInput { value <=> root.serial-stop-bits; placeholder: "1"; mono: true; }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: start;
+                                        spacing: 5px;
+                                        FieldLabel { text: "校验位"; }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
+                                            Chip { label: "无"; active: root.serial-parity == "none"; clicked => { root.serial-parity = "none"; } }
+                                            Chip { label: "偶校验"; active: root.serial-parity == "even"; clicked => { root.serial-parity = "even"; } }
+                                            Chip { label: "奇校验"; active: root.serial-parity == "odd"; clicked => { root.serial-parity = "odd"; } }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: start;
+                                        spacing: 5px;
+                                        FieldLabel { text: "流控"; }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
+                                            Chip { label: "无"; active: root.serial-flow == "none"; clicked => { root.serial-flow = "none"; } }
+                                            Chip { label: "软件"; active: root.serial-flow == "software"; clicked => { root.serial-flow = "software"; } }
+                                            Chip { label: "硬件"; active: root.serial-flow == "hardware"; clicked => { root.serial-flow = "hardware"; } }
+                                        }
+                                    }
+                                }
+
+                                // ── TELNET ──
+                                if root.protocol == "TELNET" : Text {
+                                    text: "Telnet 使用明文终端协议，无需额外协议选项。";
+                                    font-size: 11px * Theme.text-scale;
+                                    color: Theme.txt3;
+                                }
+                            }
+                        }
+                }
+
+                // ④ 跳板与代理（SSH）
+                sec-net := VerticalLayout {
+                    spacing: root.is-ssh ? 8px : 0px;
+                    if root.is-ssh : ConnSectionTitle { title: "跳板与代理"; }
+                    if root.is-ssh : ConnSectionPane {
+                        VerticalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 12px;
+                            padding-bottom: 12px;
+                            spacing: 8px;
+                            alignment: start;
+
+                                FieldLabel { text: "跳板机链（按顺序；可引用已保存 SSH 连接或手填）"; }
+                                if root.jump-note != "" : Text { text: root.jump-note; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
+                                if root.jump-note != "" : CheckRow {
+                                    label: "清除已保存的跳板机链（显式勾选才移除）";
+                                    checked: root.clear-jump-hosts;
+                                    clicked => { root.clear-jump-hosts = !root.clear-jump-hosts; }
+                                }
+                                for j in root.jump-hosts : Rectangle {
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Theme.line.with-alpha(0.7);
+                                    background: Theme.bg.with-alpha(0.4);
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 5px;
+                                        alignment: start;
+                                        HorizontalLayout {
+                                            alignment: start; spacing: 6px;
+                                            Text { text: "跳板 #" + (j.index + 1); font-size: 10.5px; color: Theme.txt3; horizontal-stretch: 1; }
+                                            Rectangle {
+                                                width: 24px; height: 20px; border-radius: 5px; border-width: 1px; border-color: Theme.line.with-alpha(0.8);
+                                                background: jup.has-hover ? Theme.raised : transparent;
+                                                jup := TouchArea { mouse-cursor: pointer; clicked => { root.jump-move(j.index, -1); } }
+                                                Text { text: "↑"; font-size: 10px; color: Theme.txt2; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                            Rectangle {
+                                                width: 24px; height: 20px; border-radius: 5px; border-width: 1px; border-color: Theme.line.with-alpha(0.8);
+                                                background: jdn.has-hover ? Theme.raised : transparent;
+                                                jdn := TouchArea { mouse-cursor: pointer; clicked => { root.jump-move(j.index, 1); } }
+                                                Text { text: "↓"; font-size: 10px; color: Theme.txt2; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                            Rectangle {
+                                                width: 52px; height: 20px; border-radius: 5px; border-width: 1px; border-color: Theme.line.with-alpha(0.8);
+                                                background: jrm.has-hover ? Theme.danger.with-alpha(0.15) : transparent;
+                                                jrm := TouchArea { mouse-cursor: pointer; clicked => { root.jump-remove(j.index); } }
+                                                Text { text: "移除"; font-size: 10px; color: Theme.danger; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                        }
+                                        if root.jump-candidates.length > 0 : ScrollView {
+                                            width: parent.width; height: 26px;
+                                            vertical-scrollbar-policy: always-off; horizontal-scrollbar-policy: as-needed;
+                                            HorizontalLayout {
+                                                alignment: start; spacing: 4px;
+                                                for c in root.jump-candidates : Chip {
+                                                    label: c.label;
+                                                    active: j.profile-ref == c.profile-ref;
+                                                    clicked => { root.jump-edit(j.index, c.profile-ref, j.host, j.port, j.username, j.auth, j.secret); }
+                                                }
+                                            }
+                                        }
+                                        FormInput {
+                                            value: j.profile-ref;
+                                            placeholder: "引用已保存 SSH 连接（可从上方选择；留空则手填）";
+                                            mono: true;
+                                            edited(t) => { root.jump-edit(j.index, t, j.host, j.port, j.username, j.auth, j.secret); }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            FormInput { value: j.host; placeholder: "主机"; horizontal-stretch: 1; edited(t) => { root.jump-edit(j.index, j.profile-ref, t, j.port, j.username, j.auth, j.secret); } }
+                                            FormInput { value: j.port; placeholder: "22"; width: 64px; mono: true; edited(t) => { root.jump-edit(j.index, j.profile-ref, j.host, t, j.username, j.auth, j.secret); } }
+                                            FormInput { value: j.username; placeholder: "用户名"; horizontal-stretch: 1; edited(t) => { root.jump-edit(j.index, j.profile-ref, j.host, j.port, t, j.auth, j.secret); } }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 4px; alignment: start;
+                                            Rectangle {
+                                                width: 42px; height: 22px; border-radius: 5px;
+                                                background: j.auth == "password" ? Theme.accent-dim : transparent;
+                                                ja1 := TouchArea { clicked => { root.jump-edit(j.index, j.profile-ref, j.host, j.port, j.username, "password", j.secret); } }
+                                                Text { text: "密码"; font-size: 10px; color: j.auth == "password" ? Theme.accent : Theme.txt3; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                            Rectangle {
+                                                width: 42px; height: 22px; border-radius: 5px;
+                                                background: j.auth == "privatekey" ? Theme.accent-dim : transparent;
+                                                ja2 := TouchArea { clicked => { root.jump-edit(j.index, j.profile-ref, j.host, j.port, j.username, "privatekey", j.secret); } }
+                                                Text { text: "私钥"; font-size: 10px; color: j.auth == "privatekey" ? Theme.accent : Theme.txt3; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                            Rectangle {
+                                                width: 52px; height: 22px; border-radius: 5px;
+                                                background: j.auth == "agent" ? Theme.accent-dim : transparent;
+                                                ja3 := TouchArea { clicked => { root.jump-edit(j.index, j.profile-ref, j.host, j.port, j.username, "agent", j.secret); } }
+                                                Text { text: "Agent"; font-size: 10px; color: j.auth == "agent" ? Theme.accent : Theme.txt3; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                            FormInput {
+                                                value: j.secret;
+                                                placeholder: j.auth == "privatekey" ? "私钥全文" : (j.auth == "agent" ? "Agent 无需秘密" : "密码");
+                                                horizontal-stretch: 1;
+                                                password: j.auth == "password";
+                                                mono: true;
+                                                edited(t) => { root.jump-edit(j.index, j.profile-ref, j.host, j.port, j.username, j.auth, t); }
+                                            }
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    height: 28px;
+                                    width: jump-add-txt.width + 20px;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Theme.line.with-alpha(0.8);
+                                    background: jump-add-ta.has-hover ? Theme.raised : transparent;
+                                    jump-add-ta := TouchArea { mouse-cursor: pointer; clicked => { root.jump-add(); } }
+                                    jump-add-txt := Text { x: 8px; y: (parent.height - self.height) / 2; text: "+ 添加跳板机"; font-size: 10.5px; color: Theme.accent; }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.line.with-alpha(0.5); }
+
+                                VerticalLayout {
+                                    alignment: start;
+                                    spacing: 5px;
+                                    FieldLabel { text: "连接代理"; }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        spacing: 6px;
+                                        cross-axis-alignment: center;
+                                        Chip { label: "直连"; active: root.proxy-kind == ""; clicked => { root.proxy-kind = ""; } }
+                                        Chip { label: "SOCKS5"; active: root.proxy-kind == "socks5"; clicked => { root.proxy-kind = "socks5"; root.proxy-port = root.proxy-port == "" ? "1080" : root.proxy-port; } }
+                                        Chip { label: "HTTP"; active: root.proxy-kind == "http"; clicked => { root.proxy-kind = "http"; root.proxy-port = root.proxy-port == "" ? "8080" : root.proxy-port; } }
+                                    }
+                                }
+                                if root.proxy-kind != "" : VerticalLayout {
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; spacing: 4px;
+                                            FieldLabel { text: "代理主机"; }
+                                            FormInput { value <=> root.proxy-host; placeholder: "127.0.0.1"; mono: true; }
+                                        }
+                                        VerticalLayout {
+                                            width: 90px; spacing: 4px;
+                                            FieldLabel { text: "端口"; }
+                                            FormInput { value <=> root.proxy-port; placeholder: "1080"; mono: true; }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; spacing: 4px;
+                                            FieldLabel { text: "用户名（可选）"; }
+                                            FormInput { value <=> root.proxy-user; placeholder: "proxy-user"; mono: true; }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; spacing: 4px;
+                                            FieldLabel { text: "密码（编辑留空保留）"; }
+                                            FormInput { value <=> root.proxy-pass; placeholder: "代理密码"; password: true; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                }
+
+                // ⑤ 会话信息
+                sec-session := ConnSectionTitle { title: "会话信息"; }
+                ConnSectionPane {
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 12px;
+                        padding-bottom: 12px;
+                        spacing: 8px;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 4px;
+                                FieldLabel { text: "名称（留空默认以主机命名）"; }
+                                FormInput { value <=> root.name-text; placeholder: "例如：prod-web-01"; }
+                            }
+                            VerticalLayout {
+                                width: 180px; spacing: 4px;
+                                FieldLabel { text: "分组（可选）"; }
+                                FormInput { value <=> root.group-text; placeholder: "例如：生产环境"; }
+                            }
+                        }
+                        if root.groups.length > 0 : HorizontalLayout {
+                            alignment: start;
+                            spacing: 6px;
+                            cross-axis-alignment: center;
+                            FieldLabel { text: "已有分组"; }
+                            for g in root.groups : Chip {
+                                label: g;
+                                active: root.group-text == g;
+                                clicked => { root.group-text = g; }
+                            }
+                        }
+                        CheckRow { label: "收藏此连接"; checked: root.fav; clicked => { root.fav = !root.fav; } }
+                    }
+                }
+
+                // ⑥ 高级（SSH）
+                sec-advanced := VerticalLayout {
+                    spacing: root.show-advanced-sec ? 8px : 0px;
+                    if root.show-advanced-sec : ConnSectionTitle { title: "高级"; }
+                    if root.show-advanced-sec : ConnSectionPane {
+                        VerticalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 12px;
+                            padding-bottom: 12px;
+                            spacing: 8px;
+                            alignment: start;
+
+                                CheckRow {
+                                    label: "隐私登录（隐藏客户端指纹并脱敏审计来源）";
+                                    checked: root.privacy;
+                                    clicked => { root.privacy = !root.privacy; }
+                                }
+                                CheckRow {
+                                    label: "登录即清服务端本次登录记录（utmp/wtmp/btmp/lastlog）";
+                                    checked: root.login-cleanup;
+                                    clicked => {
+                                        if (root.login-cleanup) {
+                                            root.login-cleanup = false;
+                                        } else {
+                                            root.login-cleanup-request();
+                                        }
+                                    }
+                                }
+                                CheckRow {
+                                    label: "兼容老服务器（SHA1 / CBC / 3DES 等旧算法）";
+                                    checked: root.legacy-algorithms;
+                                    clicked => { root.legacy-algorithms = !root.legacy-algorithms; }
+                                }
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    FieldLabel { text: "客户端标识（可选，降低 SSH 指纹）"; }
+                                    FormInput { value <=> root.client-banner; placeholder: "SSH-2.0-OpenSSH_9.6"; mono: true; }
+                                }
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    FieldLabel { text: "初始化命令（连接后逐行执行）"; }
+                                    TextArea {
+                                        text <=> root.init-commands;
+                                        placeholder: "cd /srv/app\nsource .venv/bin/activate";
+                                        mono: true;
+                                        height: 58px;
+                                        font-size: 11;
+                                    }
+                                }
+                            }
+                        }
+                }
+            }
+        }
+
+        // 固定反馈区：校验错误、测试中/成功/失败状态与可折叠详细日志始终可见
+        feedback := VerticalLayout {
+            x: 18px;
+            width: parent.width - 36px;
+            y: parent.height - 56px - self.preferred-height;
+            spacing: 6px;
+
+            if root.error-text != "" : Rectangle {
+                height: err-txt.height + 12px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.danger.with-alpha(0.4);
+                background: Theme.danger.with-alpha(0.1);
+                err-txt := Text {
+                    x: 10px; y: 6px; width: parent.width - 20px;
+                    text: root.error-text;
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                }
+            }
+
+            if root.test-status != "" : Rectangle {
+                height: Math.max(30px, tstatus-row.preferred-height + 12px);
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: root.test-status.starts-with("✓") ? Theme.ok.with-alpha(0.45) : Theme.warn.with-alpha(0.45);
+                background: root.test-status.starts-with("✓") ? Theme.ok.with-alpha(0.1) : Theme.warn.with-alpha(0.1);
+                tstatus-row := HorizontalLayout {
+                    x: 10px;
+                    y: 6px;
+                    width: parent.width - 20px;
+                    height: self.preferred-height;
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    tstatus := Text {
+                        horizontal-stretch: 1;
+                        text: root.test-status;
+                        font-size: 11px * Theme.text-scale;
+                        font-weight: 600;
+                        color: root.test-status.starts-with("✓") ? Theme.ok : Theme.warn;
+                        wrap: word-wrap;
+                    }
+                    if root.test-logs != "" : Chip {
+                        label: root.test-log-open ? "收起日志" : "展开日志";
+                        clicked => { root.test-log-open = !root.test-log-open; }
+                    }
+                }
+            }
+            if root.test-logs != "" && root.test-log-open : Rectangle {
+                height: 82px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.line.with-alpha(0.7);
+                background: Theme.bg.with-alpha(0.65);
+                ScrollView {
+                    x: 9px; y: 7px; width: parent.width - 18px; height: parent.height - 14px;
+                    vertical-scrollbar-policy: as-needed;
+                    horizontal-scrollbar-policy: always-off;
+                    tlogs := Text {
+                        width: parent.width - 8px;
+                        text: root.test-logs;
+                        font-family: "Consolas";
+                        font-size: 10.5px * Theme.text-scale;
+                        color: Theme.txt2;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        // ── 固定底部操作栏（对齐原版：左 取消 + 测试连接，右 主操作）──
+        Rectangle {
+            x: 0;
+            y: parent.height - 56px;
+            width: parent.width;
+            height: 56px;
+            background: Theme.panel.with-alpha(0.6);
+
+            Rectangle { y: 0; height: 1px; width: 100%; background: Theme.line.with-alpha(0.7); }
+
+            HorizontalLayout {
+                x: 20px;
+                width: parent.width - 40px;
+                height: parent.height;
+                spacing: 8px;
+                cross-axis-alignment: center;
+
+                DialogButton { label: "取消"; clicked => { root.close(); } }
+                DialogButton {
+                    label: root.test-busy ? "测试中…" : "测试连接";
+                    clicked => { if (!root.test-busy) { root.test-connection(); } }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                DialogButton {
+                    label: root.save-label;
+                    primary: true;
+                    clicked => {
+                        root.save(root.name-text, root.protocol, root.host-text, root.port-text, root.user-text, root.auth, root.group-text, root.fav);
+                    }
+                }
+            }
+        }
+    }
+    if root.confirm-login-cleanup : Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: Theme.scrim;
+        backdrop-blur: Theme.blur-scrim;
+
+        Rectangle {
+            width: root.width - 48px > 460px ? 460px : root.width - 48px;
+            height: lc-body.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.warn.with-alpha(0.5);
+            background: Theme.panel.with-alpha(0.98);
+            drop-shadow-blur: 40px;
+            drop-shadow-color: Theme.dialog-shadow;
+            drop-shadow-offset-y: 12px;
+            lc-body := VerticalLayout {
+                padding: 16px;
+                alignment: start;
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    Icon { name: "alert-triangle"; size: 18px; tint: Theme.warn; }
+                    Text {
+                        text: "确认开启「登录即清服务端本次登录记录」？";
+                        font-size: 13px * Theme.text-scale;
+                        font-weight: 700;
+                        color: Theme.txt1;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                }
+                Text {
+                    text: "1. 会直接影响服务端记录：每次认证成功及关闭会话时将自动修改远端服务器的 utmp / wtmp / btmp / lastlog / auth.log；请确保仅在已获明确授权的环境中使用。";
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.txt2;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "2. 本地审计日志将强制自动留痕：无论全局审计开关或隐私模式是否启用，本机审计日志都会记录本次会话的登录时间、登录 IP 与退出时间。";
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.txt2;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    DialogButton {
+                        label: "取消";
+                        clicked => { root.login-cleanup-cancel(); }
+                    }
+                    DialogButton {
+                        label: "确认开启";
+                        danger: true;
+                        clicked => { root.login-cleanup-confirm(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── SSH 服务端登录审计面修改 ──────────────────────────────────────────────
+export component ServerModDialog inherits Rectangle {
+    in property <bool> loading: false;
+    in property <bool> busy: false;
+    in property <string> error-text: "";
+    in property <string> result-text: "";
+    in property <string> confirming: "";
+    in property <string> uid-text: "?";
+    in property <string> username: "";
+    in property <bool> sudo: false;
+    in property <bool> pam-present: false;
+    in property <bool> lastlog-active: false;
+    in property <bool> auditctl: false;
+    in property <bool> audit-exclude-self: false;
+    callback close();
+    callback refresh();
+    callback action(string);
+
+    background: Theme.scrim;
+    backdrop-blur: Theme.blur-scrim;
+
+    TouchArea { clicked => { root.close(); } }
+
+    panel := Rectangle {
+        width: root.width - 48px > 470px ? 470px : root.width - 48px;
+        height: Math.min(body.preferred-height, root.height - 48px);
+        x: (root.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: Theme.warn.with-alpha(0.45);
+        background: Theme.panel.with-alpha(0.97);
+        backdrop-blur: Theme.blur-panel;
+        drop-shadow-blur: 44px;
+        drop-shadow-color: Theme.dialog-shadow;
+        drop-shadow-offset-y: 14px;
+
+        TouchArea { }
+
+        body := VerticalLayout {
+            padding: 16px;
+            alignment: start;
+            spacing: 9px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Icon { name: "alert-triangle"; size: 17px; tint: Theme.warn; }
+                Text {
+                    text: "服务端修改（直接修改目标登录审计面）";
+                    font-size: 13px * Theme.text-scale;
+                    font-weight: 700;
+                    color: Theme.txt1;
+                    horizontal-stretch: 1;
+                }
+                Rectangle {
+                    width: 24px; height: 24px; border-radius: 6px;
+                    background: cta.has-hover ? Theme.raised : transparent;
+                    cta := TouchArea { mouse-cursor: pointer; clicked => { root.close(); } }
+                    Icon { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; name: "close"; size: 11px; tint: Theme.txt3; }
+                }
+            }
+            Text {
+                text: "动作经 SSH exec 通道执行（无 PTY、不进 shell 历史），后端写入后回读验证，并记入本机 commands.log（SERVER-CHANGE）。请确认该目标在演练授权范围内。";
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.txt3;
+                wrap: word-wrap;
+            }
+
+            if root.error-text != "" : Rectangle {
+                height: errt.height + 12px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.danger.with-alpha(0.4);
+                background: Theme.danger.with-alpha(0.1);
+                errt := Text {
+                    x: 9px; y: 6px; width: parent.width - 18px;
+                    text: root.error-text;
+                    font-size: 10.5px * Theme.text-scale;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                }
+            }
+            if root.loading : Text {
+                text: "正在查询目标审计面…";
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.txt3;
+            }
+            if !root.loading && root.error-text == "" : Rectangle {
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.line.with-alpha(0.8);
+                background: Theme.raised.with-alpha(0.6);
+                stcol := VerticalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    padding-top: 7px;
+                    padding-bottom: 7px;
+                    alignment: start;
+                    spacing: 2px;
+                    Text {
+                        text: "身份：uid=" + root.uid-text + " " + root.username
+                            + (root.uid-text == "0" ? "（root）" : (root.sudo ? "（sudo -n 可用）" : "（非 root，无 NOPASSWD）"));
+                        font-family: "Consolas"; font-size: 10.5px;
+                        color: Theme.txt2;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "pam_lastlog：" + (root.lastlog-active
+                            ? "登录写 wtmp / lastlog（可注释）"
+                            : (root.pam-present ? "已注册 / 未启用" : "无 /etc/pam.d/sshd（非 PAM 目标？）"));
+                        font-family: "Consolas"; font-size: 10.5px;
+                        color: root.lastlog-active ? Theme.danger : (root.pam-present ? Theme.ok : Theme.txt3);
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "auditd：" + (root.auditctl
+                            ? (root.audit-exclude-self ? "已排除当前账号" : "可用（当前账号未排除）")
+                            : "不可用");
+                        font-family: "Consolas"; font-size: 10.5px;
+                        color: root.audit-exclude-self ? Theme.ok : Theme.txt2;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            if root.result-text != "" : Text {
+                text: root.result-text;
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.ok;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 6px;
+                DialogButton {
+                    label: root.busy ? "执行中…" : "刷新";
+                    clicked => { if (!root.busy) { root.refresh(); } }
+                }
+                DialogButton {
+                    label: root.busy ? "执行中…" : (root.confirming == "disable_lastlog" ? "确认执行" : "注释 pam_lastlog");
+                    primary: root.confirming == "disable_lastlog";
+                    clicked => { if (!root.busy && root.lastlog-active) { root.action("disable_lastlog"); } }
+                }
+                DialogButton {
+                    label: root.busy ? "执行中…" : (root.confirming == "audit_exclude_self" ? "确认执行" : "auditd 排除当前账号");
+                    primary: root.confirming == "audit_exclude_self";
+                    clicked => { if (!root.busy && root.auditctl && !root.audit-exclude-self) { root.action("audit_exclude_self"); } }
+                }
+                DialogButton {
+                    label: root.busy ? "执行中…" : (root.confirming == "restore" ? "确认执行" : "回滚");
+                    danger: true;
+                    clicked => { if (!root.busy) { root.action("restore"); } }
+                }
+            }
+        }
+    }
+}
+
+// ── 文本输入弹框（新建分组 / 重命名分组） ────────────────────────────────
+export component PromptDialog inherits Rectangle {
+    in property <string> title;
+    in property <string> message;
+    in property <string> placeholder;
+    in property <string> confirm-label: "确定";
+    in property <bool> password: false;
+    in-out property <string> value: "";
+    in property <string> error-text: "";
+    // 可选的分组选择列表（对应原版 PromptDialog choices / choicesLabel）
+    in property <string> choices-label: "";
+    in property <[string]> choices;
+    // 异步忙碌态（对应原版 submitting：禁用按钮/关闭/遮罩并显示处理中…）
+    in property <bool> busy: false;
+    property <string> busy-label: "处理中…";
+
+    callback close();
+    callback confirm(string);
+
+    // 入场动画：对应原版 animate-jsh-pop（遮罩淡入 + 面板 8px 上滑），并自动聚焦输入框。
+    property <bool> revealed: false;
+    init => {
+        root.revealed = true;
+        prompt-input.focus-input();
+    }
+    background: Theme.scrim;
+    backdrop-blur: Theme.blur-scrim;
+    opacity: root.revealed ? 1.0 : 0.0;
+    animate opacity { duration: 160ms; easing: ease-out; }
+
+    TouchArea {
+        clicked => { if (!root.busy) { root.close(); } }
+    }
+
+    Rectangle {
+        width: root.width - 48px > 440px ? 440px : root.width - 48px;
+        height: prompt-body.height + 128px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (root.revealed ? 0px : 8px);
+        animate y { duration: 200ms; easing: ease-out; }
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: Theme.linehi.with-alpha(0.6);
+        // 液态玻璃弹窗：半透明面板 + 毛玻璃 + 顶部高光 + 深度投影
+        background: Theme.panel.with-alpha(0.95);
+        backdrop-blur: Theme.blur-panel;
+        inner-shadow-color: Theme.glass-highlight;
+        inner-shadow-offset-y: 1px;
+        inner-shadow-blur: 0px;
+        inner-shadow-spread: 0px;
+        drop-shadow-blur: 54px;
+        drop-shadow-color: Theme.dialog-shadow;
+        drop-shadow-offset-y: 18px;
+        drop-shadow-spread: -6px;
+
+        TouchArea { }
+
+        prompt-body := VerticalLayout {
+            alignment: start;
+            x: 20px;
+            y: 18px;
+            width: parent.width - 40px;
+            height: prompt-body.preferred-height;
+            spacing: 10px;
+
+            Text { text: root.title; font-size: 14px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+            Text { text: root.message; font-size: 12px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
+            if root.choices.length > 0 && root.choices-label != "" : Text {
+                text: root.choices-label;
+                font-size: 10.5px * Theme.text-scale;
+                font-weight: 600;
+                color: Theme.txt2;
+            }
+            if root.choices.length > 0 : VerticalLayout {
+                alignment: start;
+                spacing: 3px;
+                for choice in root.choices : Rectangle {
+                    height: 26px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: root.value == choice ? Theme.accent.with-alpha(0.6) : Theme.line.with-alpha(0.6);
+                    background: root.value == choice ? Theme.accent-dim : (choice-ta.has-hover ? Theme.raised : Theme.panel.with-alpha(0.5));
+                    choice-ta := TouchArea {
+                        mouse-cursor: root.busy ? default : pointer;
+                        clicked => { if (!root.busy) { root.value = choice; } }
+                    }
+                    Text {
+                        x: 8px;
+                        y: (parent.height - self.height) / 2;
+                        text: choice;
+                        font-size: 11px * Theme.text-scale;
+                        color: root.value == choice ? Theme.accent : Theme.txt2;
+                    }
+                }
+            }
+            prompt-input := FormInput {
+                value <=> root.value;
+                placeholder: root.placeholder;
+                password: root.password;
+                height: 34px;
+                font-size: 13;
+                accepted => { if (!root.busy) { root.confirm(root.value); } }
+            }
+            if root.error-text != "" : Text { text: root.error-text; font-size: 11px * Theme.text-scale; color: Theme.danger; wrap: word-wrap; }
+        }
+
+        // 右上角关闭按钮（对应原版 X）
+        Rectangle {
+            x: parent.width - 36px;
+            y: 12px;
+            width: 24px;
+            height: 24px;
+            border-radius: 6px;
+            background: p-close-ta.has-hover ? Theme.raised : transparent;
+            p-close-ta := TouchArea {
+                mouse-cursor: root.busy ? default : pointer;
+                clicked => { if (!root.busy) { root.close(); } }
+            }
+            Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                name: "close";
+                size: 13px;
+                tint: Theme.txt2;
+            }
+        }
+
+        prompt-btns := HorizontalLayout {
+            alignment: start;
+            width: prompt-btns.preferred-width;
+            x: parent.width - prompt-btns.width - 20px;
+            y: parent.height - 52px;
+            height: 32px;
+            spacing: 8px;
+            cross-axis-alignment: center;
+            DialogButton { label: "取消"; clicked => { if (!root.busy) { root.close(); } } }
+            DialogButton { label: root.busy ? root.busy-label : root.confirm-label; primary: true; clicked => { if (!root.busy) { root.confirm(root.value); } } }
+        }
+    }
+}
+
+// ── 确认弹框（删除分组等） ────────────────────────────────────────────────
+export component ConfirmDialog inherits Rectangle {
+    in property <string> title;
+    in property <string> message;
+    in property <string> confirm-label: "确认";
+    in property <string> third-label: "";
+    in property <bool> third-primary: false;
+    in property <bool> danger: true;
+    // 可选复选行（关闭确认的「记住我的选择」等）
+    in property <string> check-label: "";
+    in property <bool> checked: false;
+
+    callback close();
+    callback confirm();
+    callback third();
+    callback check-changed(bool);
+
+    // 入场动画：对应原版 animate-jsh-pop（遮罩淡入 + 面板 8px 上滑）
+    property <bool> revealed: false;
+    init => { root.revealed = true; }
+    background: Theme.scrim;
+    backdrop-blur: Theme.blur-scrim;
+    opacity: root.revealed ? 1.0 : 0.0;
+    animate opacity { duration: 160ms; easing: ease-out; }
+
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    Rectangle {
+        width: root.width - 48px > 430px ? 430px : root.width - 48px;
+        height: confirm-body.height + 104px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (root.revealed ? 0px : 8px);
+        animate y { duration: 200ms; easing: ease-out; }
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: Theme.linehi.with-alpha(0.6);
+        // 液态玻璃弹窗：半透明面板 + 毛玻璃 + 顶部高光 + 深度投影
+        background: Theme.panel.with-alpha(0.95);
+        backdrop-blur: Theme.blur-panel;
+        inner-shadow-color: Theme.glass-highlight;
+        inner-shadow-offset-y: 1px;
+        inner-shadow-blur: 0px;
+        inner-shadow-spread: 0px;
+        drop-shadow-blur: 54px;
+        drop-shadow-color: Theme.dialog-shadow;
+        drop-shadow-offset-y: 18px;
+        drop-shadow-spread: -6px;
+
+        TouchArea { }
+
+        confirm-body := VerticalLayout {
+            alignment: start;
+            x: 20px;
+            y: 18px;
+            width: parent.width - 40px;
+            height: confirm-body.preferred-height;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Icon { name: root.danger ? "trash" : "info"; size: 16px; tint: root.danger ? Theme.danger : Theme.accent; }
+                Text { text: root.title; font-size: 14px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+            }
+            ScrollView {
+                width: parent.width;
+                height: Math.min(confirm-msg.preferred-height + 4px, 260px);
+                vertical-scrollbar-policy: as-needed;
+                horizontal-scrollbar-policy: always-off;
+                confirm-msg := Text {
+                    width: parent.width - 8px;
+                    text: root.message;
+                    font-size: 12px * Theme.text-scale;
+                    color: Theme.txt2;
+                    wrap: word-wrap;
+                }
+            }
+            if root.check-label != "" : Rectangle {
+                height: check-row.height;
+                width: parent.width;
+                background: transparent;
+                check-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.check-changed(!root.checked); }
+                }
+                check-row := HorizontalLayout {
+                    alignment: start;
+                    width: parent.width;
+                    height: check-row.preferred-height;
+                    spacing: 8px;
+                    cross-axis-alignment: start;
+                    VerticalLayout {
+                        padding-top: 2px;
+                        Rectangle {
+                            width: 15px;
+                            height: 15px;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: root.checked ? Theme.accent : Theme.line.with-alpha(0.9);
+                            background: root.checked ? Theme.accent : Theme.input;
+                            if root.checked : Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: "check";
+                                size: 11px;
+                                stroke-w: 1.9px;
+                                tint: Theme.on-accent;
+                            }
+                        }
+                    }
+                    Text {
+                        text: root.check-label;
+                        font-size: 10.5px * Theme.text-scale;
+                        color: Theme.txt2;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+        }
+
+        // 右上角关闭按钮（对应原版 X）
+        Rectangle {
+            x: parent.width - 36px;
+            y: 12px;
+            width: 24px;
+            height: 24px;
+            border-radius: 6px;
+            background: c-close-ta.has-hover ? Theme.raised : transparent;
+            c-close-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.close(); }
+            }
+            Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                name: "close";
+                size: 13px;
+                tint: Theme.txt2;
+            }
+        }
+
+        confirm-btns := HorizontalLayout {
+            alignment: start;
+            width: confirm-btns.preferred-width;
+            x: parent.width - confirm-btns.width - 20px;
+            y: parent.height - 52px;
+            height: 32px;
+            spacing: 8px;
+            cross-axis-alignment: center;
+            if root.third-label != "" : DialogButton { label: root.third-label; primary: root.third-primary; clicked => { root.third(); } }
+            DialogButton { label: "取消"; clicked => { root.close(); } }
+            DialogButton { label: root.confirm-label; danger: root.danger; primary: !root.danger; clicked => { root.confirm(); } }
+        }
+    }
+}
+
+// ── 原生文件编辑器 / 预览弹框（Local / SSH / FTP / SMB） ──────────────────
+export component FileEditorDialog inherits Rectangle {
+    in property <string> title;
+    in property <string> name;
+    in-out property <string> content;
+    in property <string> gutter: "1";
+    in property <int> line-count: 1;
+    in property <bool> dirty: false;
+    in property <bool> binary: false;
+    in property <bool> loading: false;
+    in property <bool> saving: false;
+    in property <bool> readonly: false;
+    in property <string> error-text: "";
+    in property <string> size-label: "";
+    in property <string> save-label: "保存";
+    // ── 多模态查看：kind = text / image / archive / hex ──────────────────
+    in property <string> kind: "text";
+    in property <string> mime: "";
+    in property <int> view-mode: 0;
+    in property <string> render-content: "";
+    in property <string> highlight-content: "";
+    in property <[SyntaxLineRow]> highlight-lines;
+    in property <bool> json-available: false;
+    in property <bool> json-tree: false;
+    in-out property <string> json-query: "";
+    in property <[JsonTreeRow]> json-rows;
+    in property <float> image-zoom: 1.0;
+    in property <int> image-rotation: 0;
+    in property <int> image-bg: 0;
+    in property <bool> image-one-to-one: false;
+    in property <int> image-natural-w: 0;
+    in property <int> image-natural-h: 0;
+    in property <float> image-pan-x: 0.0;
+    in property <float> image-pan-y: 0.0;
+    in-out property <string> archive-query: "";
+    in property <bool> markdown-preview: false;
+    in property <[MarkdownPreviewRow]> md-rows;
+    in property <bool> csv-preview: false;
+    in property <[CsvCellRow]> csv-cells;
+    in property <bool> hex-truncated: false;
+    in property <[HexRow]> hex-rows;
+    in property <length> csv-width: 0px;
+    in property <length> csv-height: 0px;
+    in property <bool> editable: true;
+    in property <image> preview-image;
+    in property <bool> has-preview-image: false;
+    in property <string> archive-format: "";
+    in property <string> archive-path-label: "";
+    in property <[ArchiveEntryRow]> archive-entries;
+    in property <bool> find-open: false;
+    in-out property <string> find-text: "";
+    in property <string> find-result: "";
+    in property <string> find-preview: "";
+    in property <string> lang-label: "";
+    in property <bool> can-beautify: false;
+    in property <bool> can-minify: false;
+    in property <bool> svg-preview: false;
+    in property <string> csv-truncated-label: "";
+    in property <bool> archive-truncated: false;
+
+    callback edited(string);
+    callback save();
+    callback close();
+    callback view-mode-changed(int);
+    callback beautify();
+    callback compress-json();
+    callback toggle-find();
+    callback find-changed(string);
+    callback find-next();
+    callback find-prev();
+    callback archive-enter(string);
+    callback archive-up();
+    callback archive-query-edited(string);
+    callback json-toggle();
+    callback json-expand-all();
+    callback json-collapse-all();
+    callback json-row-toggle(string);
+    callback json-copy-value(string);
+    callback json-copy-node(string);
+    callback json-query-edited(string);
+    callback image-zoom-in();
+    callback image-zoom-out();
+    callback image-reset();
+    callback image-rotate();
+    callback image-cycle-bg();
+    callback image-one-to-one-toggle();
+    callback image-wheel(float);
+    callback image-pan-by(float, float);
+    callback copy-all();
+    callback copy-path();
+
+    // 入场动画：对应原版 animate-jsh-pop（遮罩淡入 + 面板 8px 上滑）
+    property <bool> revealed: false;
+    property <bool> wrap-on: true;
+    property <bool> maximized: false;
+    init => { root.revealed = true; }
+    background: Theme.scrim;
+    backdrop-blur: Theme.blur-scrim;
+    opacity: root.revealed ? 1.0 : 0.0;
+    animate opacity { duration: 160ms; easing: ease-out; }
+
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    function syntax-color(k: int) -> color {
+        if (k == 1) { return Theme.accent; }
+        if (k == 2) { return Theme.ok; }
+        if (k == 3) { return Theme.txt3; }
+        if (k == 4) { return Theme.warn; }
+        if (k == 5) { return Theme.txt2; }
+        return Theme.txt1;
+    }
+
+    editor-panel := Rectangle {
+        width: root.maximized ? root.width * 0.96 : Math.min(1120px, root.width * 0.94);
+        height: root.maximized ? root.height * 0.96 : Math.min(760px, root.height * 0.90);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (root.revealed ? 0px : 8px);
+        animate y { duration: 200ms; easing: ease-out; }
+        border-radius: root.maximized ? 12px : 16px;
+        border-width: 1px;
+        border-color: Theme.linehi.with-alpha(0.6);
+        // 液态玻璃文件编辑器：半透明面板 + 毛玻璃 + 顶部高光 + 深度投影
+        background: Theme.panel.with-alpha(0.95);
+        backdrop-blur: Theme.blur-panel;
+        inner-shadow-color: Theme.glass-highlight;
+        inner-shadow-offset-y: 1px;
+        inner-shadow-blur: 0px;
+        inner-shadow-spread: 0px;
+        drop-shadow-blur: 54px;
+        drop-shadow-color: Theme.dialog-shadow;
+        drop-shadow-offset-y: 18px;
+        drop-shadow-spread: -6px;
+
+        TouchArea { }
+
+        // header
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: 54px;
+            background: Theme.panel.with-alpha(0.9);
+            Rectangle { x: 0; y: parent.height - 1px; width: 100%; height: 1px; background: Theme.line.with-alpha(0.7); }
+
+            HorizontalLayout {
+                x: 16px;
+                width: parent.width - 32px;
+                height: parent.height;
+                spacing: 9px;
+                cross-axis-alignment: center;
+
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 8px;
+                    background: Theme.accent-dim;
+                    Icon { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; name: "file"; size: 15px; tint: Theme.accent; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text {
+                        text: root.name;
+                        font-size: 13px * Theme.text-scale;
+                        font-weight: 600;
+                        color: Theme.txt1;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.title;
+                        font-family: "Consolas";
+                        font-size: 10.5px * Theme.text-scale;
+                        color: Theme.txt3;
+                        overflow: elide;
+                    }
+                }
+                if root.dirty : Rectangle {
+                    height: 20px;
+                    width: dirty-txt.width + 12px;
+                    border-radius: 5px;
+                    background: Theme.warn.with-alpha(0.16);
+                    dirty-txt := Text {
+                        x: 6px;
+                        y: (parent.height - self.height) / 2;
+                        text: "未保存";
+                        font-size: 10.5px * Theme.text-scale;
+                        font-weight: 600;
+                        color: Theme.warn;
+                    }
+                }
+                if !root.dirty && !root.loading && !root.binary && root.error-text == "" : Rectangle {
+                    height: 20px;
+                    width: saved-txt.width + 12px;
+                    border-radius: 5px;
+                    background: Theme.ok.with-alpha(0.12);
+                    saved-txt := Text {
+                        x: 6px;
+                        y: (parent.height - self.height) / 2;
+                        text: "已保存";
+                        font-size: 10.5px * Theme.text-scale;
+                        font-weight: 600;
+                        color: Theme.ok;
+                    }
+                }
+                if root.binary : Rectangle {
+                    height: 20px;
+                    width: bin-txt.width + 12px;
+                    border-radius: 5px;
+                    background: Theme.raised;
+                    bin-txt := Text {
+                        x: 6px;
+                        y: (parent.height - self.height) / 2;
+                        text: root.kind == "hex" ? "HEX" : (root.kind == "svg" ? "SVG" : (root.kind == "image" ? "图片" : (root.kind == "archive" ? "压缩包" : "二进制")));
+                        font-size: 10.5px * Theme.text-scale;
+                        font-weight: 600;
+                        color: Theme.txt2;
+                    }
+                }
+                Text {
+                    text: root.size-label;
+                    font-family: "Consolas";
+                    font-size: 10.5px * Theme.text-scale;
+                    color: Theme.txt3;
+                }
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 7px;
+                    background: fe-max-ta.has-hover ? Theme.raised : transparent;
+                    fe-max-ta := TouchArea { mouse-cursor: pointer; clicked => { root.maximized = !root.maximized; } }
+                    Tooltip { text: @markdown("最大化 / 还原"); }
+                    Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: root.maximized ? "minus" : "expand";
+                        size: 13px;
+                        tint: fe-max-ta.has-hover ? Theme.txt1 : Theme.txt3;
+                    }
+                }
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 7px;
+                    background: fe-close-ta.has-hover ? Theme.raised : transparent;
+                    fe-close-ta := TouchArea { mouse-cursor: pointer; clicked => { root.close(); } }
+                    Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: "close";
+                        size: 13px;
+                        tint: fe-close-ta.has-hover ? Theme.txt1 : Theme.txt3;
+                    }
+                }
+            }
+        }
+
+        // toolbar（查看模式 / 美化 / 压缩 / 查找）
+        Rectangle {
+            x: 0;
+            y: 54px;
+            width: parent.width;
+            height: 34px;
+            background: Theme.panel.with-alpha(0.45);
+            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.line.with-alpha(0.5); }
+            HorizontalLayout {
+                x: 12px;
+                width: parent.width - 24px;
+                height: parent.height;
+                spacing: 6px;
+                cross-axis-alignment: center;
+                Text {
+                    text: root.kind == "image" || root.kind == "svg"
+                        ? ((root.kind == "svg" ? "SVG 矢量图" : "图片") + (root.mime != "" ? " · " + root.mime : ""))
+                        : (root.kind == "archive"
+                            ? ("压缩包 · " + root.archive-format)
+                            : (root.kind == "hex"
+                                ? "十六进制视图（只读）"
+                                : (root.svg-preview
+                                    ? "SVG 矢量图 · 可编辑源码 / 预览"
+                                    : (root.lang-label != "" ? root.lang-label : (root.mime != "" ? root.mime : "文本")))));
+                    font-size: 10.5px * Theme.text-scale;
+                    color: Theme.txt3;
+                }
+                if root.archive-path-label != "" && (root.kind == "text" || root.kind == "hex") : Chip { label: "← 返回上一层"; clicked => { root.archive-up(); } }
+                if root.archive-path-label != "" && (root.kind == "text" || root.kind == "hex") : Text {
+                    text: root.archive-path-label;
+                    font-family: "Consolas";
+                    font-size: 10px * Theme.text-scale;
+                    color: Theme.txt2;
+                    width: 180px;
+                    overflow: elide;
+                }
+                if root.kind == "text" && root.editable : Chip { label: "编辑"; active: root.view-mode == 0; clicked => { root.view-mode-changed(0); } }
+                if root.kind == "text" : Chip { label: root.svg-preview ? "SVG 预览" : "预览"; active: root.view-mode == 1; clicked => { root.view-mode-changed(1); } }
+                if root.kind == "text" : Chip { label: "高亮"; active: root.view-mode == 2; clicked => { root.view-mode-changed(2); } }
+                if root.kind == "text" && root.json-available : Chip { label: "JSON 树"; active: root.json-tree; clicked => { root.json-toggle(); } }
+                if root.kind == "text" && root.json-tree : Chip { label: "展开全部"; clicked => { root.json-expand-all(); } }
+                if root.kind == "text" && root.json-tree : Chip { label: "折叠全部"; clicked => { root.json-collapse-all(); } }
+                if root.kind == "text" && root.json-tree : Rectangle {
+                    height: 24px;
+                    width: 170px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: jq.has-focus ? Theme.accent.with-alpha(0.7) : Theme.line.with-alpha(0.7);
+                    background: Theme.input.with-alpha(0.7);
+                    HorizontalLayout {
+                        x: 6px;
+                        width: parent.width - 12px;
+                        height: parent.height;
+                        spacing: 4px;
+                        cross-axis-alignment: center;
+                        Icon { name: "search"; size: 10px; tint: Theme.txt3; }
+                        jq := TextField {
+                            framed: false;
+                            height: 20px;
+                            font-size: 10.5;
+                            placeholder: "检索键或值…";
+                            text <=> root.json-query;
+                            edited(t) => { root.json-query-edited(t); }
+                        }
+                    }
+                }
+                if root.kind == "text" && root.json-tree && root.json-query != "" : Chip { label: "清除"; clicked => { root.json-query-edited(""); } }
+                if root.kind == "image" || root.kind == "svg" : Chip { label: "－"; clicked => { root.image-zoom-out(); } }
+                if root.kind == "image" || root.kind == "svg" : Text {
+                    text: Math.round(root.image-zoom * 100) + "%";
+                    font-family: "Consolas";
+                    font-size: 10.5px * Theme.text-scale;
+                    color: Theme.txt2;
+                    vertical-alignment: center;
+                }
+                if root.kind == "image" || root.kind == "svg" : Chip { label: "＋"; clicked => { root.image-zoom-in(); } }
+                if root.kind == "image" || root.kind == "svg" : Chip { label: root.image-one-to-one ? "1:1 开" : "1:1"; active: root.image-one-to-one; clicked => { root.image-one-to-one-toggle(); } }
+                if root.kind == "image" || root.kind == "svg" : Chip { label: "旋转"; clicked => { root.image-rotate(); } }
+                if root.kind == "image" || root.kind == "svg" : Chip {
+                    label: "背景：" + (root.image-bg == 0 ? "棋盘" : (root.image-bg == 1 ? "深色" : "浅色"));
+                    active: root.image-bg == 0;
+                    clicked => { root.image-cycle-bg(); }
+                }
+                if root.kind == "image" || root.kind == "svg" : Chip { label: "重置"; clicked => { root.image-reset(); } }
+                if root.kind == "text" && root.editable && root.can-beautify : Chip { label: "美化 " + root.lang-label; clicked => { root.beautify(); } }
+                if root.kind == "text" && root.editable && root.can-minify : Chip { label: "压缩 JSON"; clicked => { root.compress-json(); } }
+                if root.kind == "text" || root.kind == "hex" : Chip { label: root.find-open ? "关闭查找" : "查找"; clicked => { root.toggle-find(); } }
+                if root.kind == "text" || root.kind == "hex" : Chip { label: "复制全文"; clicked => { root.copy-all(); } }
+                Chip { label: "复制地址"; clicked => { root.copy-path(); } }
+                if root.kind == "text" || root.kind == "hex" : Chip { label: root.wrap-on ? "自动换行：开" : "自动换行：关"; active: root.wrap-on; clicked => { root.wrap-on = !root.wrap-on; } }
+                Rectangle { horizontal-stretch: 1; }
+                Text { text: "Ctrl+F 查找 · Ctrl+S 保存 · Esc 关闭"; font-size: 10px * Theme.text-scale; color: Theme.txt3; }
+            }
+        }
+
+        // JSON 树视图：可折叠节点、复制值/节点由右键菜单之外的按钮完成
+        if !root.loading && root.kind == "text" && root.json-tree : ScrollView {
+            x: 0;
+            y: 88px + (root.find-open ? 34px : 0px);
+            width: parent.width;
+            height: parent.height - 88px - (root.find-open ? 34px : 0px) - 52px;
+            vertical-scrollbar-policy: as-needed;
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                alignment: start;
+                width: parent.width - 8px;
+                padding-top: 6px;
+                padding-bottom: 10px;
+                spacing: 0px;
+                for row in root.json-rows : Rectangle {
+                    height: 22px;
+                    background: row-ta.has-hover ? Theme.raised.with-alpha(0.55) : transparent;
+                    row-ta := TouchArea {
+                        mouse-cursor: row.has-children ? pointer : default;
+                        clicked => { if (row.has-children) { root.json-row-toggle(row.path); } }
+                    }
+                    HorizontalLayout {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        height: parent.height;
+                        spacing: 4px;
+                        cross-axis-alignment: center;
+                        Rectangle { width: row.depth * 14px; }
+                        if row.has-children : Icon {
+                            name: row.expanded ? "chevron-down" : "chevron-right";
+                            size: 9px;
+                            tint: Theme.txt3;
+                        }
+                        if !row.has-children : Rectangle { width: 9px; }
+                        Text {
+                            text: row.key;
+                            font-family: "Consolas";
+                            font-size: 11px * Theme.text-scale;
+                            color: row.kind == 0 || row.kind == 1 ? Theme.accent : Theme.txt1;
+                        }
+                        Text {
+                            text: row.preview;
+                            font-family: "Consolas";
+                            font-size: 11px * Theme.text-scale;
+                            color: row.kind == 2 ? Theme.ok : (row.kind == 3 ? Theme.warn : Theme.txt2);
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        if row-ta.has-hover : Rectangle {
+                            height: 18px;
+                            width: 46px;
+                            border-radius: 4px;
+                            background: cv.has-hover ? Theme.raised : transparent;
+                            cv := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.json-copy-value(row.path); }
+                            }
+                            Text { text: "复制值"; font-size: 9px; color: cv.has-hover ? Theme.accent : Theme.txt3; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        if row-ta.has-hover : Rectangle {
+                            height: 18px;
+                            width: 56px;
+                            border-radius: 4px;
+                            background: cn.has-hover ? Theme.raised : transparent;
+                            cn := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.json-copy-node(row.path); }
+                            }
+                            Text { text: "复制节点"; font-size: 9px; color: cn.has-hover ? Theme.accent : Theme.txt3; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 查找条（文件内查找，显示命中计数与匹配行预览）
+        if root.find-open : Rectangle {
+            x: 0;
+            y: 88px;
+            width: parent.width;
+            height: 34px;
+            background: Theme.input.with-alpha(0.75);
+            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.line.with-alpha(0.5); }
+            HorizontalLayout {
+                x: 12px;
+                width: parent.width - 24px;
+                height: parent.height;
+                spacing: 6px;
+                cross-axis-alignment: center;
+                Icon { name: "search"; size: 12px; tint: Theme.txt3; }
+                TextField {
+                    width: 220px;
+                    height: 26px;
+                    text <=> root.find-text;
+                    placeholder: "查找内容…";
+                    font-size: 11;
+                    edited(t) => { root.find-changed(t); }
+                    accepted => { root.find-next(); }
+                }
+                Text {
+                    text: root.find-result;
+                    font-size: 10.5px * Theme.text-scale;
+                    color: Theme.txt2;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                Chip { label: "上一个"; clicked => { root.find-prev(); } }
+                Chip { label: "下一个"; clicked => { root.find-next(); } }
+                Chip { label: "关闭"; clicked => { root.toggle-find(); } }
+            }
+        }
+
+        // body: loading
+        if root.loading : VerticalLayout {
+            alignment: center;
+            cross-axis-alignment: center;
+            x: 0;
+            y: 88px + (root.find-open ? 34px : 0px);
+            width: parent.width;
+            height: parent.height - 88px - (root.find-open ? 34px : 0px) - 52px;
+            spacing: 8px;
+            Icon { name: "refresh"; size: 20px; tint: Theme.txt3; }
+            Text { text: "正在读取文件…"; font-size: 12px * Theme.text-scale; color: Theme.txt2; }
+        }
+
+        // body: image preview
+        if !root.loading && (root.kind == "image" || root.kind == "svg") : Rectangle {
+            x: 0;
+            y: 88px + (root.find-open ? 34px : 0px);
+            width: parent.width;
+            height: parent.height - 88px - (root.find-open ? 34px : 0px) - 52px;
+            background: Theme.bg.with-alpha(0.35);
+            clip: true;
+            // 图片背景：棋盘 / 深色 / 浅色
+            if root.image-bg == 1 : Rectangle { background: #1b1b1b; }
+            if root.image-bg == 2 : Rectangle { background: #e8e8e8; }
+            if root.image-bg == 0 : Rectangle {
+                Rectangle { x: 0 * (parent.width / 8); y: 0 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 1 * (parent.width / 8); y: 0 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 2 * (parent.width / 8); y: 0 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 3 * (parent.width / 8); y: 0 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 4 * (parent.width / 8); y: 0 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 5 * (parent.width / 8); y: 0 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 6 * (parent.width / 8); y: 0 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 7 * (parent.width / 8); y: 0 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 0 * (parent.width / 8); y: 1 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 1 * (parent.width / 8); y: 1 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 2 * (parent.width / 8); y: 1 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 3 * (parent.width / 8); y: 1 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 4 * (parent.width / 8); y: 1 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 5 * (parent.width / 8); y: 1 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 6 * (parent.width / 8); y: 1 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 7 * (parent.width / 8); y: 1 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 0 * (parent.width / 8); y: 2 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 1 * (parent.width / 8); y: 2 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 2 * (parent.width / 8); y: 2 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 3 * (parent.width / 8); y: 2 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 4 * (parent.width / 8); y: 2 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 5 * (parent.width / 8); y: 2 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 6 * (parent.width / 8); y: 2 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 7 * (parent.width / 8); y: 2 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 0 * (parent.width / 8); y: 3 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 1 * (parent.width / 8); y: 3 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 2 * (parent.width / 8); y: 3 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 3 * (parent.width / 8); y: 3 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 4 * (parent.width / 8); y: 3 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 5 * (parent.width / 8); y: 3 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 6 * (parent.width / 8); y: 3 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 7 * (parent.width / 8); y: 3 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 0 * (parent.width / 8); y: 4 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 1 * (parent.width / 8); y: 4 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 2 * (parent.width / 8); y: 4 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 3 * (parent.width / 8); y: 4 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 4 * (parent.width / 8); y: 4 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 5 * (parent.width / 8); y: 4 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 6 * (parent.width / 8); y: 4 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 7 * (parent.width / 8); y: 4 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 0 * (parent.width / 8); y: 5 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 1 * (parent.width / 8); y: 5 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 2 * (parent.width / 8); y: 5 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 3 * (parent.width / 8); y: 5 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 4 * (parent.width / 8); y: 5 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 5 * (parent.width / 8); y: 5 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 6 * (parent.width / 8); y: 5 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 7 * (parent.width / 8); y: 5 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 0 * (parent.width / 8); y: 6 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 1 * (parent.width / 8); y: 6 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 2 * (parent.width / 8); y: 6 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 3 * (parent.width / 8); y: 6 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 4 * (parent.width / 8); y: 6 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 5 * (parent.width / 8); y: 6 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 6 * (parent.width / 8); y: 6 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 7 * (parent.width / 8); y: 6 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 0 * (parent.width / 8); y: 7 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 1 * (parent.width / 8); y: 7 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 2 * (parent.width / 8); y: 7 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 3 * (parent.width / 8); y: 7 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 4 * (parent.width / 8); y: 7 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 5 * (parent.width / 8); y: 7 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+                Rectangle { x: 6 * (parent.width / 8); y: 7 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #6e6e6e; }
+                Rectangle { x: 7 * (parent.width / 8); y: 7 * (parent.height / 8); width: parent.width / 8; height: parent.height / 8; background: #9a9a9a; }
+            }
+            if root.has-preview-image : Image {
+                width: root.image-one-to-one && root.image-natural-w > 0
+                    ? root.image-natural-w * 1px * root.image-zoom
+                    : (parent.width - 32px) * root.image-zoom;
+                height: root.image-one-to-one && root.image-natural-h > 0
+                    ? root.image-natural-h * 1px * root.image-zoom
+                    : (parent.height - 32px) * root.image-zoom;
+                x: (parent.width - self.width) / 2 + root.image-pan-x * 1px;
+                y: (parent.height - self.height) / 2 + root.image-pan-y * 1px;
+                source: root.preview-image;
+                image-fit: contain;
+                transform-rotation: root.image-rotation * 1deg;
+            }
+            img-ta := TouchArea {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                property <length> last-x: 0px;
+                property <length> last-y: 0px;
+                property <bool> down: false;
+                pointer-event(e) => {
+                    if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                        self.down = true;
+                        self.last-x = self.mouse-x;
+                        self.last-y = self.mouse-y;
+                    }
+                    if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                        self.down = false;
+                    }
+                }
+                moved => {
+                    if (self.down) {
+                        root.image-pan-by(
+                            (self.mouse-x - self.last-x) / 1px,
+                            (self.mouse-y - self.last-y) / 1px
+                        );
+                        self.last-x = self.mouse-x;
+                        self.last-y = self.mouse-y;
+                    }
+                }
+                scroll-event(e) => {
+                    root.image-wheel(e.delta-y / 1px);
+                    return accept;
+                }
+            }
+            if !root.has-preview-image : Text {
+                x: 0;
+                y: (parent.height - self.height) / 2;
+                width: parent.width;
+                text: root.error-text != "" ? root.error-text : "图片无法解码或尺寸过大";
+                font-size: 12px * Theme.text-scale;
+                color: Theme.txt3;
+                horizontal-alignment: center;
+            }
+            if root.archive-path-label != "" : Rectangle {
+                x: 12px;
+                y: 12px;
+                height: 28px;
+                width: back-txt.width + 24px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.linehi.with-alpha(0.6);
+                background: Theme.panel.with-alpha(0.9);
+                back-ta := TouchArea { mouse-cursor: pointer; clicked => { root.archive-up(); } }
+                back-txt := Text {
+                    x: 12px;
+                    y: (parent.height - self.height) / 2;
+                    text: "← 返回上一层";
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.accent;
+                }
+            }
+        }
+
+        // body: archive browser
+        if !root.loading && root.kind == "archive" : Rectangle {
+            x: 0;
+            y: 88px + (root.find-open ? 34px : 0px);
+            width: parent.width;
+            height: parent.height - 88px - (root.find-open ? 34px : 0px) - 52px;
+            background: Theme.bg.with-alpha(0.35);
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 34px;
+                background: Theme.panel.with-alpha(0.5);
+                HorizontalLayout {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    height: parent.height;
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    if root.archive-path-label != "" : Chip { label: "← 返回上一层"; clicked => { root.archive-up(); } }
+                    Text {
+                        text: root.name + (root.archive-path-label != "" ? " / " + root.archive-path-label : "");
+                        font-size: 11px * Theme.text-scale;
+                        color: Theme.txt2;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        height: 24px;
+                        width: 190px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: aq.has-focus ? Theme.accent.with-alpha(0.7) : Theme.line.with-alpha(0.7);
+                        background: Theme.input.with-alpha(0.7);
+                        HorizontalLayout {
+                            x: 7px;
+                            width: parent.width - 14px;
+                            height: parent.height;
+                            spacing: 5px;
+                            cross-axis-alignment: center;
+                            Icon { name: "search"; size: 10px; tint: Theme.txt3; }
+                            aq := TextField {
+                                framed: false;
+                                height: 20px;
+                                font-size: 10.5;
+                                placeholder: "检索压缩包内文件…";
+                                text <=> root.archive-query;
+                                edited(t) => { root.archive-query-edited(t); }
+                            }
+                        }
+                    }
+                    Text {
+                        text: "共 " + root.archive-entries.length + " 项" + (root.archive-truncated ? "（列表已截断，仅显示前 2000 项）" : "");
+                        font-size: 10.5px * Theme.text-scale;
+                        color: root.archive-truncated ? Theme.warn : Theme.txt3;
+                    }
+                }
+            }
+            if root.archive-entries.length > 0 : ScrollView {
+                x: 0;
+                y: 34px;
+                width: parent.width;
+                height: parent.height - 34px;
+                vertical-scrollbar-policy: as-needed;
+                horizontal-scrollbar-policy: always-off;
+                VerticalLayout {
+                    alignment: start;
+                    width: parent.width - 8px;
+                    padding-top: 4px;
+                    padding-bottom: 8px;
+                    spacing: 1px;
+                    for e in root.archive-entries : Rectangle {
+                        height: 28px;
+                        border-radius: 6px;
+                        background: e-ta.has-hover ? Theme.raised.with-alpha(0.6) : transparent;
+                        e-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.archive-enter(e.path); }
+                        }
+                        HorizontalLayout {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            spacing: 8px;
+                            cross-axis-alignment: center;
+                            Icon {
+                                name: e.is-dir ? "folder" : (e.is-archive ? "folder-search" : "file");
+                                size: 13px;
+                                tint: e.is-dir ? Theme.warn.with-alpha(0.85) : (e.is-archive ? Theme.accent : Theme.txt3);
+                            }
+                            Text {
+                                text: e.name;
+                                font-size: 11px * Theme.text-scale;
+                                color: e.is-dir || e.is-archive ? Theme.txt1 : Theme.txt2;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            if e.size != "" : Text {
+                                text: e.size;
+                                font-family: "Consolas";
+                                font-size: 10.5px * Theme.text-scale;
+                                color: Theme.txt3;
+                            }
+                            if e.compressed != "" : Text {
+                                text: e.compressed;
+                                font-family: "Consolas";
+                                font-size: 10.5px * Theme.text-scale;
+                                color: Theme.txt3;
+                            }
+                            if e.ratio != "" : Text {
+                                text: e.ratio;
+                                font-family: "Consolas";
+                                font-size: 10.5px * Theme.text-scale;
+                                color: Theme.txt2;
+                                width: 46px;
+                                horizontal-alignment: right;
+                            }
+                        }
+                    }
+                }
+            }
+            if root.archive-entries.length == 0 : Text {
+                x: 0;
+                y: parent.height / 2;
+                width: parent.width;
+                text: "压缩包为空或目录下没有条目";
+                font-size: 12px * Theme.text-scale;
+                color: Theme.txt3;
+                horizontal-alignment: center;
+            }
+            if root.archive-path-label != "" && root.error-text != "" : Rectangle {
+                x: 12px;
+                y: parent.height - 48px;
+                width: parent.width - 24px;
+                height: 36px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.danger.with-alpha(0.45);
+                background: Theme.panel;
+                Text {
+                    x: 10px;
+                    y: (parent.height - self.height) / 2;
+                    width: parent.width - 20px;
+                    text: root.error-text;
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.danger;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // body: hex viewer（偏移 / 十六进制 / ASCII 分段着色）
+        if !root.loading && root.kind == "hex" : Rectangle {
+            x: 0;
+            y: 88px + (root.find-open ? 34px : 0px);
+            width: parent.width;
+            height: parent.height - 88px - (root.find-open ? 34px : 0px) - 52px;
+            background: Theme.input;
+            if root.hex-truncated : Rectangle {
+                height: 24px;
+                width: parent.width;
+                background: Theme.warn.with-alpha(0.12);
+                Text {
+                    x: 12px;
+                    y: (parent.height - self.height) / 2;
+                    text: "文件较大，当前展示前 32 KB 十六进制与 ASCII 视图。";
+                    font-size: 10.5px * Theme.text-scale;
+                    color: Theme.warn;
+                }
+            }
+            ScrollView {
+                x: 0;
+                y: root.hex-truncated ? 24px : 0px;
+                width: parent.width;
+                height: parent.height - (root.hex-truncated ? 24px : 0px);
+                vertical-scrollbar-policy: as-needed;
+                horizontal-scrollbar-policy: as-needed;
+                VerticalLayout {
+                    alignment: start;
+                    width: max(parent.width, 900px);
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 0px;
+                    for r in root.hex-rows : Rectangle {
+                        height: 19px;
+                        background: hr-ta.has-hover ? Theme.raised.with-alpha(0.5) : transparent;
+                        hr-ta := TouchArea { }
+                        HorizontalLayout {
+                            x: 12px;
+                            height: parent.height;
+                            spacing: 0px;
+                            cross-axis-alignment: center;
+                            Text { text: r.offset; font-family: "Consolas"; font-size: 11px; color: Theme.accent.with-alpha(0.8); }
+                            Text { text: "  " + r.hex; font-family: "Consolas"; font-size: 11px; color: Theme.txt1; }
+                            Text { text: r.ascii; font-family: "Consolas"; font-size: 11px; color: Theme.ok; }
+                        }
+                    }
+                }
+            }
+        }
+
+        // body: text / code viewer-editor
+        if !root.loading && root.kind == "text" : Rectangle {
+            x: 0;
+            y: 88px + (root.find-open ? 34px : 0px);
+            width: parent.width;
+            height: parent.height - 88px - (root.find-open ? 34px : 0px) - 52px;
+            background: Theme.bg.with-alpha(0.35);
+
+            if !root.json-tree && root.view-mode == 1 && root.svg-preview : Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                background: Theme.bg.with-alpha(0.35);
+                clip: true;
+                if root.has-preview-image : Image {
+                    width: root.image-one-to-one && root.image-natural-w > 0
+                        ? root.image-natural-w * 1px * root.image-zoom
+                        : (parent.width - 32px) * root.image-zoom;
+                    height: root.image-one-to-one && root.image-natural-h > 0
+                        ? root.image-natural-h * 1px * root.image-zoom
+                        : (parent.height - 32px) * root.image-zoom;
+                    x: (parent.width - self.width) / 2 + root.image-pan-x * 1px;
+                    y: (parent.height - self.height) / 2 + root.image-pan-y * 1px;
+                    source: root.preview-image;
+                    image-fit: contain;
+                    transform-rotation: root.image-rotation * 1deg;
+                }
+                if !root.has-preview-image : Text {
+                    x: 0;
+                    y: (parent.height - self.height) / 2;
+                    width: parent.width;
+                    text: "SVG 无法渲染预览，可切换到编辑/高亮查看源码";
+                    font-size: 12px * Theme.text-scale;
+                    color: Theme.warn;
+                    horizontal-alignment: center;
+                }
+                if root.archive-path-label != "" : Chip { x: 12px; y: 12px; label: "← 返回上一层"; clicked => { root.archive-up(); } }
+            }
+
+            if !root.json-tree && root.view-mode == 1 && root.csv-preview && !root.svg-preview : Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                background: transparent;
+                if root.csv-truncated-label != "" : Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: 28px;
+                    background: Theme.warn.with-alpha(0.12);
+                    Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.warn.with-alpha(0.35); }
+                    HorizontalLayout {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        spacing: 8px;
+                        cross-axis-alignment: center;
+                        Icon { name: "alert-triangle"; size: 12px; tint: Theme.warn; }
+                        Text {
+                            text: root.csv-truncated-label;
+                            font-size: 10.5px * Theme.text-scale;
+                            color: Theme.warn;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        Chip {
+                            label: root.editable ? "查看全文（编辑）" : "查看全文（高亮）";
+                            clicked => { root.view-mode-changed(root.editable ? 0 : 2); }
+                        }
+                    }
+                }
+            }
+            if !root.json-tree && root.view-mode == 1 && root.csv-preview && !root.svg-preview : ScrollView {
+                x: 0;
+                y: root.csv-truncated-label != "" ? 28px : 0px;
+                width: parent.width;
+                height: parent.height - (root.csv-truncated-label != "" ? 28px : 0px);
+                vertical-scrollbar-policy: as-needed;
+                horizontal-scrollbar-policy: as-needed;
+                Rectangle {
+                    width: max(root.csv-width, parent.width);
+                    height: root.csv-height;
+                    for c in root.csv-cells : Rectangle {
+                        x: c.x;
+                        y: c.y;
+                        width: c.w;
+                        height: c.h;
+                        background: c.header
+                            ? Theme.raised.with-alpha(0.9)
+                            : (c.zebra ? Theme.bg.with-alpha(0.55) : transparent);
+                        border-width: 1px;
+                        border-color: Theme.line.with-alpha(0.55);
+                        Text {
+                            x: 7px;
+                            width: parent.width - 14px;
+                            height: parent.height;
+                            text: c.text;
+                            font-family: "Consolas";
+                            font-size: 11px * Theme.text-scale;
+                            font-weight: c.header ? 700 : 400;
+                            color: c.header ? Theme.txt1 : Theme.txt2;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+
+            if !root.json-tree && root.view-mode == 1 && !root.csv-preview && !root.svg-preview : ScrollView {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                vertical-scrollbar-policy: as-needed;
+                horizontal-scrollbar-policy: always-off;
+                if root.markdown-preview && root.md-rows.length > 0 : VerticalLayout {
+                    width: parent.width;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 10px;
+                    padding-bottom: 14px;
+                    spacing: 2px;
+                    for r in root.md-rows : Rectangle {
+                        width: parent.width;
+                        height: r.kind == 9 ? 8px : (r.kind == 8 ? 12px : md-line.preferred-height);
+                        background: transparent;
+                        md-line := HorizontalLayout {
+                            width: parent.width;
+                            alignment: start;
+                            spacing: 0px;
+                            if r.kind == 8 : Text {
+                                width: parent.width;
+                                text: "────────────────────────────────────────";
+                                font-size: 12px * Theme.text-scale;
+                                color: Theme.line;
+                            }
+                            if r.kind != 8 && r.kind >= 4 && r.kind <= 5 : Text {
+                                text: r.kind == 4 ? "  • " : "  ";
+                                font-size: 12px * Theme.text-scale;
+                                color: Theme.txt1;
+                            }
+                            if r.kind != 8 && r.spans.length > 1 : HorizontalLayout {
+                                alignment: start;
+                                spacing: 0px;
+                                for s in r.spans : Text {
+                                    text: s.text;
+                                    font-size: (r.kind == 1 ? 17px : (r.kind == 2 ? 15px : (r.kind == 3 ? 13px : 12px))) * Theme.text-scale;
+                                    font-family: s.kind == 1 ? "Consolas" : Theme.ui-font-family;
+                                    font-weight: (s.kind == 2 || (r.kind >= 1 && r.kind <= 3)) ? 700 : 400;
+                                    color: s.kind == 1 || s.kind == 4
+                                        ? Theme.accent
+                                        : (s.kind == 3 ? Theme.txt2 : (r.kind >= 1 && r.kind <= 3 ? Theme.accent : (r.kind == 6 ? Theme.ok : Theme.txt1)));
+                                    wrap: word-wrap;
+                                }
+                            }
+                            if r.kind != 8 && r.spans.length <= 1 : Text {
+                                text: r.text;
+                                font-size: (r.kind == 1 ? 17px : (r.kind == 2 ? 15px : (r.kind == 3 ? 13px : 12px))) * Theme.text-scale;
+                                font-weight: r.kind >= 1 && r.kind <= 3 ? 700 : 400;
+                                font-family: r.kind == 6 ? "Consolas" : Theme.ui-font-family;
+                                color: r.kind >= 1 && r.kind <= 3
+                                    ? Theme.accent
+                                    : (r.kind == 6 ? Theme.ok : (r.kind == 7 ? Theme.txt2 : Theme.txt1));
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+                if !(root.markdown-preview && root.md-rows.length > 0) : Text {
+                    x: 16px;
+                    y: 12px;
+                    width: parent.width - 32px;
+                    text: root.render-content;
+                    font-family: "Consolas";
+                    font-size: 12px;
+                    line-height-factor: 1.6;
+                    color: Theme.txt1;
+                    wrap: root.wrap-on ? word-wrap : no-wrap;
+                }
+            }
+
+            if root.kind == "text" && !root.json-tree && root.view-mode == 2 : ScrollView {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                vertical-scrollbar-policy: as-needed;
+                horizontal-scrollbar-policy: always-off;
+                VerticalLayout {
+                    alignment: start;
+                    width: parent.width;
+                    padding-top: 8px;
+                    padding-bottom: 12px;
+                    spacing: 0px;
+                    for line in root.highlight-lines : HorizontalLayout {
+                        width: parent.width;
+                        height: 20px;
+                        spacing: 0px;
+                        alignment: start;
+                        cross-axis-alignment: center;
+                        Text {
+                            width: 44px;
+                            text: line.number;
+                            font-family: "Consolas";
+                            font-size: 11px;
+                            color: Theme.txt3;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { width: 12px; height: 1px; background: transparent; }
+                        if line.t0 != "" : Text { text: line.t0; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k0); vertical-alignment: center; }
+                        if line.t1 != "" : Text { text: line.t1; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k1); vertical-alignment: center; }
+                        if line.t2 != "" : Text { text: line.t2; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k2); vertical-alignment: center; }
+                        if line.t3 != "" : Text { text: line.t3; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k3); vertical-alignment: center; }
+                        if line.t4 != "" : Text { text: line.t4; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k4); vertical-alignment: center; }
+                        if line.t5 != "" : Text { text: line.t5; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k5); vertical-alignment: center; }
+                        if line.t6 != "" : Text { text: line.t6; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k6); vertical-alignment: center; }
+                        if line.t7 != "" : Text { text: line.t7; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k7); vertical-alignment: center; }
+                    }
+                }
+            }
+
+            if !root.json-tree && root.view-mode == 0 : ScrollView {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                vertical-scrollbar-policy: as-needed;
+                horizontal-scrollbar-policy: always-off;
+
+                // 固定行号列 + 全宽 TextInput（显式几何，不再依赖
+                // horizontal-stretch 推导输入框宽度；确保点击行尾/正文空白
+                // 都能命中输入框，插入光标位置与行号列一致）。
+                Rectangle {
+                    width: parent.width;
+                    // At least the full viewport height so Flickable keeps content
+                    // top-aligned and the whole body area is clickable.
+                    height: Math.max(parent.height, root.line-count * 20px + 30px);
+                    background: transparent;
+
+                    Text {
+                        x: 8px;
+                        y: 10px;
+                        width: 30px;
+                        height: parent.height - 20px;
+                        text: root.gutter;
+                        font-family: "Consolas";
+                        font-size: 12px;
+                        line-height-factor: 1.6;
+                        color: Theme.txt3;
+                        horizontal-alignment: right;
+                        vertical-alignment: top;
+                    }
+                    TextInput {
+                        x: 48px;
+                        y: 10px;
+                        width: parent.width - 56px;
+                        height: parent.height - 20px;
+                        text <=> root.content;
+                        single-line: false;
+                        wrap: root.wrap-on ? word-wrap : no-wrap;
+                        font-family: "Consolas";
+                        font-size: 12px;
+                        line-height-factor: 1.6;
+                        color: Theme.txt1;
+                        vertical-alignment: top;
+                        input-type: InputType.text;
+                        selection-background-color: Theme.accent.with-alpha(0.3);
+                        read-only: root.readonly;
+                        edited => { root.edited(self.text); }
+                    }
+                }
+            }
+
+            if root.error-text != "" : Rectangle {
+                x: 12px;
+                y: parent.height - 46px;
+                width: parent.width - 24px;
+                height: 38px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.danger.with-alpha(0.45);
+                background: Theme.panel;
+                Text {
+                    x: 10px;
+                    y: (parent.height - self.height) / 2;
+                    width: parent.width - 20px;
+                    text: root.error-text;
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.danger;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // footer
+        Rectangle {
+            x: 0;
+            y: parent.height - 52px;
+            width: parent.width;
+            height: 52px;
+            background: Theme.panel.with-alpha(0.9);
+            Rectangle { y: 0; height: 1px; width: 100%; background: Theme.line.with-alpha(0.7); }
+
+            HorizontalLayout {
+                x: 16px;
+                width: parent.width - 32px;
+                height: parent.height;
+                spacing: 8px;
+                cross-axis-alignment: center;
+
+                Text {
+                    text: root.loading
+                        ? "正在读取…"
+                        : (root.kind == "svg"
+                            ? "SVG 矢量图预览（只读）"
+                            : (root.kind == "image"
+                            ? "图片预览（只读）"
+                            : (root.kind == "archive"
+                                ? "压缩包浏览（只读；点击目录/文件进入，嵌套内容同样只读）"
+                                : (root.kind == "hex"
+                                    ? "十六进制视图（只读）"
+                                    : (root.editable
+                                        ? (root.dirty ? "有未保存的修改" : "UTF-8 文本 · 等宽编辑")
+                                        : "只读（压缩包内条目或不可编辑")))));
+                    font-size: 11px * Theme.text-scale;
+                    color: root.dirty && !root.readonly ? Theme.warn : Theme.txt3;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                DialogButton { label: "取消"; clicked => { root.close(); } }
+                Rectangle {
+                    height: 32px;
+                    width: save-txt.width + 28px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: transparent;
+                    background: (root.loading || root.binary || root.saving || root.readonly)
+                        ? Theme.accent.with-alpha(0.35)
+                        : (fe-save-ta.has-hover ? Theme.accent-bright : Theme.accent);
+                    fe-save-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if (!root.loading && !root.binary && !root.saving && !root.readonly) {
+                                root.save();
+                            }
+                        }
+                    }
+                    save-txt := Text {
+                        x: 14px;
+                        y: (parent.height - self.height) / 2;
+                        text: root.save-label;
+                        font-size: 12px * Theme.text-scale;
+                        font-weight: 600;
+                        color: Theme.on-accent;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── 首次启动强制设置主口令（凭证保险库门禁，不可关闭 / 不可跳过） ──────────
+export component VaultSetupDialog inherits Rectangle {
+    in-out property <string> pass: "";
+    in-out property <string> confirm: "";
+    in-out property <bool> ack: false;
+    in property <bool> busy: false;
+    in property <string> error-text: "";
+    callback submit();
+
+    // 入场动画：对应原版 animate-jsh-pop（遮罩淡入 + 面板 8px 上滑）
+    property <bool> revealed: false;
+    // 主按钮禁用条件：对应原版 disabled={busy || pass.length < 8 || pass !== confirm || !ack}
+    // （Slint 字符串不能直接取长度，长度/一致性校验由 Rust 回调给出可见错误）
+    property <bool> can-submit: !root.busy && root.pass != "" && root.pass == root.confirm && root.ack;
+
+    init => {
+        root.revealed = true;
+        pass-input.focus-input();
+    }
+
+    background: Theme.scrim;
+    backdrop-blur: Theme.blur-scrim;
+    opacity: root.revealed ? 1.0 : 0.0;
+    animate opacity { duration: 160ms; easing: ease-out; }
+
+    // 强制门禁：遮罩吞掉所有点击，不提供关闭/跳过入口。
+    TouchArea { }
+
+    Rectangle {
+        width: root.width - 24px > 480px ? 480px : root.width - 24px;
+        height: vbody.height + 40px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (root.revealed ? 0px : 8px);
+        animate y { duration: 200ms; easing: ease-out; }
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: Theme.linehi.with-alpha(0.6);
+        // 液态玻璃弹窗：半透明面板 + 毛玻璃 + 顶部高光 + 深度投影
+        background: Theme.panel.with-alpha(0.95);
+        backdrop-blur: Theme.blur-panel;
+        inner-shadow-color: Theme.glass-highlight;
+        inner-shadow-offset-y: 1px;
+        inner-shadow-blur: 0px;
+        inner-shadow-spread: 0px;
+        drop-shadow-blur: 54px;
+        drop-shadow-color: Theme.dialog-shadow;
+        drop-shadow-offset-y: 18px;
+        drop-shadow-spread: -6px;
+
+        TouchArea { }
+
+        vbody := VerticalLayout {
+            alignment: start;
+            x: 20px;
+            y: 20px;
+            width: parent.width - 40px;
+            height: vbody.preferred-height;
+            spacing: 12px;
+
+            // 头部：thinking 吉祥物 56px + 标题说明
+            HorizontalLayout {
+                alignment: start;
+                spacing: 12px;
+                cross-axis-alignment: center;
+                Mascot {
+                    state: "thinking";
+                    size: 56px;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: "首次使用 · 设置主口令";
+                        font-size: 15px * Theme.text-scale;
+                        font-weight: 700;
+                        color: Theme.txt1;
+                    }
+                    Text {
+                        text: "先设置口令，之后保存的凭证都用它加密";
+                        font-size: 10.5px * Theme.text-scale;
+                        color: Theme.txt3;
+                    }
+                }
+            }
+
+            // 危险提示框（对应原版 border-danger/50 bg-danger/10 p-3 rounded-lg）
+            Rectangle {
+                width: parent.width;
+                height: danger-body.height + 20px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.danger.with-alpha(0.5);
+                background: Theme.danger.with-alpha(0.1);
+                danger-body := VerticalLayout {
+                    alignment: start;
+                    x: 10px;
+                    y: 10px;
+                    width: parent.width - 20px;
+                    height: danger-body.preferred-height;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        cross-axis-alignment: center;
+                        Icon { name: "alert-triangle"; size: 16px; tint: Theme.danger; }
+                        Text {
+                            text: "重要：主口令丢失后无法恢复";
+                            font-size: 12px * Theme.text-scale;
+                            font-weight: 700;
+                            color: Theme.danger;
+                        }
+                    }
+                    Text {
+                        text: "所有连接密码、私钥和 NT hash 都会用你设置的主口令加密后保存在本地数据库。程序不保存主口令，也没有任何后门或重置入口——一旦忘记，已保存的凭证将永久无法解密，只能删除保险库并重新录入全部连接。";
+                        font-size: 10.5px * Theme.text-scale;
+                        color: Theme.txt2;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // 主口令输入
+            VerticalLayout {
+                alignment: start;
+                spacing: 4px;
+                Text {
+                    text: "主口令（至少 8 个字符）";
+                    font-size: 10.5px * Theme.text-scale;
+                    font-weight: 600;
+                    color: Theme.txt2;
+                }
+                pass-input := FormInput {
+                    value <=> root.pass;
+                    placeholder: "请设置一个长且独特的口令";
+                    password: true;
+                    font-size: 12;
+                    accepted => { root.submit(); }
+                }
+            }
+
+            // 再次输入主口令
+            VerticalLayout {
+                alignment: start;
+                spacing: 4px;
+                Text {
+                    text: "再次输入主口令";
+                    font-size: 10.5px * Theme.text-scale;
+                    font-weight: 600;
+                    color: Theme.txt2;
+                }
+                FormInput {
+                    value <=> root.confirm;
+                    placeholder: "重复输入以确认";
+                    password: true;
+                    font-size: 12;
+                    accepted => { root.submit(); }
+                }
+            }
+
+            // 风险确认勾选（整行可点击）
+            ack-row := Rectangle {
+                width: parent.width;
+                height: ack-line.height;
+                background: transparent;
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.ack = !root.ack; }
+                }
+                ack-line := HorizontalLayout {
+                    alignment: start;
+                    width: parent.width;
+                    height: ack-line.preferred-height;
+                    spacing: 8px;
+                    cross-axis-alignment: start;
+                    VerticalLayout {
+                        padding-top: 2px;
+                        Rectangle {
+                            width: 15px;
+                            height: 15px;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: root.ack ? Theme.accent : Theme.line.with-alpha(0.9);
+                            background: root.ack ? Theme.accent : Theme.input;
+                            if root.ack : Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: "check";
+                                size: 11px;
+                                stroke-w: 1.9px;
+                                tint: Theme.on-accent;
+                            }
+                        }
+                    }
+                    Text {
+                        text: "我已了解：主口令丢失后无法找回或重置，已保存的凭证将永久无法解密，我会将其妥善保存在安全的地方。";
+                        font-size: 10.5px * Theme.text-scale;
+                        color: Theme.txt2;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+
+            // 校验失败提示（同时会弹 Toast；弹窗内保留可见错误）
+            if root.error-text != "" : Text {
+                text: root.error-text;
+                font-size: 11px * Theme.text-scale;
+                color: Theme.danger;
+                wrap: word-wrap;
+            }
+
+            // 全宽提交按钮：强调色柔光 + 顶部高光；无效输入时半透明禁用
+            Rectangle {
+                width: parent.width;
+                height: 36px;
+                border-radius: 8px;
+                background: submit-ta.has-hover && root.can-submit ? Theme.accent-bright : Theme.accent;
+                opacity: root.can-submit ? 1.0 : 0.5;
+                drop-shadow-blur: 14px;
+                drop-shadow-color: Theme.accent-glow;
+                drop-shadow-offset-y: 4px;
+                drop-shadow-spread: -4px;
+                inner-shadow-color: #ffffff38;
+                inner-shadow-offset-y: 1px;
+                inner-shadow-blur: 0px;
+                inner-shadow-spread: 0px;
+
+                submit-ta := TouchArea {
+                    mouse-cursor: root.can-submit ? pointer : default;
+                    clicked => {
+                        if (root.can-submit) { root.submit(); }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    cross-axis-alignment: center;
+                    width: parent.width;
+                    height: parent.height;
+                    spacing: 8px;
+                    Icon { name: "shield-check"; size: 16px; tint: Theme.on-accent; }
+                    Text {
+                        text: root.busy ? "正在初始化…" : "设置主口令并启用";
+                        font-size: 12px * Theme.text-scale;
+                        font-weight: 700;
+                        color: Theme.on-accent;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Text {
+                width: parent.width;
+                text: "加密方案：Argon2id 派生密钥 + AES-256-GCM，密钥仅存于内存，锁定即清零";
+                font-size: 10.5px * Theme.text-scale;
+                color: Theme.txt3;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

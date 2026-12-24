@@ -843,6 +843,7 @@ fn main() {
             commands::delete_profile,
             commands::duplicate_profile,
             commands::export_profiles,
+            commands::export_legacy_ui_preferences,
             commands::import_profiles,
             commands::save_workspace,
             commands::list_workspaces,

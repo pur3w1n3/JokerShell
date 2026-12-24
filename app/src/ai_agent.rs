@@ -584,7 +584,11 @@ impl AgentToolHost for BuiltinAgentHost {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| DomainError::user("缺少 path 参数"))?;
                 let sid = self.resolve_target_sid(&value)?;
-                if let Some(sftp) = sid.and_then(|s| self.runtime.sftp_of(s)) {
+                let remote_sftp = match sid {
+                    Some(s) => self.runtime.ensure_sftp(s).await,
+                    None => None,
+                };
+                if let Some(sftp) = remote_sftp {
                     let entries = sftp.readdir(path).await?;
                     let items: Vec<serde_json::Value> = entries
                         .into_iter()
@@ -623,7 +627,11 @@ impl AgentToolHost for BuiltinAgentHost {
                     .ok_or_else(|| DomainError::user("缺少 path 参数"))?;
                 let sid = self.resolve_target_sid(&value)?;
                 let limit = 64 * 1024;
-                let bytes = if let Some(sftp) = sid.and_then(|s| self.runtime.sftp_of(s)) {
+                let remote_sftp = match sid {
+                    Some(s) => self.runtime.ensure_sftp(s).await,
+                    None => None,
+                };
+                let bytes = if let Some(sftp) = remote_sftp {
                     sftp.read(path, 0, limit + 1).await?
                 } else {
                     let p = std::path::Path::new(path);

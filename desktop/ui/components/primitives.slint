@@ -1,0 +1,228 @@
+import { Theme } from "../theme.slint";
+import { Icon } from "icon.slint";
+
+/// Small toggle chip used in settings (presets, prompt styles, client tabs...).
+export component Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <bool> mono: false;
+    in property <length> chip-h: 26px;
+    callback clicked();
+
+    height: chip-h;
+    width: chip-text.width + 18px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: active ? Theme.accent : Theme.line.with-alpha(0.7);
+    background: active ? Theme.accent-dim : (ta.has-hover ? Theme.raised : Theme.panel.with-alpha(0.6));
+    opacity: root.enabled ? 1.0 : 0.5;
+
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+    chip-text := Text {
+        x: 9px;
+        y: (parent.height - self.height) / 2;
+        text: root.label;
+        font-family: root.mono ? "Consolas" : Theme.ui-font-family;
+        font-size: 11px * Theme.text-scale;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? Theme.accent : Theme.txt2;
+    }
+}
+
+/// Checkbox row (settings placeholder pages; optionally clickable).
+export component CheckRow inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked: true;
+    callback clicked();
+
+    height: 22px;
+    horizontal-stretch: 0;
+    min-width: row.preferred-width;
+    preferred-width: row.preferred-width;
+    background: transparent;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    row := HorizontalLayout {
+        alignment: start;
+        x: 0;
+        y: 0;
+        height: parent.height;
+        spacing: 8px;
+        cross-axis-alignment: center;
+
+        Rectangle {
+            width: 15px;
+            height: 15px;
+            border-radius: 4px;
+            background: root.checked ? Theme.accent : Theme.input;
+            border-width: 1px;
+            border-color: root.checked ? Theme.accent : Theme.line.with-alpha(0.9);
+
+            if root.checked : Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                name: "check";
+                size: 11px;
+                stroke-w: 1.9px;
+                tint: Theme.on-accent;
+            }
+        }
+        Text {
+            text: root.label;
+            font-size: 11px * Theme.text-scale;
+            color: Theme.txt2;
+            vertical-alignment: center;
+        }
+    }
+}
+
+/// Text input with placeholder support on top of the raw Slint `TextInput`
+/// element (which has no placeholder / cursor-color properties in 1.19).
+export component TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> mono: false;
+    in property <float> font-size: 12;
+    /// Framed inputs draw their own border/background; bare inputs live inside a
+    /// pre-styled container (search bars etc.).
+    in property <bool> framed: true;
+    /// Mask characters (Slint `InputType.password`).
+    in property <bool> password: false;
+    in property <bool> enabled: true;
+    in property <length> inner-pad: framed ? 10px : 0px;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback accepted();
+    callback focus-changed(bool);
+    changed has-focus => { root.focus-changed(root.has-focus); }
+
+    /// 供父组件在打开弹窗时显式把键盘焦点交给内部输入框（避开内建 focus() 名称）。
+    public function focus-input() { input.focus(); }
+
+    height: 32px;
+    border-radius: 8px;
+    border-width: framed ? 1px : 0px;
+    border-color: input.has-focus ? Theme.accent.with-alpha(0.6) : Theme.line.with-alpha(0.8);
+    background: framed ? Theme.input.with-alpha(0.8) : transparent;
+    opacity: root.enabled ? 1.0 : 0.55;
+
+    if root.text == "" : Text {
+        x: root.inner-pad;
+        y: 0;
+        width: parent.width - 2 * root.inner-pad;
+        height: parent.height;
+        text: root.placeholder;
+        font-family: root.mono ? "Consolas" : Theme.ui-font-family;
+        font-size: root.font-size * Theme.text-scale * 1px;
+        color: Theme.txt3;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    input := TextInput {
+        x: root.inner-pad;
+        y: 0;
+        width: parent.width - 2 * root.inner-pad;
+        height: parent.height;
+        text <=> root.text;
+        font-family: root.mono ? "Consolas" : Theme.ui-font-family;
+        font-size: root.font-size * Theme.text-scale * 1px;
+        color: Theme.txt1;
+        vertical-alignment: center;
+        single-line: true;
+        enabled: root.enabled;
+        input-type: root.password ? InputType.password : InputType.text;
+        selection-background-color: Theme.accent.with-alpha(0.3);
+        edited => { root.edited(root.text); }
+        accepted => { root.accepted(); }
+    }
+}
+
+/// Multi-line text input (system prompt, multi-line AI prompt).
+export component TextArea inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> mono: false;
+    in property <bool> enabled: true;
+    in property <float> font-size: 11.5;
+    in property <length> inner-pad: 9px;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback focus-changed(bool);
+    changed has-focus => { root.focus-changed(root.has-focus); }
+
+    height: 64px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent.with-alpha(0.6) : Theme.line.with-alpha(0.8);
+    background: Theme.input.with-alpha(0.8);
+    opacity: root.enabled ? 1.0 : 0.55;
+
+    if root.text == "" : Text {
+        x: root.inner-pad;
+        y: root.inner-pad;
+        width: parent.width - 2 * root.inner-pad;
+        height: parent.height - 2 * root.inner-pad;
+        text: root.placeholder;
+        font-family: root.mono ? "Consolas" : Theme.ui-font-family;
+        font-size: root.font-size * Theme.text-scale * 1px;
+        color: Theme.txt3;
+        wrap: word-wrap;
+    }
+
+    input := TextInput {
+        x: root.inner-pad;
+        y: root.inner-pad;
+        width: parent.width - 2 * root.inner-pad;
+        height: parent.height - 2 * root.inner-pad;
+        text <=> root.text;
+        font-family: root.mono ? "Consolas" : Theme.ui-font-family;
+        font-size: root.font-size * Theme.text-scale * 1px;
+        color: Theme.txt1;
+        selection-background-color: Theme.accent.with-alpha(0.3);
+        single-line: false;
+        wrap: word-wrap;
+        enabled: root.enabled;
+        edited => { root.edited(root.text); }
+    }
+}
+
+/// Fake input/select box used by placeholder settings pages.
+export component FakeInput inherits Rectangle {
+    in property <string> text;
+    in property <string> trailing-icon: "";
+    in property <bool> mono: false;
+    in property <bool> dim: false;
+
+    height: 30px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: Theme.line.with-alpha(0.8);
+    background: Theme.input.with-alpha(0.8);
+
+    Text {
+        x: 10px;
+        y: (parent.height - self.height) / 2;
+        width: parent.width - 36px;
+        text: root.text;
+        font-family: root.mono ? "Consolas" : Theme.ui-font-family;
+        font-size: 12px * Theme.text-scale;
+        color: root.dim ? Theme.txt3 : Theme.txt1;
+        overflow: elide;
+    }
+    if root.trailing-icon != "" : Icon {
+        x: parent.width - self.width - 10px;
+        y: (parent.height - self.height) / 2;
+        name: root.trailing-icon;
+        size: 13px;
+        tint: Theme.txt3;
+    }
+}

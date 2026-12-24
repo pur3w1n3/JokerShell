@@ -1,0 +1,136 @@
+import { Theme } from "../theme.slint";
+import { LogoMark, Icon } from "icon.slint";
+
+component WinButton inherits Rectangle {
+    in property <string> icon-name;
+    in property <bool> danger: false;
+    callback clicked();
+
+    height: 36px;
+    width: 46px;
+    background: ta.pressed && root.danger
+        ? Theme.danger
+        : (ta.has-hover ? (root.danger ? Theme.danger : Theme.raised) : transparent);
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: root.icon-name;
+        size: 15px;
+        stroke-w: 1.35px;
+        tint: ta.has-hover && root.danger ? #ffffff : Theme.txt2;
+    }
+}
+
+/// Custom 36px title bar replacing the native decorations (window uses `no-frame`).
+/// Dragging is handled natively by `WindowMoveArea` (winit `drag_window`).
+export component TitleBar inherits Rectangle {
+    in property <bool> maximized: false;
+    callback minimize();
+    callback maximize();
+    callback close();
+
+    height: 36px;
+    // 半透明标题栏 + 4px 毛玻璃（原版 bg-panel/95 backdrop-blur-sm）
+    background: Theme.panel.with-alpha(0.95);
+    backdrop-blur: Theme.blur-sm;
+
+    // bottom hairline
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        width: 100%;
+        background: Theme.line.with-alpha(0.7);
+    }
+
+    // Native window drag area covering everything except the three buttons.
+    WindowMoveArea {
+        x: 0;
+        y: 0;
+        width: parent.width - 138px;
+        height: parent.height;
+    }
+
+    // Brand block (non-interactive so drags fall through to WindowMoveArea).
+    Rectangle {
+        x: 10px;
+        y: 0;
+        height: parent.height;
+        width: 200px;
+        background: transparent;
+
+        brand-row := HorizontalLayout {
+            alignment: start;
+            width: 200px;
+            spacing: 8px;
+            cross-axis-alignment: center;
+
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 6px;
+                background: Theme.accent.with-alpha(0.12);
+                border-width: 1px;
+                border-color: Theme.accent.with-alpha(0.25);
+
+                LogoMark {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 14px;
+                    height: 14px;
+                    tint: Theme.accent;
+                }
+            }
+
+            Text {
+                text: "JokerShell";
+                color: Theme.txt1;
+                font-size: 12px * Theme.text-scale;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: 1px;
+                height: 12px;
+                background: Theme.line.with-alpha(0.8);
+            }
+
+            Text {
+                text: "远程连接工作台";
+                color: Theme.txt3;
+                font-size: 11px * Theme.text-scale;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // Window buttons are deliberately outside the drag area.
+    HorizontalLayout {
+        alignment: start;
+        x: parent.width - 138px;
+        y: 0;
+        width: 138px;
+        height: parent.height;
+        spacing: 0px;
+
+        WinButton {
+            icon-name: "minus";
+            clicked => { root.minimize(); }
+        }
+        WinButton {
+            icon-name: root.maximized ? "restore" : "square";
+            clicked => { root.maximize(); }
+        }
+        WinButton {
+            icon-name: "close";
+            danger: true;
+            clicked => { root.close(); }
+        }
+    }
+}

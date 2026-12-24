@@ -1082,7 +1082,7 @@ pub async fn run(state: AppState, data_dir: PathBuf) -> i32 {
         if tab_kind(&runtime, sid) != Some(TabKind::Terminal) {
             return Err(format!("LOCAL 标签类型异常: {:?}", tab_kind(&runtime, sid)));
         }
-        if runtime.sftp_of(sid).is_some() {
+        if runtime.ensure_sftp(sid).await.is_some() {
             return Err("LOCAL 会话不应有 SFTP 后端".to_string());
         }
         let echo_marker = marker("LOCAL");
@@ -1121,7 +1121,7 @@ pub async fn run(state: AppState, data_dir: PathBuf) -> i32 {
         if tab_kind(&runtime, sid) != Some(TabKind::Terminal) {
             return Err(format!("SSH 标签类型异常: {:?}", tab_kind(&runtime, sid)));
         }
-        if runtime.sftp_of(sid).is_none() {
+        if runtime.ensure_sftp(sid).await.is_none() {
             return Err("SSH 会话缺少 SFTP 后端（文件面板不可用）".to_string());
         }
         drain(&mut rx);
@@ -1300,7 +1300,7 @@ pub async fn run(state: AppState, data_dir: PathBuf) -> i32 {
                 tab_kind(&runtime, sid)
             ));
         }
-        if runtime.sftp_of(sid).is_some() {
+        if runtime.ensure_sftp(sid).await.is_some() {
             return Err("Telnet 会话不应有 SFTP 后端".to_string());
         }
         drain(&mut rx);
@@ -1318,7 +1318,7 @@ pub async fn run(state: AppState, data_dir: PathBuf) -> i32 {
         if tab_kind(&runtime, sid) != Some(TabKind::VncView) {
             return Err(format!("VNC 标签类型异常: {:?}", tab_kind(&runtime, sid)));
         }
-        if runtime.sftp_of(sid).is_some() {
+        if runtime.ensure_sftp(sid).await.is_some() {
             return Err("VNC 会话不应有 SFTP 后端（文件面板应隐藏）".to_string());
         }
         let ev = expect_event(&mut rx, Duration::from_secs(30), |e| {
@@ -1481,7 +1481,8 @@ pub async fn run(state: AppState, data_dir: PathBuf) -> i32 {
     let r = async {
         let sid = main_sid.ok_or_else(|| "主 SSH 会话未建立".to_string())?;
         let fs = runtime
-            .sftp_of(sid)
+            .ensure_sftp(sid)
+            .await
             .ok_or_else(|| "SSH 会话缺少 SFTP".to_string())?;
         let _ = fs.remove(&st_base).await; // 清理历史残留（安全路径）
         drain(&mut rx);
@@ -1597,7 +1598,8 @@ pub async fn run(state: AppState, data_dir: PathBuf) -> i32 {
     let r = async {
         let sid = main_sid.ok_or_else(|| "主 SSH 会话未建立".to_string())?;
         let fs = runtime
-            .sftp_of(sid)
+            .ensure_sftp(sid)
+            .await
             .ok_or_else(|| "SSH 会话缺少 SFTP".to_string())?;
         let _ = fs.mkdir(&st_base).await;
         let local_dir = data_dir.join("transfer");
@@ -1688,7 +1690,8 @@ pub async fn run(state: AppState, data_dir: PathBuf) -> i32 {
     let r = async {
         let sid = main_sid.ok_or_else(|| "主 SSH 会话未建立".to_string())?;
         let fs = runtime
-            .sftp_of(sid)
+            .ensure_sftp(sid)
+            .await
             .ok_or_else(|| "SSH 会话缺少 SFTP".to_string())?;
         let src = format!("{st_base}/arc_src");
         let _ = fs.remove(&src).await;
@@ -2510,7 +2513,8 @@ pub async fn run(state: AppState, data_dir: PathBuf) -> i32 {
             return Err(format!("sudo 提权失败: {error}"));
         }
         let fs = runtime
-            .sftp_of(sid)
+            .ensure_sftp(sid)
+            .await
             .ok_or_else(|| "提权后 SFTP 句柄缺失".to_string())?;
         let entries = fs
             .readdir("/root")
@@ -3025,7 +3029,7 @@ pub async fn run(state: AppState, data_dir: PathBuf) -> i32 {
     let r = async {
         let sid = main_sid.ok_or_else(|| "主 SSH 会话未建立".to_string())?;
         close_session(&bus, &mut rx, &runtime, sid).await?;
-        if runtime.sftp_of(sid).is_some() {
+        if runtime.ensure_sftp(sid).await.is_some() {
             return Err("关闭后 SFTP 句柄仍存在".to_string());
         }
         if runtime
