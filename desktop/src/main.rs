@@ -299,6 +299,10 @@ fn run() -> Result<i32, String> {
         print_help();
         return Ok(cli_contract::EXIT_OK);
     }
+    if args.version {
+        println!("JokerShell {}", env!("CARGO_PKG_VERSION"));
+        return Ok(cli_contract::EXIT_OK);
+    }
     if args.list_views {
         for v in VIEWS {
             println!("{v}");

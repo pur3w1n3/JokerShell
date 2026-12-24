@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=ui");
-    println!("cargo:rerun-if-changed=../ui/src/assets/mascot");
-    println!("cargo:rerun-if-changed=../app/icons/128x128@2x.png");
-    println!("cargo:rerun-if-changed=../app/icons/icon.ico");
+    println!("cargo:rerun-if-changed=../assets/mascot");
+    println!("cargo:rerun-if-changed=../assets/icons/128x128@2x.png");
+    println!("cargo:rerun-if-changed=../assets/icons/icon.ico");
     println!("cargo:rerun-if-env-changed=DEP_JSH_TERMINAL_VIEW_UI");
     println!("cargo:rerun-if-env-changed=DEP_SLINT_TERM_UI_UI");
 
@@ -81,7 +81,7 @@ fn embed_windows_icon_and_version() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let icon_path = manifest_dir
         .join("..")
-        .join("app")
+        .join("assets")
         .join("icons")
         .join("icon.ico");
     if !icon_path.is_file() {

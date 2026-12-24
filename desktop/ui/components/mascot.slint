@@ -1,8 +1,7 @@
 import { Theme } from "../theme.slint";
 
 /// JokerShell 吉祥物插画（6 种状态 × 深/浅两套配色）。
-/// 直接引用现版 WebView 界面所用的 ui/src/assets/mascot/*.svg（科技极客风：
-/// 几何双角兜帽、机能护目镜、>_ 终端徽记），保证原生界面与迁移前一致。
+/// 引用仓库 assets/mascot/*.svg（科技极客风：几何双角兜帽、机能护目镜、>_ 终端徽记）。
 export component Mascot inherits Image {
     in property <string> state: "welcome";
     /// 浅色背景使用浅色版吉祥物（对应原版 tone="light"）。
@@ -13,14 +12,14 @@ export component Mascot inherits Image {
     height: size;
     image-fit: contain;
     source: root.state == "thinking"
-        ? (root.light ? @image-url("../../../ui/src/assets/mascot/thinking-light.svg") : @image-url("../../../ui/src/assets/mascot/thinking-dark.svg"))
+        ? (root.light ? @image-url("../../../assets/mascot/thinking-light.svg") : @image-url("../../../assets/mascot/thinking-dark.svg"))
         : root.state == "busy"
-        ? (root.light ? @image-url("../../../ui/src/assets/mascot/busy-light.svg") : @image-url("../../../ui/src/assets/mascot/busy-dark.svg"))
+        ? (root.light ? @image-url("../../../assets/mascot/busy-light.svg") : @image-url("../../../assets/mascot/busy-dark.svg"))
         : root.state == "success"
-        ? (root.light ? @image-url("../../../ui/src/assets/mascot/success-light.svg") : @image-url("../../../ui/src/assets/mascot/success-dark.svg"))
+        ? (root.light ? @image-url("../../../assets/mascot/success-light.svg") : @image-url("../../../assets/mascot/success-dark.svg"))
         : root.state == "cheer"
-        ? (root.light ? @image-url("../../../ui/src/assets/mascot/cheer-light.svg") : @image-url("../../../ui/src/assets/mascot/cheer-dark.svg"))
+        ? (root.light ? @image-url("../../../assets/mascot/cheer-light.svg") : @image-url("../../../assets/mascot/cheer-dark.svg"))
         : root.state == "confused"
-        ? (root.light ? @image-url("../../../ui/src/assets/mascot/confused-light.svg") : @image-url("../../../ui/src/assets/mascot/confused-dark.svg"))
-        : (root.light ? @image-url("../../../ui/src/assets/mascot/welcome-light.svg") : @image-url("../../../ui/src/assets/mascot/welcome-dark.svg"));
+        ? (root.light ? @image-url("../../../assets/mascot/confused-light.svg") : @image-url("../../../assets/mascot/confused-dark.svg"))
+        : (root.light ? @image-url("../../../assets/mascot/welcome-light.svg") : @image-url("../../../assets/mascot/welcome-dark.svg"));
 }

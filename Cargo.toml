@@ -24,7 +24,6 @@ members = [
     "crates/jsh-app-service",
     "crates/jsh-frame-view",
     "crates/jsh-prefs",
-    "app",
 ]
 
 [workspace.package]

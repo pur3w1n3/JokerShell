@@ -122,6 +122,7 @@ pub struct ParsedArgs {
     pub delay_ms: u64,
     pub list_views: bool,
     pub help: bool,
+    pub version: bool,
     pub selftest: bool,
     pub data_dir: Option<String>,
     pub seed_demo: bool,
@@ -155,6 +156,7 @@ impl Default for ParsedArgs {
             delay_ms: 450,
             list_views: false,
             help: false,
+            version: false,
             selftest: false,
             data_dir: None,
             seed_demo: false,
@@ -250,6 +252,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, CliError> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--help" | "-h" => out.help = true,
+            "--version" | "-V" => out.version = true,
             "--list-views" => out.list_views = true,
             "--detach-preview" => out.detach_preview = true,
             "--selftest" => out.selftest = true,

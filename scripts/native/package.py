@@ -281,6 +281,7 @@ def find_optional_icon(arg_value: Optional[str], suffix: str) -> Optional[Path]:
             raise NativeError(f"--icon file not found: {arg_value}")
         return path
     candidates = [
+        REPO_ROOT / "assets" / "icons" / f"icon{suffix}",
         REPO_ROOT / "assets" / "native" / f"icon{suffix}",
         REPO_ROOT / "assets" / "icons" / f"jokershell{suffix}",
         REPO_ROOT / "desktop" / "icons" / f"icon{suffix}",

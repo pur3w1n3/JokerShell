@@ -1,17 +1,17 @@
 <div align="center">
 
-<img src="app/icons/icon.png" alt="JokerShell Logo" width="96" height="96" />
+<img src="assets/icons/icon.png" alt="JokerShell Logo" width="96" height="96" />
 
 # JokerShell
 
-**本地优先、跨平台的现代远程连接工作台与 AI 运维助手**
+**本地优先、跨平台的原生远程连接工作台与 AI 运维助手**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9.svg)](#平台与架构)
-[![Core: Rust](https://img.shields.io/badge/Core-Rust%20%2B%20Tauri%202-f97316.svg)](#平台与架构)
-[![MCP Server](https://img.shields.io/badge/MCP-Server%20Built--in-8b5cf6.svg)](#mcp-服务端与连接标签授权)
+[![Core: Rust + Slint](https://img.shields.io/badge/Core-Rust%20%2B%20Slint-f97316.svg)](#平台与架构)
+[![MCP Server](https://img.shields.io/badge/MCP-HTTP%20Server%20Built--in-8b5cf6.svg)](#mcp-服务端与连接标签授权)
 
-Rust 核心（tokio / EventBus / 21 Crates）+ Tauri 2 桌面壳（React + TypeScript + Tailwind + xterm.js）
+纯 Rust 原生架构（tokio / EventBus / 20+ Crates + Slint winit/Skia 原生桌面端，无 WebView / Electron 依赖）
 
 </div>
 
@@ -40,7 +40,7 @@ Rust 核心（tokio / EventBus / 21 Crates）+ Tauri 2 桌面壳（React + TypeS
 ![AI 配置](docs/screenshots/settings-ai.png)
 
 ### MCP 服务端与精细化授权
-内置标准 stdio MCP Server，一键生成 Claude Desktop / Cursor / Cline / VS Code / Codex 配置，并支持**手动输入 IP / 网段通配符 / 连接别名**、**手工勾选已有连接**或**按分组标签**精确限定外部 AI 客户端的访问边界。
+内置本地 **MCP HTTP 服务端**，一键生成 Claude Desktop / Cursor / Cline / VS Code / Codex 配置，并支持**手动输入 IP / 网段通配符 / 连接别名**、**手工勾选已有连接**或**按分组标签**精确限定外部 AI 客户端的访问边界。
 
 ![MCP 服务端与授权](docs/screenshots/settings-mcp.png)
 
@@ -51,17 +51,17 @@ Rust 核心（tokio / EventBus / 21 Crates）+ Tauri 2 桌面壳（React + TypeS
 ### 1. 全协议远程连接工作台
 | 协议 | 核心能力 |
 |---|---|
-| **SSH / SFTP** | 多凭证认证（密码 / 私钥 / SSH Agent / 跳板机）、OS + 应用层双层后台保活、**弱网断联指数退避自动重连（保留标签与历史）**、本地/远程/动态 SOCKS5 端口转发、SFTP 文件树/编辑/拖拽上传下载/压缩传输、SUDO 提权探测、隐私登录模式 |
+| **SSH / SFTP** | 多凭证认证（密码 / 私钥 / SSH Agent / 跳板机 / 多因子）、OS + 应用层双层后台保活、**弱网断联指数退避自动重连（保留标签并自动重置残留 TUI 模式）**、本地/远程/动态 SOCKS5 端口转发、SFTP 流式句柄池 + 弱网断点重试 + 原生递归目录传输 + POSIX `chmod` + 软链探测、SUDO 提权探测、隐私登录模式、OpenSSH `~/.ssh/config` 导入 |
 | **RDP** | 硬件/软件解码自适应、分辨率与帧率档位/跟随窗口动态调整、TCP Keepalive 后台保活与写超时保护、双向剪贴板文本与**文件复制粘贴/拖入拖出**（支持文件夹）、可选共享目录与受限管理员（Restricted Admin） |
 | **SMB / WMI** | SMB2/3 共享目录树浏览、内置文件编辑器、文件与目录上传下载、Pass-the-Hash（NT Hash）、可选启用交互式 WMI 远程命令终端、直写受限管理员开关 |
 | **VNC** | RFB 图形桌面流渲染（读写分离低延迟）、拖拽与滚轮、键鼠与剪贴板同步、用户名/密码认证与 TLS 策略 |
 | **FTP / FTPS** | 独立居中文件管理视图（支持匿名/认证登录）、目录树串行刷新、流式上传下载与断点续传队列 |
 | **Telnet / 本地终端 / 串口** | Telnet 读写分离与 NVT 协商保活、跨平台本地 Shell（无黑框闪现 / ConPTY 自动就绪）、串口异步读写与波特率/校验/流控配置 |
 
-### 2. 终端、文件管理与桌面交互体验
-- **xterm.js 全特性终端**：多标签、水平/垂直嵌套分屏、独立窗口拆分与原地重连、18 套内置终端配色、自定义字体/行高/光标样式、完善复制粘贴与可静默多行粘贴确认、`Ctrl+F` 搜索、字号缩放与纯文本 UTF-8 会话录像。
-- **高效文件管理器与目录树**：平铺列表 / 目录树一键切换、可点击及可手动输入的路径面包屑、实时过滤与自然排序、隐藏文件开关、图标分组右键菜单（复制路径/文件名、终端 `cd` 联动、属性查看）、快捷键（`F2` / `Del` / `F5`）与统一传输队列。
-- **丰富的外观与在线更新**：5 大区设置中心、**16 套背景配色 + 20 种强调色 + 6 套主题套装**、85%–150% 界面缩放、11–16px 字号、系统托盘常驻；提供**安装版（支持自由选择安装目录与在线校验更新）**与**免安装便携版**双形态分发。
+### 2. 原生终端、文件管理与内置多模态查看器
+- **原生 Rust 终端（`jsh-terminal-view`）**：多标签、水平/垂直嵌套分屏、独立窗口拆分与原地重连、默认 `Ctrl+C`/`Ctrl+V`（有选区复制、无选区 `SIGINT`、多行粘贴确认）、双击选词/三击选行、备用屏幕滚轮翻页（`less`/`man`/`vim`）、`Ctrl+Click` 打开链接、选中自动复制、导出完整终端输出（`.log`）、`Ctrl+F` 搜索与字号缩放。
+- **高效文件管理器与内置多模态查看器**：平铺列表 / 目录树一键切换、**跟随终端目录自动同步**、系统目录与文件类型语义彩色图标、`Ctrl+C`/`Ctrl+V` 文件复制粘贴与跨平台拖入拖出、发起传输自动展开右侧传输栏；内置查看器支持**按需 Range 分段预览**（GB 级文本/日志首尾 128 KB 秒开、大二进制 32 KB 秒进 HEX、大型 ZIP/JAR/APK 仅读尾部中央目录免整包下载）、JSON 树、Markdown/CSV/SVG/图片缩放旋转。
+- **丰富的外观与在线更新**：5 大区设置中心、**16 套背景配色 + 20 种强调色 + 6 套主题套装**、85%–150% 界面缩放、11–16px 字号、系统托盘常驻；提供**安装版（原地覆盖更新、保留用户数据）**与**免安装便携版**双形态分发。
 
 ### 3. 内置 AI 运维助手
 - **多供应商与模型发现**：原生支持 **OpenAI 兼容端点**（OpenAI / DeepSeek / 通义 / 硅基流动 / 自建网关等）、**Anthropic Claude**、**Ollama** 本地模型，内置「获取模型」与「测试连接」。
@@ -104,44 +104,40 @@ JokerShell 本身即是一个完整的标准 stdio **MCP Server**，可将连接
 
 ### 环境要求
 - **Rust**：stable（≥ 1.80）
-- **Node.js**：≥ 18（构建前端界面）
-- **系统依赖**：Windows 10 1803+（WebView2）/ macOS 10.15+（WKWebView）/ Linux（WebKitGTK + AppIndicator）
+- **无 WebView / Node.js 运行时依赖**：Windows 10/11、macOS 12+、Linux（X11/Wayland）原生编译运行。
 
 ### 本地开发与编译
 
 ```bash
-# 1. 安装前端依赖并构建静态资源
-npm --prefix ui install
-npm --prefix ui run build
+# 1. 开发模式运行原生桌面端
+cargo run --manifest-path desktop/Cargo.toml
 
-# 2. 开发模式运行（Tauri 窗口）
-cargo run -p app
-
-# 3. 编译单文件 Release 正式版（内嵌前端资源）
-cargo build --release -p app --features custom-protocol
+# 2. 编译单文件 Release 正式版
+cargo build --release --manifest-path desktop/Cargo.toml
 ```
 
-编译完成后，可执行文件位于 `target/release/app`（Windows 为 `target/release/app.exe`）。
+编译完成后，可执行文件位于 `desktop/target/release/jokershell-desktop`（Windows 为 `desktop/target/release/jokershell-desktop.exe`，CI 打包脚本会自动规范命名为 `JokerShell`）。
 
 ### 测试与自检
 
 ```bash
-# 运行 Rust 工作区单元测试
+# 运行核心工作区单元测试
 cargo test --workspace --lib --bins
 
-# 运行前端 TypeScript 类型检查
-npx --prefix ui tsc -p ui/tsconfig.json --noEmit
+# 运行原生桌面端单元测试
+cargo test --manifest-path desktop/Cargo.toml --bin jokershell-desktop
 
-# 无 UI 端到端自检（需 Docker 测试环境）
-cargo run -p app -- --selftest
+# 校验原生打包脚本与 Release 流水线
+python scripts/native/test_packaging.py
+python scripts/native/check_workflow.py
 ```
 
 ---
 
 ## 平台与架构
 
-- **跨平台支持**：Windows / macOS / Linux 原生编译与系统托盘集成，Windows Release 单二进制约 **17 MB**。
-- **分层架构**：全部协议栈与核心状态机采用纯 Rust 实现（`crates/jsh-*` 共 21 个 crate），经统一 `EventBus`（`jsh-protocol`）与 Tauri 2 前端解耦通信，GUI 与 `--mcp-server` 共享同一套运行时与存储层。
+- **跨平台支持**：Windows / macOS / Linux 原生编译与系统托盘集成，无 Electron/WebView2 运行时开销。
+- **分层架构**：全部协议栈与核心状态机采用纯 Rust 实现（`crates/jsh-*`），经统一 `EventBus`（`jsh-protocol`）与 `jsh-app-service` 驱动原生 Slint 桌面界面（`desktop/`），GUI 与内置 MCP HTTP 服务端共享同一套运行时与加密存储层。
 
 ## 相关文档
 
