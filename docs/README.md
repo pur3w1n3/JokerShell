@@ -24,12 +24,10 @@
 
 ## 关键决策摘要
 
-- **原生迁移（v3 计划）**：Rust + Slint + slint-term，三平台按同一提交逐轮验收，沿用现版设计与操作习惯。
-- **UI（v2 现行）**：Tauri 2 + 系统 WebView（WebView2 / WKWebView / WebKitGTK）+ React/TypeScript/Tailwind + xterm.js；v1 的 Slint 1.x 软件渲染已废弃。
-- **核心**：tokio 异步 + 六边形分层（领域层纯逻辑可测）。
-- **协议**：russh/SSH、russh-sftp、portable-pty、vte、IronRDP 全栈客户端、RFB/VNC、rmcp/MCP（legacy RDP helper 为未接入占位）。
-- **体积**：Rust 核心单二进制 + 前端资源内嵌；预估安装包 ~20–40MB（远小于捆绑浏览器内核的传统桌面方案）。
-- **现行约束（v2）**：允许依赖系统 WebView，不预装 Node/浏览器内核；协议后端可替换；凭证入 keyring；核心不依赖 UI。v1「不得引入 WebView/GPU-default」约束已废弃。详见 00 §2/§4。
+- **当前出货架构（v0.0.5+ 原生桌面端）**：纯 Rust + Slint 1.19.1（`backend-winit` + `renderer-skia-software`）+ `jsh-terminal-view`（`slint-term`），三平台无 WebView / Node.js / Electron 依赖；旧版 Tauri 2 + WebView 前端（`app/`、`ui/`）已移除并归档。
+- **核心**：tokio 异步 + 六边形分层（`jsh-core` / `jsh-protocol` / `jsh-app-service` 业务与 UI 完全解耦）。
+- **协议**：russh/SSH、russh-sftp、portable-pty、IronRDP 全栈客户端、RFB/VNC、SMB2/3 + MS-RRP、FTP/FTPS、Telnet、串口、内置 stdio & Streamable HTTP MCP 服务端（`rmcp`）。
+- **体积**：Rust 核心单二进制 + 原生资源内嵌，免安装便携版与安装版双形态分发。
 
 ## 执行入口
 

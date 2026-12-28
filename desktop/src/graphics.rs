@@ -3004,16 +3004,6 @@ pub(crate) fn point_in_viewport(st: &Inner, pos: (f32, f32)) -> bool {
     })
 }
 
-/// 已接收的远端文件（用于真实 OLE 拖出）：返回 (文件列表, 目录)。
-pub(crate) fn remote_files_for_drag(st: &Inner) -> Option<(Vec<String>, String)> {
-    let sid = active_gfx_sid(st)?;
-    let state = st.graphics.remote_files.get(&sid)?;
-    if state.files.is_empty() {
-        return None;
-    }
-    Some((state.files.clone(), state.dir.clone()))
-}
-
 /// 计算窗口逻辑坐标对应的远端帧坐标（用于文件拖入落点聚焦点击）。
 pub(crate) fn drop_focus_point(st: &Inner, sid: &str, pos: (f32, f32)) -> Option<(u16, u16)> {
     let g = st.graphics.geometry?;

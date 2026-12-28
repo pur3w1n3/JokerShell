@@ -121,6 +121,7 @@ impl LineDecoder {
 }
 
 /// 记录 Done，避免重复追加。
+#[cfg(test)]
 fn mark_done(events: &mut Vec<StreamEvent>) {
     if !events.iter().any(|e| matches!(e, StreamEvent::Done)) {
         events.push(StreamEvent::Done);
@@ -181,6 +182,7 @@ fn event_from_line(
 }
 
 /// 把已拼接的工具调用按首次出现位置插回事件序列。
+#[cfg(test)]
 fn flush_tool_calls(events: &mut Vec<StreamEvent>, assembler: &mut ToolCallAssembler) {
     let done = std::mem::take(assembler).finish();
     for (at, call) in done.into_iter().rev() {
@@ -283,6 +285,19 @@ impl LlmProvider for OllamaProvider {
     }
 
     async fn chat_stream(&self, request: &ChatRequest) -> Result<Vec<StreamEvent>> {
+        let events = std::sync::Mutex::new(Vec::new());
+        self.chat_stream_live(request, &|ev| {
+            events.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        })
+        .await?;
+        Ok(events.into_inner().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    async fn chat_stream_live(
+        &self,
+        request: &ChatRequest,
+        on_event: &(dyn Fn(StreamEvent) + Send + Sync),
+    ) -> Result<()> {
         let url = format!("{}/api/chat", self.config.base_url.trim_end_matches('/'));
         let mut body = serde_json::json!({
             "model": self.config.model,
@@ -313,9 +328,9 @@ impl LlmProvider for OllamaProvider {
         }
 
         let mut stream = response.bytes_stream();
-        let mut events = Vec::new();
         let mut decoder = LineDecoder::default();
         let mut assembler = ToolCallAssembler::default();
+        let mut batch = Vec::new();
         loop {
             // 空闲保护：服务端长时间不推送数据时不能无限挂起调用方。
             let chunk = match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
@@ -332,19 +347,36 @@ impl LlmProvider for OllamaProvider {
             };
             decoder.push(&chunk)?;
             while let Some(line) = decoder.next_line() {
-                if event_from_line(&line, &mut events, &mut assembler) {
-                    flush_tool_calls(&mut events, &mut assembler);
-                    mark_done(&mut events);
-                    return Ok(events);
+                batch.clear();
+                let finished = event_from_line(&line, &mut batch, &mut assembler);
+                for ev in batch.drain(..) {
+                    if !matches!(ev, StreamEvent::Done) {
+                        on_event(ev);
+                    }
+                }
+                if finished {
+                    for (_, call) in assembler.finish() {
+                        on_event(StreamEvent::ToolCall(call));
+                    }
+                    on_event(StreamEvent::Done);
+                    return Ok(());
                 }
             }
         }
         if let Some(line) = decoder.finish() {
-            event_from_line(&line, &mut events, &mut assembler);
+            batch.clear();
+            event_from_line(&line, &mut batch, &mut assembler);
+            for ev in batch.drain(..) {
+                if !matches!(ev, StreamEvent::Done) {
+                    on_event(ev);
+                }
+            }
         }
-        flush_tool_calls(&mut events, &mut assembler);
-        mark_done(&mut events);
-        Ok(events)
+        for (_, call) in assembler.finish() {
+            on_event(StreamEvent::ToolCall(call));
+        }
+        on_event(StreamEvent::Done);
+        Ok(())
     }
 }
 

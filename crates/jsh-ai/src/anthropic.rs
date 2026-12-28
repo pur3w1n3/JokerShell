@@ -231,16 +231,23 @@ fn events_from_block(
 }
 
 /// Anthropic 工具声明：`{"name","description","input_schema"}`。
+/// 最后一个工具附加 `cache_control: ephemeral` 以命中 Anthropic Prompt Caching。
 fn tools_to_wire(tools: &[ToolSpec]) -> serde_json::Value {
+    let last_idx = tools.len().saturating_sub(1);
     serde_json::Value::Array(
         tools
             .iter()
-            .map(|t| {
-                serde_json::json!({
+            .enumerate()
+            .map(|(i, t)| {
+                let mut obj = serde_json::json!({
                     "name": t.name,
                     "description": t.description,
                     "input_schema": t.input_schema,
-                })
+                });
+                if i == last_idx {
+                    obj["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                }
+                obj
             })
             .collect(),
     )
@@ -354,6 +361,19 @@ impl LlmProvider for AnthropicProvider {
     }
 
     async fn chat_stream(&self, request: &ChatRequest) -> Result<Vec<StreamEvent>> {
+        let events = std::sync::Mutex::new(Vec::new());
+        self.chat_stream_live(request, &|ev| {
+            events.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        })
+        .await?;
+        Ok(events.into_inner().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    async fn chat_stream_live(
+        &self,
+        request: &ChatRequest,
+        on_event: &(dyn Fn(StreamEvent) + Send + Sync),
+    ) -> Result<()> {
         let url = format!("{}/messages", self.config.base_url.trim_end_matches('/'));
         let (system, wire) = Self::to_wire(&request.messages);
         let mut max_tokens = self.config.max_tokens;
@@ -377,7 +397,11 @@ impl LlmProvider for AnthropicProvider {
             });
         }
         if let Some(system) = system {
-            body["system"] = serde_json::json!(system);
+            body["system"] = serde_json::json!([{
+                "type": "text",
+                "text": system,
+                "cache_control": { "type": "ephemeral" }
+            }]);
         }
         if !request.tools.is_empty() {
             body["tools"] = tools_to_wire(&request.tools);
@@ -406,9 +430,9 @@ impl LlmProvider for AnthropicProvider {
         }
 
         let mut stream = response.bytes_stream();
-        let mut events = Vec::new();
         let mut decoder = SseDecoder::default();
         let mut assembler = ToolCallAssembler::default();
+        let mut batch = Vec::new();
         loop {
             // 空闲保护：服务端长时间不推送数据时不能无限挂起调用方。
             let chunk = match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
@@ -426,13 +450,19 @@ impl LlmProvider for AnthropicProvider {
             decoder.push(&chunk)?;
             let mut done = false;
             while let Some(block) = decoder.next_block() {
-                if events_from_block(&block, &mut events, &mut assembler) {
-                    return Ok(events);
+                batch.clear();
+                let had_error = events_from_block(&block, &mut batch, &mut assembler);
+                for ev in batch.drain(..) {
+                    if matches!(ev, StreamEvent::Done) {
+                        done = true;
+                    } else {
+                        on_event(ev);
+                    }
                 }
-                // message_stop 表示响应完整：不必等服务器关闭 SSE 连接
-                //（keep-alive 下会一直挂到空闲超时并丢掉已收到的回答）。
-                if events.iter().any(|e| matches!(e, StreamEvent::Done)) {
-                    done = true;
+                if had_error {
+                    return Ok(());
+                }
+                if done {
                     break;
                 }
             }
@@ -441,10 +471,19 @@ impl LlmProvider for AnthropicProvider {
             }
         }
         if let Some(block) = decoder.finish() {
-            events_from_block(&block, &mut events, &mut assembler);
+            batch.clear();
+            events_from_block(&block, &mut batch, &mut assembler);
+            for ev in batch.drain(..) {
+                if !matches!(ev, StreamEvent::Done) {
+                    on_event(ev);
+                }
+            }
         }
-        mark_done(&mut events);
-        Ok(events)
+        for (_, call) in assembler.finish() {
+            on_event(StreamEvent::ToolCall(call));
+        }
+        on_event(StreamEvent::Done);
+        Ok(())
     }
 }
 

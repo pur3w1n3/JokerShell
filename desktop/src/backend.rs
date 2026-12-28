@@ -552,6 +552,7 @@ pub enum VaultOp {
     Initialize,
     Unlock,
     Lock,
+    Reset { delete_profiles: bool },
 }
 
 impl VaultOp {
@@ -560,6 +561,7 @@ impl VaultOp {
             VaultOp::Initialize => "初始化",
             VaultOp::Unlock => "解锁",
             VaultOp::Lock => "锁定",
+            VaultOp::Reset { .. } => "重置",
         }
     }
 }
@@ -1508,6 +1510,7 @@ impl Backend {
                 VaultOp::Initialize => svc.vault_initialize(&passphrase),
                 VaultOp::Unlock => svc.vault_unlock(&passphrase),
                 VaultOp::Lock => svc.vault_lock(),
+                VaultOp::Reset { delete_profiles } => svc.vault_reset(delete_profiles),
             })
             .await;
             let result = match joined {
@@ -1818,7 +1821,15 @@ fn push_ui_event(events: &Arc<Mutex<VecDeque<UiEvent>>>, event: UiEvent) {
         }
     }
     if q.len() >= MAX_EVENT_QUEUE {
-        q.pop_front();
+        // 优先丢弃高频可恢复事件（终端流 / 监控指标），保护 SessionReady / SessionState / FileDone 等关键状态事件。
+        if let Some(pos) = q
+            .iter()
+            .position(|e| matches!(e, UiEvent::TerminalOutput { .. } | UiEvent::Metrics { .. }))
+        {
+            q.remove(pos);
+        } else {
+            q.pop_front();
+        }
     }
     q.push_back(event);
 }

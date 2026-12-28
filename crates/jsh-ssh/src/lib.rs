@@ -28,7 +28,37 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+static PENDING_SSH_OTP: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn otp_slot() -> &'static Mutex<Option<String>> {
+    PENDING_SSH_OTP.get_or_init(|| Mutex::new(None))
+}
+
+/// 设置进程内一次性 SSH OTP（替代修改全局环境变量，避免多线程 Unix UB 与子进程泄漏）。
+pub fn set_pending_otp(otp: Option<&str>) {
+    let mut guard = otp_slot().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = otp.filter(|s| !s.is_empty()).map(str::to_string);
+}
+
+/// 读取并消费一次性 SSH OTP；若进程内未设置则只读回退 `JSH_SSH_OTP` 环境变量（不写回 env）。
+pub fn take_pending_otp() -> Option<String> {
+    let mut guard = otp_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(val) = guard.take() {
+        return Some(val);
+    }
+    drop(guard);
+    std::env::var("JSH_SSH_OTP").ok().filter(|s| !s.is_empty())
+}
+
+/// 只读检查当前是否设置了待消费的 SSH OTP（供自检测试使用）。
+pub fn peek_pending_otp() -> Option<String> {
+    otp_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
 use jsh_core::{
     AuthMethod, BackendHandle, ConnectionProfile, Credential, DomainError, HostKeyVerifier,
@@ -1815,12 +1845,9 @@ async fn authenticate(
                     continue;
                 };
                 let pw = pw.clone();
-                // 一次性第二因子（OTP）：从环境变量读入后立即清除，
-                // 避免同一 OTP 被后续提示/连接复用。未设置时行为与旧版一致。
-                let otp = std::env::var("JSH_SSH_OTP").ok().filter(|s| !s.is_empty());
-                if otp.is_some() {
-                    std::env::remove_var("JSH_SSH_OTP");
-                }
+                // 一次性第二因子（OTP）：从进程内内存槽读入后立即消费清除，
+                // 避免修改全局环境变量（Unix 多线程 UB / 泄露到子进程）与跨连接复用。
+                let otp = take_pending_otp();
                 let mut resp = session
                     .authenticate_keyboard_interactive_start(&user, None)
                     .await

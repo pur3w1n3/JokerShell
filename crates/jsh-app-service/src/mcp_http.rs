@@ -275,6 +275,7 @@ impl McpHttpManager {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let live_server = self.live_server.clone();
         let live_token = self.live_token.clone();
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNS));
 
         tokio::spawn(async move {
             tracing::info!("内置 MCP HTTP 服务已监听 http://{actual_addr}/mcp（强制 Bearer Auth）");
@@ -288,9 +289,15 @@ impl McpHttpManager {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _peer)) => {
+                                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                                    tracing::warn!("MCP HTTP 并发连接数已达上限（{MAX_CONCURRENT_CONNS}），拒绝新连接");
+                                    drop(stream);
+                                    continue;
+                                };
                                 let srv = live_server.clone();
                                 let tok = live_token.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     handle_http_conn(stream, srv, tok).await;
                                 });
                             }
@@ -305,11 +312,11 @@ impl McpHttpManager {
             tracing::info!("内置 MCP HTTP 服务已停止（{actual_addr}）");
         });
 
-        *self.listener.lock().unwrap() = Some(RunningListener {
+        *self.listener.lock().unwrap_or_else(|e| e.into_inner()) = Some(RunningListener {
             bind_addr: desired_bind,
             shutdown_tx,
         });
-        *self.last_error.lock().unwrap() = None;
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         Ok(McpHttpApplyResult {
             status: self.status(&state, settings),
@@ -319,7 +326,12 @@ impl McpHttpManager {
 
     /// 停止监听（幂等）。
     pub fn stop_listener(&self) {
-        if let Some(old) = self.listener.lock().unwrap().take() {
+        if let Some(old) = self
+            .listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = old.shutdown_tx.send(true);
         }
     }
@@ -403,13 +415,19 @@ impl McpHttpManager {
 
 // ─── 轻量 HTTP/1.1 MCP Streamable HTTP 处理器 ──────────────────────────────
 
+/// 最大并发 HTTP 连接数（防止本地未鉴权连接耗尽句柄/内存）。
+const MAX_CONCURRENT_CONNS: usize = 64;
+
 #[derive(Debug)]
 struct HttpHead {
     method: String,
     path: String,
     content_length: usize,
     auth_header: Option<String>,
+    host_header: Option<String>,
+    origin_header: Option<String>,
     expect_continue: bool,
+    has_chunked_te: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -498,9 +516,12 @@ async fn read_http_head_with(
     let raw_path = parts.next().unwrap_or("/");
     let path = raw_path.split('?').next().unwrap_or("/").to_string();
 
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     let mut auth_header: Option<String> = None;
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
     let mut expect_continue = false;
+    let mut has_chunked_te = false;
     let mut header_bytes = req_line.len();
     let mut saw_end = false;
     for _ in 0..MAX_HEADER_LINES {
@@ -519,12 +540,29 @@ async fn read_http_head_with(
             let val = v.trim();
             match key.as_str() {
                 "content-length" => {
-                    content_length = val
+                    let parsed: usize = val
                         .parse()
                         .map_err(|_| HttpHeadError::BadRequest("无效的 Content-Length"))?;
+                    if let Some(prev) = content_length {
+                        if prev != parsed {
+                            return Err(HttpHeadError::BadRequest("冲突的 Content-Length 头"));
+                        }
+                    }
+                    content_length = Some(parsed);
+                }
+                "transfer-encoding" => {
+                    if val.to_ascii_lowercase().contains("chunked") {
+                        has_chunked_te = true;
+                    }
                 }
                 "authorization" => {
                     auth_header = Some(val.to_string());
+                }
+                "host" => {
+                    host_header = Some(val.to_string());
+                }
+                "origin" => {
+                    origin_header = Some(val.to_string());
                 }
                 "expect" if val.eq_ignore_ascii_case("100-continue") => {
                     expect_continue = true;
@@ -539,9 +577,12 @@ async fn read_http_head_with(
     Ok(HttpHead {
         method,
         path,
-        content_length,
+        content_length: content_length.unwrap_or(0),
         auth_header,
+        host_header,
+        origin_header,
         expect_continue,
+        has_chunked_te,
     })
 }
 
@@ -622,6 +663,68 @@ async fn handle_http_conn_with_timeouts(
         }
     };
 
+    // 防 DNS Rebinding：校验 Host 头必须为本机回环地址。
+    if let Some(host) = head.host_header.as_deref() {
+        if !is_loopback_host(host) {
+            send_http_error(
+                reader.get_mut(),
+                "403 Forbidden",
+                "Forbidden: non-loopback Host header",
+            )
+            .await;
+            return;
+        }
+    }
+
+    // MCP Streamable HTTP 安全规范：存在 Origin 头时必须校验来源，拒绝非本机浏览器源。
+    let allowed_origin = match head.origin_header.as_deref() {
+        None => None,
+        Some(origin) if is_loopback_origin(origin) => Some(origin),
+        Some(_) => {
+            send_http_error(
+                reader.get_mut(),
+                "403 Forbidden",
+                "Forbidden: untrusted Origin header",
+            )
+            .await;
+            return;
+        }
+    };
+
+    if head.has_chunked_te {
+        send_http_error(
+            reader.get_mut(),
+            "501 Not Implemented",
+            "Transfer-Encoding: chunked is not supported; use Content-Length",
+        )
+        .await;
+        return;
+    }
+
+    // 在发送 100 Continue 和分配/读取 Body 之前先完成 Bearer 鉴权（OPTIONS / GET /health 除外），
+    // 防止未鉴权客户端通过大 Content-Length 触发内存分配或慢速占位。
+    let needs_auth = !head.method.eq_ignore_ascii_case("OPTIONS")
+        && !(head.method.eq_ignore_ascii_case("GET") && head.path == "/health")
+        && (head.path == "/mcp" || head.path == "/");
+    if needs_auth {
+        let expected = live_token.read().await.clone();
+        if !verify_bearer(&expected, head.auth_header.as_deref()) {
+            let mut extra = vec![("WWW-Authenticate", "Bearer realm=\"JokerShell MCP\"")];
+            if let Some(origin) = allowed_origin {
+                extra.push(("Access-Control-Allow-Origin", origin));
+            }
+            let _ = write_http_response(
+                reader.get_mut(),
+                "401 Unauthorized",
+                "application/json; charset=utf-8",
+                r#"{"jsonrpc":"2.0","error":{"code":-32001,"message":"Unauthorized: missing or invalid Bearer token"}}"#,
+                &extra,
+            )
+            .await;
+            return;
+        }
+    }
+
     if head.content_length > MAX_BODY_BYTES {
         send_http_error(
             reader.get_mut(),
@@ -668,6 +771,7 @@ async fn handle_http_conn_with_timeouts(
         &head.method,
         &head.path,
         head.auth_header.as_deref(),
+        allowed_origin,
         &body,
         live_server,
         live_token,
@@ -675,18 +779,65 @@ async fn handle_http_conn_with_timeouts(
     .await;
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if let Some(rest) = h.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.starts_with(':');
+    }
+    let name = h.split(':').next().unwrap_or("");
+    matches!(name, "127.0.0.1" | "localhost")
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let o = origin.trim();
+    let rest = o
+        .strip_prefix("http://")
+        .or_else(|| o.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    !authority.is_empty() && is_loopback_host(authority)
+}
+
+fn verify_bearer(expected: &str, auth_header: Option<&str>) -> bool {
+    let supplied = auth_header
+        .and_then(|h| {
+            let trimmed = h.trim();
+            if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                Some(trimmed[7..].trim())
+            } else {
+                None
+            }
+        })
+        .unwrap_or("");
+    !expected.is_empty() && ct_eq(expected.as_bytes(), supplied.as_bytes())
+}
+
 async fn dispatch_http(
     mut stream: TcpStream,
     method: &str,
     path: &str,
     auth_header: Option<&str>,
+    allowed_origin: Option<&str>,
     body: &[u8],
     live_server: Arc<RwLock<Option<Arc<JshMcpServer>>>>,
     live_token: Arc<RwLock<String>>,
 ) {
+    let cors_headers: Vec<(&str, &str)> = allowed_origin
+        .map(|o| vec![("Access-Control-Allow-Origin", o), ("Vary", "Origin")])
+        .unwrap_or_default();
+
     // CORS 预检
     if method.eq_ignore_ascii_case("OPTIONS") {
-        let _ = write_http_response(&mut stream, "204 No Content", "text/plain", "", &[]).await;
+        let _ = write_http_response(
+            &mut stream,
+            "204 No Content",
+            "text/plain",
+            "",
+            &cors_headers,
+        )
+        .await;
         return;
     }
 
@@ -703,7 +854,7 @@ async fn dispatch_http(
             "200 OK",
             "application/json; charset=utf-8",
             &payload,
-            &[],
+            &cors_headers,
         )
         .await;
         return;
@@ -715,31 +866,23 @@ async fn dispatch_http(
             "404 Not Found",
             "application/json; charset=utf-8",
             r#"{"error":"Not Found; MCP endpoint is POST /mcp"}"#,
-            &[],
+            &cors_headers,
         )
         .await;
         return;
     }
 
-    // 强制 Bearer Token 鉴权（常量时间比对）
+    // 强制 Bearer Token 鉴权（常量时间比对，防御直接调用 dispatch_http 的路径）
     let expected = live_token.read().await.clone();
-    let supplied = auth_header
-        .and_then(|h| {
-            let trimmed = h.trim();
-            if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-                Some(trimmed[7..].trim())
-            } else {
-                None
-            }
-        })
-        .unwrap_or("");
-    if expected.is_empty() || !ct_eq(expected.as_bytes(), supplied.as_bytes()) {
+    if !verify_bearer(&expected, auth_header) {
+        let mut extra = vec![("WWW-Authenticate", "Bearer realm=\"JokerShell MCP\"")];
+        extra.extend_from_slice(&cors_headers);
         let _ = write_http_response(
             &mut stream,
             "401 Unauthorized",
             "application/json; charset=utf-8",
             r#"{"jsonrpc":"2.0","error":{"code":-32001,"message":"Unauthorized: missing or invalid Bearer token"}}"#,
-            &[("WWW-Authenticate", "Bearer realm=\"JokerShell MCP\"")],
+            &extra,
         )
         .await;
         return;
@@ -857,7 +1000,6 @@ async fn write_http_response(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n\
          Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id\r\n\
          Connection: close\r\n",
@@ -1076,15 +1218,17 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 431 "), "{resp}");
         let _ = server.await;
 
-        // 408：声明请求体但迟迟不发送，短超时下应返回 408。
+        // 408：已鉴权请求声明请求体但迟迟不发送，短超时下应返回 408。
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let srv3 = srv.clone();
+        let tok3 = tok.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             handle_http_conn_with_timeouts(
                 stream,
-                srv,
-                tok,
+                srv3,
+                tok3,
                 Duration::from_millis(500),
                 Duration::from_millis(120),
             )
@@ -1092,11 +1236,54 @@ mod tests {
         });
         let mut client = TcpStream::connect(addr).await.unwrap();
         client
-            .write_all(b"POST /mcp HTTP/1.1\r\nContent-Length: 10\r\n\r\n")
+            .write_all(
+                b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer jsh_mcp_test_secret_token\r\nContent-Length: 10\r\n\r\n",
+            )
             .await
             .unwrap();
         let resp = read_all_with_timeout(&mut client).await;
         assert!(resp.starts_with("HTTP/1.1 408 "), "{resp}");
+        let _ = server.await;
+
+        // 401 优先于 Body 读取：未鉴权请求即使声明了 Content-Length 且不发 Body，也应立即返回 401。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv4 = srv.clone();
+        let tok4 = tok.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_http_conn_with_timeouts(
+                stream,
+                srv4,
+                tok4,
+                Duration::from_millis(500),
+                Duration::from_secs(10),
+            )
+            .await;
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1024\r\n\r\n")
+            .await
+            .unwrap();
+        let resp = read_all_with_timeout(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 401 "), "{resp}");
+        let _ = server.await;
+
+        // 403：非本机 Origin 触发 DNS Rebinding / CSRF 防护。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_http_conn(stream, srv, tok).await;
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let resp = read_all_with_timeout(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
         let _ = server.await;
     }
 }

@@ -8,7 +8,7 @@ import { TitleBar } from "components/title_bar.slint";
 import { HomePage } from "components/home.slint";
 import { WorkspacePage, CompactTabBar } from "components/workspace.slint";
 import { SettingsDialog } from "components/settings.slint";
-import { ConnectionEditor, FileEditorDialog, PromptDialog, ConfirmDialog, VaultSetupDialog, ServerModDialog } from "components/dialogs.slint";
+import { ConnectionEditor, FileEditorDialog, PromptDialog, ConfirmDialog, VaultSetupDialog, VaultResetDialog, ServerModDialog } from "components/dialogs.slint";
 import { CommandPalette } from "components/command_palette.slint";
 import { UpdateModal } from "components/update_modal.slint";
 import { ShortcutHelpDialog } from "components/shortcut_help.slint";
@@ -492,7 +492,7 @@ export component AppWindow inherits Window {
         cleanup-confirm: "",
     };
     in-out property <AboutFormView> about-form: {
-        version: "v0.0.4",
+        version: "v0.0.6",
         build-info: "Rust + Slint 原生桌面",
         data-dir: "",
         licenses: "",
@@ -515,6 +515,8 @@ export component AppWindow inherits Window {
     in-out property <bool> vault-unlocked: false;
     in-out property <bool> vault-busy: false;
     in-out property <string> vault-pass: "";
+    in-out property <bool> vault-reset-confirm: false;
+    in-out property <bool> vault-reset-delete-profiles: false;
     // 首次启动强制设置主口令弹窗的输入与校验状态
     in-out property <string> vault-setup-pass: "";
     in-out property <string> vault-setup-confirm: "";
@@ -929,6 +931,7 @@ export component AppWindow inherits Window {
     callback vault-init();
     callback vault-unlock();
     callback vault-lock();
+    callback vault-reset(bool);
     callback vault-setup-submit();
     callback shortcut-record(string);
     callback shortcut-reset();
@@ -2012,6 +2015,8 @@ export component AppWindow inherits Window {
                 vault-unlocked: root.vault-unlocked;
                 vault-busy: root.vault-busy;
                 vault-pass <=> root.vault-pass;
+                vault-reset-confirm <=> root.vault-reset-confirm;
+                vault-reset-delete-profiles <=> root.vault-reset-delete-profiles;
                 shortcut-rows-global: root.settings-shortcut-rows-global;
                 shortcut-rows-terminal: root.settings-shortcut-rows-terminal;
                 shortcut-rows-outside: root.settings-shortcut-rows-outside;
@@ -2060,6 +2065,7 @@ export component AppWindow inherits Window {
                 vault-init => { root.vault-init(); }
                 vault-unlock => { root.vault-unlock(); }
                 vault-lock => { root.vault-lock(); }
+                vault-reset(del) => { root.vault-reset(del); }
             }
 
             if root.editor-open : ConnectionEditor {
@@ -2508,6 +2514,21 @@ export component AppWindow inherits Window {
                 close => { root.ctx-close(); }
                 pick(id, i) => { root.ctx-pick(id, i); }
                 hover(i) => { root.ctx-hover(i); }
+            }
+
+            // 忘记密码 / 重置保险库二次确认弹框（覆盖在设置弹层之上，跨平台一致）。
+            if root.vault-mode == "vault" && root.vault-initialized && root.vault-reset-confirm : VaultResetDialog {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                delete-profiles <=> root.vault-reset-delete-profiles;
+                busy: root.vault-busy;
+                cancel => {
+                    root.vault-reset-confirm = false;
+                    root.vault-reset-delete-profiles = false;
+                }
+                confirm(del) => { root.vault-reset(del); }
             }
 
             // 首次启动强制门禁：优先于其它弹层绘制，未初始化主口令前不可绕过。

@@ -108,6 +108,9 @@ pub struct TerminalManager {
     terminal_focus: bool,
     /// Session id whose TerminalBinding currently has focus.
     focused_session: Option<i32>,
+    /// 上一次向 OS 上报 IME 坐标的签名（(session_id, origin_x*10, origin_y*10)），
+    /// 避免在终端静止时以 50 Hz 频率重复触发系统 IME 重定位 syscall。
+    last_ime_stamp: Option<(i32, i32, i32)>,
     last_preedit: HashMap<i32, String>,
     /// Last PTY dimensions sent per session to dedupe repeated Resize calls.
     last_pty_size: HashMap<i32, (u16, u16)>,
@@ -130,6 +133,7 @@ impl TerminalManager {
             focus_request_pending: [false, false, false, false],
             terminal_focus: false,
             focused_session: None,
+            last_ime_stamp: None,
             last_preedit: HashMap::new(),
             last_pty_size: HashMap::new(),
             resize_sent: HashMap::new(),
@@ -302,8 +306,11 @@ impl ZmodemDetector {
             out.push("tsz");
         }
         if self.tail.len() > Self::MAX_TAIL {
-            let cut = self.tail.len() - Self::MAX_TAIL;
-            self.tail = self.tail[cut..].to_string();
+            let mut cut = self.tail.len() - Self::MAX_TAIL;
+            while cut < self.tail.len() && !self.tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.tail.drain(..cut);
         }
         out
     }
@@ -321,22 +328,15 @@ fn is_boundary(ch: Option<char>) -> bool {
 }
 
 fn has_command_token(haystack: &str, token: &str) -> bool {
-    let chars: Vec<char> = haystack.chars().collect();
-    let tok: Vec<char> = token.chars().collect();
-    let mut from = 0usize;
-    while from + tok.len() <= chars.len() {
-        if chars[from..from + tok.len()] == tok[..] {
-            let before = if from == 0 {
-                None
-            } else {
-                Some(chars[from - 1])
-            };
-            let after = chars.get(from + tok.len()).copied();
-            if is_boundary(before) && is_boundary(after) {
-                return true;
-            }
+    if token.is_empty() {
+        return false;
+    }
+    for (idx, _) in haystack.match_indices(token) {
+        let before = haystack[..idx].chars().next_back();
+        let after = haystack[idx + token.len()..].chars().next();
+        if is_boundary(before) && is_boundary(after) {
+            return true;
         }
-        from += 1;
     }
     false
 }
@@ -360,13 +360,10 @@ fn has_zmodem_header(haystack: &str) -> bool {
 }
 
 fn has_ts_prefix(haystack: &str) -> bool {
-    let chars: Vec<char> = haystack.chars().collect();
-    for i in 0..chars.len().saturating_sub(1) {
-        if chars[i] == 'T' && chars[i + 1] == 'S' {
-            let before = if i == 0 { None } else { Some(chars[i - 1]) };
-            if is_boundary(before) {
-                return true;
-            }
+    for (idx, _) in haystack.match_indices("TS") {
+        let before = haystack[..idx].chars().next_back();
+        if is_boundary(before) {
+            return true;
         }
     }
     false
@@ -1128,6 +1125,7 @@ pub fn tick(ui: &AppWindow, st: &mut Inner) {
         }
     }
 
+    let had_dirty = st.terminal_mgr.dirty;
     if st.terminal_mgr.dirty {
         set_terminal_props(ui, st);
         st.terminal_mgr.dirty = false;
@@ -1143,12 +1141,22 @@ pub fn tick(ui: &AppWindow, st: &mut Inner) {
         let slot = (0..4).find(|&s| panes[s].map(|i| st.sessions[i].id) == Some(focus_id));
         if let (Some(slot), Some(term)) = (slot, term_by_tab(st, focus_id)) {
             if let Some(geometry) = st.terminal_mgr.geometries[slot] {
-                let borrowed = term.borrow();
-                if borrowed.is_view_attached() {
-                    borrowed.position_ime(ui.window(), (geometry.origin_x, geometry.origin_y));
+                let stamp = (
+                    focus_id,
+                    (geometry.origin_x * 10.0) as i32,
+                    (geometry.origin_y * 10.0) as i32,
+                );
+                if had_dirty || st.terminal_mgr.last_ime_stamp != Some(stamp) {
+                    let borrowed = term.borrow();
+                    if borrowed.is_view_attached() {
+                        borrowed.position_ime(ui.window(), (geometry.origin_x, geometry.origin_y));
+                        st.terminal_mgr.last_ime_stamp = Some(stamp);
+                    }
                 }
             }
         }
+    } else {
+        st.terminal_mgr.last_ime_stamp = None;
     }
 }
 

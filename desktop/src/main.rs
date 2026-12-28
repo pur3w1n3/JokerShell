@@ -21,9 +21,10 @@
 
 // Windows 正式版不弹出控制台黑框（调试版与命令行管道仍可输出日志）。
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-// 非 selftest / test 构建时，供 selftest.rs 与集成测试调用的辅助钩子不会被 main.rs 直接引用，
-// 仅放行 dead_code，仍保留 unused_imports / unused_variables 等真实告警检查。
-#![cfg_attr(not(any(test, feature = "selftest")), allow(dead_code))]
+// 非 selftest 构建时，供 selftest.rs 调用的辅助钩子不会被编译进目标，
+// 仅放行 dead_code，仍保留 unused_imports / unused_variables / deprecated 等真实告警检查；
+// 开启 `--features selftest` 时严格检查全部 dead_code。
+#![cfg_attr(not(feature = "selftest"), allow(dead_code))]
 // UI glue code intentionally keeps wide callback/state signatures close to the
 // Slint property model; allow these two style lints crate-wide.
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -102,7 +103,7 @@ const VIEWS: &[&str] = &[
 
 fn print_help() {
     println!(
-        "JokerShell native desktop preview (v0.0.4) · shared jsh-app-service backend\n\n\
+        "JokerShell native desktop (v{}) · shared jsh-app-service backend\n\n\
          USAGE:\n  jokershell-desktop [OPTIONS]\n\n\
          OPTIONS:\n\
          \x20 --data-dir <path>          data directory (explicit; overrides default / JSH_DATA_DIR)\n\
@@ -139,6 +140,7 @@ fn print_help() {
          \x20 ~/Library/Application Support/JokerShellNative (macOS), or\n\
          \x20 ${{XDG_DATA_HOME:-$HOME/.local/share}}/jokershell-native (Linux).\n\n\
          VIEWS:\n  {}",
+        env!("CARGO_PKG_VERSION"),
         VIEWS.join(", ")
     )
 }

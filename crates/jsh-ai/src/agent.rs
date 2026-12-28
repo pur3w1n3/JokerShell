@@ -255,41 +255,53 @@ pub async fn run_agent(
             tools: tools.clone(),
             thinking_effort: limits.thinking_effort,
         };
+        let round_text_acc = std::sync::Mutex::new(String::new());
+        let round_calls_acc = std::sync::Mutex::new(Vec::<ToolCall>::new());
+        let stream_error_acc = std::sync::Mutex::new(None::<String>);
+        let on_event = |ev: StreamEvent| match ev {
+            StreamEvent::Thinking(t) => {
+                sink(AgentEvent::Thinking(t));
+            }
+            StreamEvent::Token(t) => {
+                round_text_acc
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_str(&t);
+                sink(AgentEvent::Token(t));
+            }
+            StreamEvent::ToolCall(call) => {
+                round_calls_acc
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(call);
+            }
+            StreamEvent::Done => {}
+            StreamEvent::Error(e) => {
+                sink(AgentEvent::Notice(format!("供应商流式错误：{e}")));
+                *stream_error_acc.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+            }
+        };
         let response = tokio::select! {
             _ = cancel.cancelled() => {
                 return finish(rounds, calls, AgentStopReason::Cancelled, &text_all);
             }
-            r = provider.chat_stream(&request) => r,
+            r = provider.chat_stream_live(&request, &on_event) => r,
         };
-        let events = match response {
-            Ok(events) => events,
-            Err(e) => {
-                sink(AgentEvent::Notice(format!("LLM 请求失败：{e}")));
-                return finish(rounds, calls, AgentStopReason::ProviderError, &text_all);
-            }
-        };
-
-        let mut round_text = String::new();
-        let mut round_calls: Vec<ToolCall> = Vec::new();
-        let mut stream_error: Option<String> = None;
-        for ev in events {
-            match ev {
-                StreamEvent::Thinking(t) => {
-                    sink(AgentEvent::Thinking(t));
-                }
-                StreamEvent::Token(t) => {
-                    round_text.push_str(&t);
-                    text_all.push_str(&t);
-                    sink(AgentEvent::Token(t));
-                }
-                StreamEvent::ToolCall(call) => round_calls.push(call),
-                StreamEvent::Done => break,
-                StreamEvent::Error(e) => {
-                    sink(AgentEvent::Notice(format!("供应商流式错误：{e}")));
-                    stream_error = Some(e);
-                }
-            }
+        if let Err(e) = response {
+            sink(AgentEvent::Notice(format!("LLM 请求失败：{e}")));
+            return finish(rounds, calls, AgentStopReason::ProviderError, &text_all);
         }
+
+        let round_text = round_text_acc
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        text_all.push_str(&round_text);
+        let mut round_calls = round_calls_acc
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let stream_error = stream_error_acc
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
 
         // 流里报错时这一轮不完整：既不能当作正常完成，也不能执行残缺的工具调用。
         if let Some(e) = stream_error {

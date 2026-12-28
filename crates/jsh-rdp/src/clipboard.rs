@@ -17,8 +17,28 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
+
+static DEFAULT_DROP_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+/// 设置 RDP 剪贴板远端文件默认落地目录（替代修改进程全局环境变量 `JSH_RDP_DROP_DIR`）。
+pub fn set_default_drop_dir(dir: PathBuf) {
+    let mut guard = DEFAULT_DROP_DIR
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(dir);
+}
+
+fn default_drop_dir() -> Option<PathBuf> {
+    DEFAULT_DROP_DIR
+        .get()
+        .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// 单次远端剪贴板批量自动接收的总字节配额上限（512 MiB），防止恶意服务端打满本地磁盘。
+const MAX_TOTAL_TRANSFER_BYTES: u64 = 512 * 1024 * 1024;
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend};
 use ironrdp_cliprdr::pdu::{
@@ -234,6 +254,8 @@ struct RemoteTransfer {
     /// 已收到 SIZE 响应的当前文件大小（None = 正在等待 SIZE）。
     size: Option<u64>,
     written: u64,
+    /// 本批次已累计写入字节数（受 `MAX_TOTAL_TRANSFER_BYTES` 限制）。
+    total_written: u64,
     file: Option<File>,
     /// 当前正在写入的文件路径：失败/中止时删除半成品，避免它被当作完整文件写进剪贴板。
     path: Option<PathBuf>,
@@ -287,6 +309,7 @@ impl JshClipboardBackend {
     pub(crate) fn new(signal_tx: ClipboardSignalTx, event_tx: tmpsc::Sender<RdpEvent>) -> Self {
         let drop_dir = std::env::var_os("JSH_RDP_DROP_DIR")
             .map(PathBuf::from)
+            .or_else(default_drop_dir)
             .unwrap_or_else(|| std::env::temp_dir().join("jokershell-rdp-drop"));
         Self {
             local_text: None,
@@ -463,6 +486,7 @@ impl JshClipboardBackend {
             data_id,
             size: None,
             written: 0,
+            total_written: 0,
             file: None,
             path: None,
             skipped: 0,
@@ -953,7 +977,13 @@ impl CliprdrBackend for JshClipboardBackend {
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
         // 远端请求本地文件内容：优先按 clipDataId 从锁定快照读取，防止传输期间
         // 本地剪贴板变化导致读错文件或中断；无锁时回退当前本地文件列表。
-        let idx = request.index.max(0) as usize;
+        // 负索引直接拒绝，绝不静默钳位为 0。
+        let Ok(idx) = usize::try_from(request.index) else {
+            self.post(ClipboardMessage::SendFileContentsResponse(
+                FileContentsResponse::new_error(request.stream_id),
+            ));
+            return;
+        };
         let source = request
             .data_id
             .and_then(|id| self.locked_local_files.get(&id))
@@ -1043,6 +1073,15 @@ impl CliprdrBackend for JshClipboardBackend {
                     self.advance_file();
                     return;
                 }
+                if rt.total_written.saturating_add(size) > MAX_TOTAL_TRANSFER_BYTES {
+                    warn!(
+                        "远端剪贴板批量接收累计大小超限（已写 {} + 当前 {} > 上限 {}），跳过",
+                        rt.total_written, size, MAX_TOTAL_TRANSFER_BYTES
+                    );
+                    rt.skipped += 1;
+                    self.advance_file();
+                    return;
+                }
                 let desc = &rt.files[rt.index];
                 let name = safe_file_name(&desc.name);
                 // Windows 保留设备名（CON/NUL/COM1…）会让 File::create 打开设备而不是
@@ -1104,6 +1143,7 @@ impl CliprdrBackend for JshClipboardBackend {
                     return;
                 }
                 rt.written += take as u64;
+                rt.total_written = rt.total_written.saturating_add(take as u64);
                 if data.len() as u64 > remaining {
                     warn!(
                         "远端文件数据超过宣告大小 {size} 字节，已截断（本次收到 {} 字节）",

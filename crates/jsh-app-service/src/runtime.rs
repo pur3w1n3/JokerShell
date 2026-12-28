@@ -214,14 +214,19 @@ impl McpRegistry {
         )
         .await?;
         let info = conn.server_info.clone();
-        self.conns
-            .lock()
-            .await
-            .insert(id.to_string(), Arc::new(conn));
+        {
+            let mut guard = self.conns.lock().await;
+            if guard.contains_key(id) {
+                drop(guard);
+                let _ = conn.shutdown().await;
+                return Err(jsh_core::DomainError::user("该 MCP 服务器已连接"));
+            }
+            guard.insert(id.to_string(), Arc::new(conn));
+        }
         // 资源范围随连接一并登记；重连（先 disconnect）时自动刷新为最新设置。
         self.scopes
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_string(), cfg.scope.clone());
         Ok(info)
     }
@@ -1013,18 +1018,18 @@ impl AppRuntime {
         let runtime = Arc::clone(self);
         let bus = self.bus.clone();
         let runs = self.ai_runs.clone();
-        // 会话 → 主机快照：AI 工具调用带显式 sid 时据此判定 scope，
-        // 不能只用发起提问的会话（否则 allowed_hosts 白名单可被换 sid 绕过）。
-        let session_hosts: Arc<std::collections::HashMap<u64, String>> = Arc::new(
-            self.sessions
+        // 动态会话 → 主机查询器：AI 多轮工具调用带显式 sid（含中途新建会话）时实时判定 scope，
+        // 避免静态快照漏判或被换 sid 绕过 allowed_hosts 白名单。
+        let runtime_for_lookup = Arc::clone(&runtime);
+        let session_hosts: crate::ai_agent::SessionHostLookup = Arc::new(move |sid| {
+            let store = runtime_for_lookup.store.as_ref()?;
+            let session = runtime_for_lookup
+                .sessions
                 .sessions()
                 .into_iter()
-                .filter_map(|s| {
-                    let host = self.store.as_ref()?.profile(s.profile_id)?.host;
-                    Some((s.id.get(), host))
-                })
-                .collect(),
-        );
+                .find(|s| s.id.get() == sid)?;
+            Some(store.profile(session.profile_id)?.host)
+        });
         let mut limits = jsh_ai::AgentLimits::from_settings(
             settings.auto_tools.max_rounds,
             settings.auto_tools.max_calls,
@@ -1805,59 +1810,56 @@ impl AppRuntime {
                 let runs = self.ai_runs.clone();
                 let cancel = run.cancel.clone();
                 tokio::spawn(async move {
-                    let mut failed = false;
+                    let failed = std::sync::atomic::AtomicBool::new(false);
                     let mut cancelled = false;
                     let req = jsh_ai::ChatRequest::text(msgs).with_thinking(thinking_effort);
+                    let on_event = |ev: jsh_ai::StreamEvent| {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        match ev {
+                            jsh_ai::StreamEvent::Thinking(text) => {
+                                bus.publish(Event::AiThinking {
+                                    request_id,
+                                    session_id: context,
+                                    text,
+                                });
+                            }
+                            jsh_ai::StreamEvent::Token(token) => {
+                                bus.publish(Event::AiToken {
+                                    request_id,
+                                    session_id: context,
+                                    token,
+                                });
+                            }
+                            jsh_ai::StreamEvent::Done => {}
+                            jsh_ai::StreamEvent::ToolCall(call) => {
+                                bus.publish(Event::Info {
+                                    message: format!(
+                                        "AI 提议调用工具 {}，但自动工具调用未开启，已忽略。",
+                                        call.name
+                                    ),
+                                });
+                            }
+                            jsh_ai::StreamEvent::Error(e) => {
+                                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                bus.publish(Event::Error {
+                                    request_id,
+                                    error: jsh_core::DomainError::protocol("ai", e),
+                                });
+                            }
+                        }
+                    };
                     let response = tokio::select! {
                         _ = cancel.cancelled() => {
                             cancelled = true;
                             Err(jsh_core::DomainError::Cancelled)
                         }
-                        r = provider.chat_stream(&req) => r,
+                        r = provider.chat_stream_live(&req, &on_event) => r,
                     };
+                    let mut failed = failed.load(std::sync::atomic::Ordering::Relaxed);
                     match response {
-                        Ok(events) => {
-                            for ev in events {
-                                if cancel.is_cancelled() {
-                                    cancelled = true;
-                                    break;
-                                }
-                                match ev {
-                                    jsh_ai::StreamEvent::Thinking(text) => {
-                                        bus.publish(Event::AiThinking {
-                                            request_id,
-                                            session_id: context,
-                                            text,
-                                        });
-                                    }
-                                    jsh_ai::StreamEvent::Token(token) => {
-                                        bus.publish(Event::AiToken {
-                                            request_id,
-                                            session_id: context,
-                                            token,
-                                        });
-                                    }
-                                    jsh_ai::StreamEvent::Done => break,
-                                    jsh_ai::StreamEvent::ToolCall(call) => {
-                                        // 未启用自动工具调用：忽略模型提议的工具调用，
-                                        // 只用文本作答，避免在用户不知情时执行。
-                                        bus.publish(Event::Info {
-                                            message: format!(
-                                                "AI 提议调用工具 {}，但自动工具调用未开启，已忽略。",
-                                                call.name
-                                            ),
-                                        });
-                                    }
-                                    jsh_ai::StreamEvent::Error(e) => {
-                                        failed = true;
-                                        bus.publish(Event::Error {
-                                            request_id,
-                                            error: jsh_core::DomainError::protocol("ai", e),
-                                        });
-                                    }
-                                }
-                            }
-                        }
+                        Ok(()) => {}
                         Err(jsh_core::DomainError::Cancelled) => {}
                         Err(e) => {
                             failed = true;
@@ -3639,6 +3641,10 @@ impl AppRuntime {
 
     pub fn sessions_snapshot(&self) -> Vec<jsh_core::Session> {
         self.sessions.sessions()
+    }
+
+    pub fn has_sessions(&self) -> bool {
+        !self.sessions.sessions().is_empty()
     }
 
     pub fn store_ref(&self) -> Option<&Arc<AppStore>> {

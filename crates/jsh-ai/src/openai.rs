@@ -281,6 +281,19 @@ impl LlmProvider for OpenAiProvider {
     }
 
     async fn chat_stream(&self, request: &ChatRequest) -> Result<Vec<StreamEvent>> {
+        let events = std::sync::Mutex::new(Vec::new());
+        self.chat_stream_live(request, &|ev| {
+            events.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        })
+        .await?;
+        Ok(events.into_inner().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    async fn chat_stream_live(
+        &self,
+        request: &ChatRequest,
+        on_event: &(dyn Fn(StreamEvent) + Send + Sync),
+    ) -> Result<()> {
         let url = format!(
             "{}/chat/completions",
             self.config.base_url.trim_end_matches('/')
@@ -326,9 +339,9 @@ impl LlmProvider for OpenAiProvider {
         }
 
         let mut stream = response.bytes_stream();
-        let mut events = Vec::new();
         let mut decoder = SseDecoder::default();
         let mut assembler = ToolCallAssembler::default();
+        let mut batch = Vec::new();
         // 空闲超时：连接建立后服务端长时间不发送数据时，不能无限挂起调用方。
         const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
         loop {
@@ -347,13 +360,19 @@ impl LlmProvider for OpenAiProvider {
             decoder.push(&chunk)?;
             let mut done = false;
             while let Some(block) = decoder.next_block() {
-                if events_from_block(&block, &mut events, &mut assembler) {
-                    return Ok(events);
+                batch.clear();
+                let had_error = events_from_block(&block, &mut batch, &mut assembler);
+                for ev in batch.drain(..) {
+                    if matches!(ev, StreamEvent::Done) {
+                        done = true;
+                    } else {
+                        on_event(ev);
+                    }
                 }
-                // 收到 [DONE] 即响应完整：不能等服务器关连接，
-                // keep-alive 连接会让已完成的回答最终以超时报错。
-                if events.iter().any(|e| matches!(e, StreamEvent::Done)) {
-                    done = true;
+                if had_error {
+                    return Ok(());
+                }
+                if done {
                     break;
                 }
             }
@@ -362,17 +381,19 @@ impl LlmProvider for OpenAiProvider {
             }
         }
         if let Some(block) = decoder.finish() {
-            events_from_block(&block, &mut events, &mut assembler);
+            batch.clear();
+            events_from_block(&block, &mut batch, &mut assembler);
+            for ev in batch.drain(..) {
+                if !matches!(ev, StreamEvent::Done) {
+                    on_event(ev);
+                }
+            }
         }
-        // 工具调用分片在流结束后才完整：按首次出现的位置插回，保持与文本的顺序。
-        for (at, call) in assembler.finish().into_iter().rev() {
-            let at = at.min(events.len());
-            events.insert(at, StreamEvent::ToolCall(call));
+        for (_, call) in assembler.finish() {
+            on_event(StreamEvent::ToolCall(call));
         }
-        if !events.iter().any(|e| matches!(e, StreamEvent::Done)) {
-            events.push(StreamEvent::Done);
-        }
-        Ok(events)
+        on_event(StreamEvent::Done);
+        Ok(())
     }
 }
 

@@ -14,6 +14,9 @@ use jsh_mcp::AuthDecision;
 
 use crate::runtime::{AiRunControl, McpRegistry, McpToolEntry};
 
+/// 动态会话主机查询回调：替代启动前静态快照，确保多轮 Agent 中途打开的新会话也能正确校验 scope。
+pub type SessionHostLookup = Arc<dyn Fn(u64) -> Option<String> + Send + Sync>;
+
 /// MCP 工具宿主：每次 AI 请求创建一个，固定该请求的会话/主机上下文。
 #[allow(dead_code)]
 pub struct McpAgentHost {
@@ -23,8 +26,8 @@ pub struct McpAgentHost {
     run: Arc<AiRunControl>,
     /// 本轮工具目录（已按 scope/策略过滤并排序）。
     entries: Vec<McpToolEntry>,
-    /// 会话 id → 目标主机（AI 运行开始时的快照，用于显式 sid 的 scope 判定）。
-    session_hosts: Arc<HashMap<u64, String>>,
+    /// 会话 id → 目标主机动态查询器（用于显式 sid 的 scope 判定）。
+    session_hosts: SessionHostLookup,
     /// 公开名 ↔ 来源映射；`tools()` 首次调用时填充。
     names: Mutex<ToolNameMap>,
 }
@@ -35,7 +38,7 @@ impl McpAgentHost {
         host: String,
         run: Arc<AiRunControl>,
         entries: Vec<McpToolEntry>,
-        session_hosts: Arc<HashMap<u64, String>>,
+        session_hosts: SessionHostLookup,
     ) -> Self {
         Self {
             mcp,
@@ -179,7 +182,7 @@ impl AgentToolHost for McpAgentHost {
 /// 参数存在但类型/格式不对时返回错误，绝不静默跳过主机检查：
 /// 模型常把 sid 写成数字，跳过检查会让工具在另一台主机上执行。
 fn explicit_target_host(
-    session_hosts: &HashMap<u64, String>,
+    session_hosts: &SessionHostLookup,
     args: &serde_json::Value,
 ) -> Result<Option<String>, String> {
     let Some(value) = ["sid", "sessionId", "session"]
@@ -195,7 +198,7 @@ fn explicit_target_host(
             let sid = raw
                 .parse::<u64>()
                 .map_err(|_| format!("无效的会话 id: {raw}"))?;
-            Ok(Some(session_hosts.get(&sid).cloned().unwrap_or_default()))
+            Ok(Some(session_hosts(sid).unwrap_or_default()))
         }
         other => Err(format!("会话 id 必须是字符串，收到: {other}")),
     }
@@ -288,7 +291,7 @@ pub struct BuiltinAgentHost {
     host: String,
     policy: jsh_ai::AiAccessPolicy,
     run: Arc<AiRunControl>,
-    session_hosts: Arc<HashMap<u64, String>>,
+    session_hosts: SessionHostLookup,
 }
 
 impl BuiltinAgentHost {
@@ -298,7 +301,7 @@ impl BuiltinAgentHost {
         host: String,
         policy: jsh_ai::AiAccessPolicy,
         run: Arc<AiRunControl>,
-        session_hosts: Arc<HashMap<u64, String>>,
+        session_hosts: SessionHostLookup,
     ) -> Self {
         Self {
             runtime,
@@ -793,7 +796,7 @@ mod tests {
             "srv.example".into(),
             Arc::new(AiRunControl::new(None)),
             entries,
-            Arc::new(HashMap::new()),
+            Arc::new(|_| None),
         )
     }
 
@@ -862,9 +865,9 @@ mod tests {
     /// 显式 sid 要按该会话自己的主机判定；未知会话返回空主机（fail-closed）。
     #[test]
     fn explicit_sid_maps_to_its_own_host() {
-        let mut hosts = HashMap::new();
-        hosts.insert(7u64, "prod-1".to_string());
-        let hosts = Arc::new(hosts);
+        let mut map = std::collections::HashMap::new();
+        map.insert(7u64, "prod-1".to_string());
+        let hosts: SessionHostLookup = Arc::new(move |sid| map.get(&sid).cloned());
         assert_eq!(
             explicit_target_host(&hosts, &serde_json::json!({ "sid": "7" })).unwrap(),
             Some("prod-1".to_string())

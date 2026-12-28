@@ -17,14 +17,14 @@ export global Theme {
     in-out property <string> ui-font-family: "Segoe UI";
     /// Modal overlay scrim color (with alpha, set from Rust).
     in-out property <color> scrim: #0a0f14;
-    // ── 毛玻璃 / 液态玻璃特效参数（对应原版 CSS backdrop-filter 与 inset 高光）──
-    /// 全屏模态遮罩的毛玻璃模糊半径（原版 .jsh-overlay: blur(8px)）。
-    in-out property <length> blur-scrim: 8px;
-    /// 顶栏 / 浮层卡片的毛玻璃模糊半径（原版 backdrop-blur / backdrop-blur-sm）。
-    in-out property <length> blur-bar: 8px;
-    in-out property <length> blur-sm: 4px;
-    /// 对话框面板的毛玻璃模糊半径（原版 backdrop-blur-md: 12px）。
-    in-out property <length> blur-panel: 12px;
+    // ── 毛玻璃 / 液态玻璃特效参数 ──
+    // 当前桌面端使用 Skia CPU 软件渲染（renderer-skia-software），全屏/双层 backdrop-blur
+    // 在高频终端刷新、RDP 画面与弹窗动画下会造成严重 CPU 栅格化卡顿；默认关闭模糊半径，
+    // 保留半透明 scrim 与 1px 玻璃高光边框以兼顾质感与流畅度。
+    in-out property <length> blur-scrim: 0px;
+    in-out property <length> blur-bar: 0px;
+    in-out property <length> blur-sm: 0px;
+    in-out property <length> blur-panel: 0px;
     /// 玻璃顶边 1px 白色高光（原版 inset 0 1px 0 rgba(255,255,255,6~7%)）。
     in-out property <color> glass-highlight: #ffffff12;
     /// 主按钮强调色辉光（原版 shadow-[0_4px_14px_-6px_var(--color-accent)]）。

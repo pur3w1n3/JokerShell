@@ -1228,7 +1228,7 @@ fn phase_ui(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String> {
         .find(|p| p.name == "multi-key-jump")
         .ok_or("保存多私钥/跳板机连接失败")?;
     let detail = svc.get_profile(&saved_multi.id)?;
-    let otp_env = std::env::var("JSH_SSH_OTP").ok();
+    let otp_env = jsh_app_service::commands::peek_ssh_otp();
     let _ = svc.set_ssh_otp("");
     if let Some(id) = card_id_by_name(ui, "multi-key-jump") {
         ui.invoke_delete_connection(id);

@@ -1,6 +1,6 @@
 [package]
 name = "jokershell-desktop"
-version = "0.0.5"
+version = "0.0.6"
 edition = "2021"
 publish = false
 description = "JokerShell native desktop shell (Rust + Slint 1.19.1 + Winit + Skia CPU), driven by the shared jsh-app-service"
@@ -58,6 +58,23 @@ codegen-units = 16
 debug = false
 strip = true
 panic = "abort"
+
+# CPU 像素合成、帧解码与终端渲染热点 crate 保持 opt-level = 3（启用自动向量化与内联），
+# 其余代码保持 opt-level = "z" 以控制单文件体积。
+[profile.release.package.jsh-frame-view]
+opt-level = 3
+
+[profile.release.package.jsh-vnc]
+opt-level = 3
+
+[profile.release.package.jsh-gfx]
+opt-level = 3
+
+[profile.release.package.jsh-terminal-view]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
 
 [profile.dev]
 debug = 1

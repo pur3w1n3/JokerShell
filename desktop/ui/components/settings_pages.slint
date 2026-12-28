@@ -194,9 +194,12 @@ export component SettingsOtherPages inherits VerticalLayout {
     in property <bool> vault-unlocked: false;
     in property <bool> vault-busy: false;
     in-out property <string> vault-pass: "";
+    in-out property <bool> vault-reset-confirm: false;
+    in-out property <bool> vault-reset-delete-profiles: false;
     callback vault-init();
     callback vault-unlock();
     callback vault-lock();
+    callback vault-reset(bool);
 
     // Two-way text mirrors for the AI form fields (kept in sync with ai-form).
     in-out property <string> ai-base-url: "";
@@ -1575,16 +1578,21 @@ export component SettingsOtherPages inherits VerticalLayout {
                     wrap: word-wrap;
                 }
                 HorizontalLayout {
-                    alignment: start;
                     cross-axis-alignment: center;
                     spacing: 8px;
                     TextField {
                         horizontal-stretch: 1;
+                        min-width: 180px;
                         height: 32px;
                         text <=> root.vault-pass;
-                        placeholder: root.vault-initialized ? "主口令" : "设置主口令（至少 8 个字符）";
+                        placeholder: root.vault-initialized ? "请输入主口令" : "设置主口令（至少 8 个字符）";
                         password: true;
                         font-size: 12;
+                        accepted => {
+                            if (!root.vault-busy) {
+                                if (root.vault-initialized) { root.vault-unlock(); } else { root.vault-init(); }
+                            }
+                        }
                     }
                     Rectangle {
                         height: 32px;
@@ -1609,6 +1617,32 @@ export component SettingsOtherPages inherits VerticalLayout {
                             color: Theme.on-accent;
                         }
                     }
+                    if root.vault-initialized : Rectangle {
+                        height: 32px;
+                        width: fbtn.width + 20px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.danger.with-alpha(0.5);
+                        background: fbtn-ta.has-hover ? Theme.danger.with-alpha(0.18) : Theme.danger.with-alpha(0.08);
+                        fbtn-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            enabled: !root.vault-busy;
+                            clicked => {
+                                if (!root.vault-busy) {
+                                    root.vault-reset-delete-profiles = false;
+                                    root.vault-reset-confirm = true;
+                                }
+                            }
+                        }
+                        fbtn := Text {
+                            x: 10px;
+                            y: (parent.height - self.height) / 2;
+                            text: "忘记密码";
+                            font-size: 11.5px * Theme.text-scale;
+                            font-weight: 600;
+                            color: Theme.danger;
+                        }
+                    }
                 }
             }
 
@@ -1619,6 +1653,32 @@ export component SettingsOtherPages inherits VerticalLayout {
                 Chip {
                     label: root.vault-busy ? "处理中…" : "锁定保险库";
                     clicked => { if (!root.vault-busy) { root.vault-lock(); } }
+                }
+                Rectangle {
+                    height: 26px;
+                    width: rchip.width + 18px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.danger.with-alpha(0.5);
+                    background: rchip-ta.has-hover ? Theme.danger.with-alpha(0.18) : Theme.danger.with-alpha(0.08);
+                    rchip-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        enabled: !root.vault-busy;
+                        clicked => {
+                            if (!root.vault-busy) {
+                                root.vault-reset-delete-profiles = false;
+                                root.vault-reset-confirm = true;
+                            }
+                        }
+                    }
+                    rchip := Text {
+                        x: 9px;
+                        y: (parent.height - self.height) / 2;
+                        text: "重置保险库";
+                        font-size: 11px * Theme.text-scale;
+                        font-weight: 600;
+                        color: Theme.danger;
+                    }
                 }
                 Text {
                     text: "修改主口令 / 加密导出等需要主口令；锁定后内存 DK 被清除，下次保存凭证前需重新解锁。";

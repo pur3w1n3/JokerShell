@@ -15,9 +15,15 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use jsh_core::{DomainError, Result};
+use zeroize::Zeroizing;
 
 /// 自动解锁密钥文件名（位于数据目录下）。
 pub const DK_FILE_NAME: &str = "vault.key";
+
+#[cfg(windows)]
+const DPAPI_PREFIX: &str = "dpapi:";
+#[cfg(windows)]
+const DPAPI_ENTROPY: &[u8] = b"jokershell-vault-dk-v1";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -25,13 +31,31 @@ fn dk_path(dir: &Path) -> std::path::PathBuf {
     dir.join(DK_FILE_NAME)
 }
 
-/// DK → 64 位小写 hex（与 keyring 旧格式一致，便于人工核对/迁移）。
-fn hex(bytes: &[u8; 32]) -> String {
-    let mut s = String::with_capacity(64);
+fn hex_bytes(bytes: &[u8]) -> Zeroizing<String> {
+    let mut s = Zeroizing::new(String::with_capacity(bytes.len() * 2));
     for b in bytes {
         s.push_str(&format!("{b:02x}"));
     }
     s
+}
+
+fn unhex_bytes(text: &str) -> Option<Zeroizing<Vec<u8>>> {
+    if text.is_empty() || text.len() % 2 != 0 || !text.is_ascii() {
+        return None;
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(text.len() / 2));
+    for chunk in text.as_bytes().chunks_exact(2) {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// DK → 64 位小写 hex（使用 Zeroizing 防止离开作用域后明文残留堆内存）。
+#[cfg(any(not(windows), test))]
+fn hex(bytes: &[u8; 32]) -> Zeroizing<String> {
+    hex_bytes(bytes)
 }
 
 /// 64 位 hex → DK。非 ASCII 直接拒绝：按字节切分前必须确认落在 UTF-8 字符边界上，
@@ -40,13 +64,115 @@ fn unhex(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 || !text.is_ascii() {
         return None;
     }
-    let mut out = [0u8; 32];
-    for (i, chunk) in text.as_bytes().chunks_exact(2).enumerate() {
-        let hi = (chunk[0] as char).to_digit(16)?;
-        let lo = (chunk[1] as char).to_digit(16)?;
-        out[i] = ((hi << 4) | lo) as u8;
+    let bytes = unhex_bytes(text)?;
+    let arr: &[u8; 32] = bytes.as_slice().try_into().ok()?;
+    Some(*arr)
+}
+
+#[cfg(windows)]
+fn dpapi_protect(plain: &[u8; 32]) -> Result<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: plain.len() as u32,
+        pbData: plain.as_ptr() as *mut u8,
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: DPAPI_ENTROPY.len() as u32,
+        pbData: DPAPI_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            std::ptr::null(),
+            &entropy_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return Err(DomainError::storage(format!(
+            "Windows DPAPI 加密本地 DK 失败: {}",
+            std::io::Error::last_os_error()
+        )));
     }
-    Some(out)
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let protected = slice.to_vec();
+    unsafe {
+        LocalFree(out_blob.pbData as _);
+    }
+    Ok(protected)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(cipher: &[u8]) -> Option<[u8; 32]> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    if cipher.is_empty() {
+        return None;
+    }
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: cipher.len() as u32,
+        pbData: cipher.as_ptr() as *mut u8,
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: DPAPI_ENTROPY.len() as u32,
+        pbData: DPAPI_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            &entropy_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize) };
+    let result: Option<[u8; 32]> = slice.try_into().ok();
+    // 释放系统缓冲区前先清零明文密钥。
+    for b in slice.iter_mut() {
+        *b = 0;
+    }
+    unsafe {
+        LocalFree(out_blob.pbData as _);
+    }
+    result
+}
+
+fn encode_dk_for_disk(key: &[u8; 32]) -> Result<Zeroizing<String>> {
+    #[cfg(windows)]
+    {
+        let blob = dpapi_protect(key)?;
+        let hex_blob = hex_bytes(&blob);
+        let mut out = Zeroizing::new(String::with_capacity(DPAPI_PREFIX.len() + hex_blob.len()));
+        out.push_str(DPAPI_PREFIX);
+        out.push_str(&hex_blob);
+        Ok(out)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(hex(key))
+    }
 }
 
 /// 临时文件路径：与最终文件同目录，保证 rename 是同一文件系统内的原子替换。
@@ -92,7 +218,8 @@ pub fn save_dk(dir: &Path, key: &[u8; 32]) -> Result<()> {
         let mut file = options
             .open(&tmp)
             .map_err(|e| DomainError::storage(format!("创建临时 DK 文件失败: {e}")))?;
-        file.write_all(hex(key).as_bytes())
+        let encoded = encode_dk_for_disk(key)?;
+        file.write_all(encoded.as_bytes())
             .map_err(|e| DomainError::storage(format!("写入 DK 失败: {e}")))?;
         file.sync_all()
             .map_err(|e| DomainError::storage(format!("刷新 DK 文件失败: {e}")))?;
@@ -131,8 +258,20 @@ pub fn save_dk(dir: &Path, key: &[u8; 32]) -> Result<()> {
 /// 读取 `dir/vault.key` 并解析出 DK；文件缺失、损坏、权限不足均返回 None（由调用方
 /// 降级为要求输入主口令），绝不 panic。
 pub fn load_dk(dir: &Path) -> Option<[u8; 32]> {
-    let raw = fs::read_to_string(dk_path(dir)).ok()?;
-    unhex(raw.trim())
+    let raw = Zeroizing::new(fs::read_to_string(dk_path(dir)).ok()?);
+    let trimmed = raw.trim();
+    #[cfg(windows)]
+    if let Some(hex_blob) = trimmed.strip_prefix(DPAPI_PREFIX) {
+        let cipher = unhex_bytes(hex_blob)?;
+        return dpapi_unprotect(&cipher);
+    }
+    let dk = unhex(trimmed)?;
+    // 兼容旧版明文 hex：在 Windows 上首次读取成功后透明升级为 DPAPI 加密落盘。
+    #[cfg(windows)]
+    {
+        let _ = save_dk(dir, &dk);
+    }
+    Some(dk)
 }
 
 /// 清除本地 DK（下次启动需重新输入主口令）。
@@ -180,10 +319,20 @@ mod tests {
         let key2 = [0x5au8; 32];
         save_dk(dir.path(), &key2).unwrap();
         assert_eq!(load_dk(dir.path()), Some(key2));
-        assert_eq!(
-            fs::read_to_string(dir.path().join(DK_FILE_NAME)).unwrap(),
-            hex(&key2)
-        );
+        let on_disk = fs::read_to_string(dir.path().join(DK_FILE_NAME)).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(
+                on_disk.starts_with(DPAPI_PREFIX),
+                "Windows 下 vault.key 应以 DPAPI 密文落盘"
+            );
+            assert!(
+                !on_disk.contains(hex(&key2).as_str()),
+                "Windows 下 vault.key 不得包含明文 hex"
+            );
+        }
+        #[cfg(not(windows))]
+        assert_eq!(on_disk, hex(&key2).as_str());
 
         // Windows 上 save_dk 会把文件设为只读；clear_dk 必须先清属性再删除。
         clear_dk(dir.path()).unwrap();
@@ -211,6 +360,22 @@ mod tests {
 
         // 合法长度但含非 hex 字符同样拒绝。
         fs::write(dir.path().join(DK_FILE_NAME), "g".repeat(64)).unwrap();
+        assert!(load_dk(dir.path()).is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn legacy_plaintext_hex_loads_and_upgrades_to_dpapi() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [0x42u8; 32];
+        fs::write(dir.path().join(DK_FILE_NAME), hex(&key).as_bytes()).unwrap();
+        assert_eq!(load_dk(dir.path()), Some(key));
+        let upgraded = fs::read_to_string(dir.path().join(DK_FILE_NAME)).unwrap();
+        assert!(upgraded.starts_with(DPAPI_PREFIX));
+        assert_eq!(load_dk(dir.path()), Some(key));
+        // 篡改 DPAPI 密文应返回 None 而不是 panic。
+        let _ = clear_dk(dir.path());
+        fs::write(dir.path().join(DK_FILE_NAME), "dpapi:deadbeef").unwrap();
         assert!(load_dk(dir.path()).is_none());
     }
 

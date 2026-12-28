@@ -559,6 +559,8 @@ export component SettingsDialog inherits Rectangle {
     in property <bool> vault-unlocked: false;
     in property <bool> vault-busy: false;
     in-out property <string> vault-pass: "";
+    in-out property <bool> vault-reset-confirm: false;
+    in-out property <bool> vault-reset-delete-profiles: false;
     in property <int> active-page: 0;
     in property <AiFormView> ai-form;
     in property <GraphicsFormView> graphics-form;
@@ -615,6 +617,7 @@ export component SettingsDialog inherits Rectangle {
     callback vault-init();
     callback vault-unlock();
     callback vault-lock();
+    callback vault-reset(bool);
     callback shortcut-record(string);
     callback shortcut-reset();
 
@@ -747,7 +750,7 @@ export component SettingsDialog inherits Rectangle {
                     alignment: start;
                     spacing: 1px;
                     Text { text: "系统设置"; font-size: 13px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
-                    Text { text: "v0.0.4"; font-family: "Consolas"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                    Text { text: "v0.0.6"; font-family: "Consolas"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
                 }
             }
 
@@ -1979,9 +1982,12 @@ export component SettingsDialog inherits Rectangle {
                         vault-unlocked: root.vault-unlocked;
                         vault-busy: root.vault-busy;
                         vault-pass <=> root.vault-pass;
+                        vault-reset-confirm <=> root.vault-reset-confirm;
+                        vault-reset-delete-profiles <=> root.vault-reset-delete-profiles;
                         vault-init => { root.vault-init(); }
                         vault-unlock => { root.vault-unlock(); }
                         vault-lock => { root.vault-lock(); }
+                        vault-reset(del) => { root.vault-reset(del); }
                         ai-field-edited(f, v) => { root.ai-field-edited(f, v); }
                         ai-pick(k, v) => { root.ai-pick(k, v); }
                         ai-toggle(f, v) => { root.ai-toggle(f, v); }

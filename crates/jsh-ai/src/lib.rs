@@ -208,6 +208,19 @@ pub trait LlmProvider: Send + Sync {
     }
 
     async fn chat_stream(&self, request: &ChatRequest) -> Result<Vec<StreamEvent>>;
+
+    /// 真流式接口：每解析出增量事件即刻回调 `on_event`，避免等整段响应结束后才吐字。
+    /// 默认回落到 `chat_stream`（供回显或测试桩直接复用）。
+    async fn chat_stream_live(
+        &self,
+        request: &ChatRequest,
+        on_event: &(dyn Fn(StreamEvent) + Send + Sync),
+    ) -> Result<()> {
+        for ev in self.chat_stream(request).await? {
+            on_event(ev);
+        }
+        Ok(())
+    }
 }
 
 /// 纯文本请求的便捷封装（无工具）。

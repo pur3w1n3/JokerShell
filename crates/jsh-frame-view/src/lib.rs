@@ -73,18 +73,18 @@ impl Rect {
         Rect::new(
             left,
             top,
-            (right - left as u32) as u16,
-            (bottom - top as u32) as u16,
+            (right - left as u32).min(u16::MAX as u32) as u16,
+            (bottom - top as u32).min(u16::MAX as u32) as u16,
         )
     }
 
     pub fn intersects(&self, other: &Rect) -> bool {
         !self.is_empty()
             && !other.is_empty()
-            && self.left < other.right() as u16
-            && other.left < self.right() as u16
-            && self.top < other.bottom() as u16
-            && other.top < self.bottom() as u16
+            && (self.left as u32) < other.right()
+            && (other.left as u32) < self.right()
+            && (self.top as u32) < other.bottom()
+            && (other.top as u32) < self.bottom()
     }
 }
 

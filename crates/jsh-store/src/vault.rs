@@ -420,6 +420,36 @@ impl Vault {
         Ok(())
     }
 
+    /// 重置保险库：清除内存 DK、删除本地 `vault.key`，并清空 `vault_credentials` 与 `vault_meta`
+    /// （仅清除加密凭据与主口令，不删除连接配置记录）。重置后 `is_initialized()` 返回 false，
+    /// 用户可立即重新设置新主口令。返回已清除的凭据条数。
+    pub fn reset(&self) -> Result<usize> {
+        let mut guard = self.dk.write();
+        self.lock_epoch.fetch_add(1, Ordering::SeqCst);
+        *guard = None;
+        if let Some(dk_file) = &self.dk_file {
+            let dir = dk_file.parent().unwrap_or_else(|| Path::new("."));
+            crate::local_key::clear_dk(dir)?;
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::storage(format!("保险库锁被污染: {e}")))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| DomainError::storage(format!("开启重置事务失败: {e}")))?;
+        let deleted = tx
+            .execute("DELETE FROM vault_credentials", [])
+            .map_err(|e| DomainError::storage(format!("清空保险库凭据失败: {e}")))?;
+        tx.execute("DELETE FROM vault_meta", [])
+            .map_err(|e| DomainError::storage(format!("清空保险库元数据失败: {e}")))?;
+        tx.commit()
+            .map_err(|e| DomainError::storage(format!("提交重置事务失败: {e}")))?;
+        drop(conn);
+        drop(guard);
+        Ok(deleted)
+    }
+
     /// 修改主口令：验证旧口令后用新 KEK 重新包裹 DK，不重加密凭证。
     pub fn change_passphrase(&self, old: &str, new: &str) -> Result<()> {
         Self::validate_passphrase(new)?;
@@ -1125,5 +1155,39 @@ mod tests {
         let _vault = Vault::open(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "保险库文件权限应为 0600");
+    }
+
+    #[test]
+    fn reset_clears_credentials_and_meta_allowing_reinit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault-reset.db");
+        let vault =
+            Vault::open_with_dk_file(&path, dir.path().join(crate::local_key::DK_FILE_NAME))
+                .unwrap();
+        vault.initialize(PASS).unwrap();
+        let dk = vault.export_key().unwrap();
+        crate::local_key::save_dk(dir.path(), &dk).unwrap();
+        let k = CredentialRef::new("jokershell:test:reset:1");
+        vault
+            .put(
+                &k,
+                &Credential {
+                    username: "root".into(),
+                    secret: Secret::Password("secret".into()),
+                },
+            )
+            .unwrap();
+        assert!(vault.is_initialized());
+        let deleted = vault.reset().unwrap();
+        assert_eq!(deleted, 1);
+        assert!(!vault.is_initialized());
+        assert!(!vault.is_unlocked());
+        assert!(crate::local_key::load_dk(dir.path()).is_none());
+
+        // 重置后可用新主口令重新初始化，旧凭据已清空。
+        vault.initialize("brand-new-passphrase").unwrap();
+        assert!(vault.is_initialized());
+        assert!(vault.is_unlocked());
+        assert!(vault.get(&k).is_err());
     }
 }

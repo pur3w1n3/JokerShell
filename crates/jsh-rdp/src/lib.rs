@@ -10,6 +10,7 @@ pub mod rdpdr;
 
 pub use backend::{make_backend, LegacyRdpBackend, ModernRdpBackend};
 pub use client::{run_client, RdpEvent, RdpInput, RdpSecret};
+pub use clipboard::set_default_drop_dir;
 
 pub use modern::{
     build_connection_request, negotiate, parse_connection_confirm, NegotiatedSecurity,

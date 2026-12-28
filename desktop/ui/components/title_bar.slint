@@ -3,8 +3,13 @@ import { LogoMark, Icon } from "icon.slint";
 
 component WinButton inherits Rectangle {
     in property <string> icon-name;
+    in property <string> label: "";
     in property <bool> danger: false;
     callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
 
     height: 36px;
     width: 46px;
@@ -121,14 +126,17 @@ export component TitleBar inherits Rectangle {
 
         WinButton {
             icon-name: "minus";
+            label: "最小化";
             clicked => { root.minimize(); }
         }
         WinButton {
             icon-name: root.maximized ? "restore" : "square";
+            label: root.maximized ? "还原窗口" : "最大化窗口";
             clicked => { root.maximize(); }
         }
         WinButton {
             icon-name: "close";
+            label: "关闭窗口";
             danger: true;
             clicked => { root.close(); }
         }

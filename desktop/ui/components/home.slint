@@ -1228,12 +1228,12 @@ export component HomePage inherits Rectangle {
                                         }
                                     }
 
-                                    // hover-only edit / group / delete actions
+                                    // edit / group / delete actions (always visible, right-aligned next to star & connect)
                                     HorizontalLayout {
-                                        alignment: start;
+                                        horizontal-stretch: 0;
+                                        alignment: end;
                                         spacing: 2px;
                                         cross-axis-alignment: center;
-                                        opacity: card-ta.has-hover ? 1 : 0;
 
                                         Rectangle {
                                             width: 28px;

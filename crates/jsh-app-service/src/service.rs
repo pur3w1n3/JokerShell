@@ -246,8 +246,8 @@ impl AppService {
             return Err(ServiceError::Config("data_dir 不能为空".into()));
         }
         std::fs::create_dir_all(&data_dir)?;
-        // RDP 剪贴板文件落地目录（jsh-rdp 后端读取该环境变量，默认系统临时目录）。
-        std::env::set_var("JSH_RDP_DROP_DIR", data_dir.join("rdp-drop"));
+        // RDP 剪贴板文件默认落地目录（通过进程内状态设置，避免修改全局环境变量）。
+        jsh_rdp::set_default_drop_dir(data_dir.join("rdp-drop"));
 
         // 全局日志（可选）：默认 ERROR 级别，写 <data_dir>/logs。
         if options.init_logging {
@@ -506,9 +506,14 @@ impl AppService {
             let runtime = self.runtime.clone();
             tasks.push(handle.spawn(async move {
                 loop {
-                    runtime.pump_local().await;
-                    runtime.reap_dead_sessions().await;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if runtime.has_sessions() {
+                        runtime.pump_local().await;
+                        runtime.reap_dead_sessions().await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    } else {
+                        // 无活动会话时降频至 200ms，避免后台 50 Hz 空转唤醒 CPU。
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
                 }
             }));
         }
@@ -614,6 +619,7 @@ impl AppService {
     /// 建议先关闭未结束的会话再调用。Drop 时也会停止剩余任务。
     pub fn shutdown(&self) {
         self.started.store(false, Ordering::SeqCst);
+        self.state.mcp_http.stop_listener();
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         for task in tasks.drain(..) {
             task.abort();
@@ -1730,6 +1736,10 @@ impl AppService {
         commands::vault_lock(&self.state)
     }
 
+    pub fn vault_reset(&self, delete_profiles: bool) -> Result<(), String> {
+        commands::vault_reset(&self.state, delete_profiles)
+    }
+
     pub fn vault_change_passphrase(
         &self,
         old_passphrase: &str,
@@ -2442,6 +2452,38 @@ mod tests {
         service
             .vault_unlock("next-passphrase")
             .expect("unlock with new passphrase");
+
+        // 忘记/重置（默认 delete_profiles=false）：清除存储凭据与主口令，但保留连接记录。
+        let before_profiles = service.list_profiles().len();
+        assert!(before_profiles >= 1);
+        service.vault_reset(false).expect("reset vault keep profiles");
+        assert!(!service.vault_status().initialized);
+        assert!(!service.vault_status().unlocked);
+        assert_eq!(
+            service.list_profiles().len(),
+            before_profiles,
+            "默认重置不得删除连接记录"
+        );
+        service
+            .vault_initialize("reset-passphrase-1")
+            .expect("re-init after reset");
+        {
+            use jsh_core::CredentialStore;
+            assert!(
+                service.vault().expect("vault").get(&credential_ref).is_err(),
+                "旧账户密码应已清除"
+            );
+        }
+
+        // 勾选删除记录（delete_profiles=true）：同时清空连接记录。
+        service
+            .vault_reset(true)
+            .expect("reset vault and delete profiles");
+        assert!(!service.vault_status().initialized);
+        assert!(
+            service.list_profiles().is_empty(),
+            "勾选删除记录时应清空连接记录"
+        );
 
         drop(service);
         let _ = std::fs::remove_dir_all(&dir);

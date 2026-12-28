@@ -198,10 +198,10 @@ async fn read_server_init_name<R: AsyncRead + Unpin>(
 enum VncStream {
     Tcp(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
-    /// 读写分离后的独立读端 + 无锁写通道（避免 read_update 阻塞鼠标/键盘输入）。
+    /// 读写分离后的独立读端 + 有界写通道（避免 read_update 阻塞鼠标/键盘输入，同时防止对端卡死导致内存无界增长）。
     Split {
         read: tokio::io::ReadHalf<Box<VncStream>>,
-        tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     },
     /// TLS 升级期间的临时占位（所有权被移出）。
     Taken,
@@ -210,7 +210,7 @@ enum VncStream {
 /// 独立 VNC 输入写句柄（无锁投递到后台写任务，不与帧读取竞争互斥锁）。
 #[derive(Clone)]
 pub struct VncWriter {
-    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     buttons: Arc<std::sync::atomic::AtomicU8>,
     width: u16,
     height: u16,
@@ -226,9 +226,14 @@ impl VncWriter {
         pdu[1] = buttons;
         pdu[2..4].copy_from_slice(&x.to_be_bytes());
         pdu[4..6].copy_from_slice(&y.to_be_bytes());
-        self.tx
-            .send(pdu.to_vec())
-            .map_err(|_| DomainError::network("vnc", "VNC 写通道已关闭", false))
+        match self.tx.try_send(pdu.to_vec()) {
+            Ok(()) => Ok(()),
+            // 写队列满时丢弃高频率指针事件，避免背压积压旧坐标。
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                Err(DomainError::network("vnc", "VNC 写通道已关闭", false))
+            }
+        }
     }
 
     /// 鼠标移动：保持当前按钮掩码，支持 VNC 窗口拖动与文字框选。
@@ -258,9 +263,14 @@ impl VncWriter {
         pdu[0] = 4;
         pdu[1] = u8::from(down);
         pdu[4..8].copy_from_slice(&keysym.to_be_bytes());
-        self.tx
-            .send(pdu.to_vec())
-            .map_err(|_| DomainError::network("vnc", "VNC 写通道已关闭", false))
+        self.tx.try_send(pdu.to_vec()).map_err(|e| match e {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                DomainError::network("vnc", "VNC 写队列已满", true)
+            }
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                DomainError::network("vnc", "VNC 写通道已关闭", false)
+            }
+        })
     }
 
     /// 发送剪贴板文本（RFB ClientCutText, type 6, Latin-1/UTF-8）。
@@ -272,9 +282,14 @@ impl VncWriter {
         pdu.extend_from_slice(&[0, 0, 0]);
         pdu.extend_from_slice(&len.to_be_bytes());
         pdu.extend_from_slice(bytes);
-        self.tx
-            .send(pdu)
-            .map_err(|_| DomainError::network("vnc", "VNC 写通道已关闭", false))
+        self.tx.try_send(pdu).map_err(|e| match e {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                DomainError::network("vnc", "VNC 写队列已满", true)
+            }
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                DomainError::network("vnc", "VNC 写通道已关闭", false)
+            }
+        })
     }
 
     /// 请求一帧完整更新（供前端画面刷新按钮无锁触发）。
@@ -286,9 +301,14 @@ impl VncWriter {
         req[4..6].copy_from_slice(&0u16.to_be_bytes());
         req[6..8].copy_from_slice(&self.width.to_be_bytes());
         req[8..10].copy_from_slice(&self.height.to_be_bytes());
-        self.tx
-            .send(req.to_vec())
-            .map_err(|_| DomainError::network("vnc", "VNC 写通道已关闭", false))
+        self.tx.try_send(req.to_vec()).map_err(|e| match e {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                DomainError::network("vnc", "VNC 写队列已满", true)
+            }
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                DomainError::network("vnc", "VNC 写通道已关闭", false)
+            }
+        })
     }
 }
 
@@ -316,12 +336,14 @@ impl AsyncWrite for VncStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_write(cx, data),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, data),
-            Self::Split { tx, .. } => match tx.send(data.to_vec()) {
+            Self::Split { tx, .. } => match tx.try_send(data.to_vec()) {
                 Ok(()) => Poll::Ready(Ok(data.len())),
-                Err(_) => Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "VNC 写通道已关闭",
-                ))),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Poll::Ready(Err(
+                    std::io::Error::new(std::io::ErrorKind::WriteZero, "VNC 写队列已满"),
+                )),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "VNC 写通道已关闭"),
+                )),
             },
             Self::Taken => Poll::Ready(Err(std::io::Error::other("VNC 流正在升级 TLS"))),
         }
@@ -687,7 +709,7 @@ impl VncClient {
         }
         let raw = std::mem::replace(&mut self.stream, VncStream::Taken);
         let (read, mut write) = tokio::io::split(Box::new(raw));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(512);
         tokio::spawn(async move {
             let mut batch = Vec::with_capacity(256);
             while let Some(first) = rx.recv().await {

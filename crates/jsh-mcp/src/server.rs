@@ -734,23 +734,37 @@ impl JshMcpServer {
         path: impl Into<std::path::PathBuf>,
     ) -> std::io::Result<std::path::PathBuf> {
         let path = path.into();
-        self.audit.lock().unwrap().set_file(path.clone())?;
+        self.audit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_file(path.clone())?;
         Ok(path)
     }
 
     /// 当前审计文件路径（未设置时为 None）。
     pub fn audit_file(&self) -> Option<std::path::PathBuf> {
-        self.audit.lock().unwrap().file().map(|p| p.to_path_buf())
+        self.audit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .file()
+            .map(|p| p.to_path_buf())
     }
 
     /// 审计记录（最近调用，供 UI/日志查看）。
     pub fn audit_entries(&self) -> Vec<crate::AuditEntry> {
-        self.audit.lock().unwrap().entries().to_vec()
+        self.audit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries()
+            .to_vec()
     }
 
     /// 记录非工具调用的服务端事件（启动授权等）到同一审计出口。
     pub fn record_audit(&self, tool: &str, decision: AuthDecision, summary: &str) {
-        self.audit.lock().unwrap().record(tool, decision, summary);
+        self.audit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(tool, decision, summary);
     }
 
     async fn call(&self, name: &str, args: &Value, ctx: &CallContext) -> Result<Value> {
@@ -764,19 +778,26 @@ impl JshMcpServer {
             description: spec.description.to_string(),
             risk: spec.risk,
         };
-        let decision = self.policy.read().unwrap().decide(&descriptor);
+        let decision = self
+            .policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .decide(&descriptor);
         let result = match decision {
             AuthDecision::Allowed => self.backend.call_tool(name, args, ctx).await,
             AuthDecision::RequiresConfirmation => Err(auth_error(name, spec.risk)),
             AuthDecision::Denied => Err(DomainError::user(format!("工具 {name} 被当前策略拒绝"))),
         };
         let summary = audit_summary(name, &result);
-        self.audit.lock().unwrap().record_with_session(
-            name,
-            decision,
-            &summary,
-            session_hint(args).as_deref(),
-        );
+        self.audit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_with_session(
+                name,
+                decision,
+                &summary,
+                session_hint(args).as_deref(),
+            );
         result
     }
 
@@ -911,9 +932,14 @@ impl JshMcpServer {
                 {
                     // 与 cancel_inflight 使用相同的锁顺序（inflight → early），
                     // 保证「取消先到」不会丢：登记时补查一次暂存的取消。
-                    let mut map = self.inflight.lock().unwrap();
+                    let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
                     map.insert(key.clone(), token.clone());
-                    if self.early_cancelled.lock().unwrap().remove(&key) {
+                    if self
+                        .early_cancelled
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key)
+                    {
                         token.cancel();
                     }
                 }
@@ -946,12 +972,15 @@ impl JshMcpServer {
         let key = id_key(request_id);
         // 持锁完成「查在途 → 否则记入暂存」：读循环与 tools/call 任务并发，
         // 只做一次无锁查询会漏掉尚未登记的请求。
-        let map = self.inflight.lock().unwrap();
+        let map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(token) = map.get(&key) {
             token.cancel();
             return;
         }
-        let mut early = self.early_cancelled.lock().unwrap();
+        let mut early = self
+            .early_cancelled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // 有界：恶意客户端可以发送大量无对应请求的取消通知。
         if early.len() >= 64 {
             early.clear();
@@ -961,7 +990,7 @@ impl JshMcpServer {
 
     /// 请求结束后清理在途表；只在仍是同一个令牌时删除，避免误删复用同 id 的新请求。
     fn finish_inflight(&self, key: &str, token: &CancelToken) {
-        let mut map = self.inflight.lock().unwrap();
+        let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
         if map.get(key).map(|t| t.same(token)).unwrap_or(false) {
             map.remove(key);
         }

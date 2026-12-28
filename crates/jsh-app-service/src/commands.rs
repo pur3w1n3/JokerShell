@@ -1651,14 +1651,19 @@ pub fn get_session_recording(state: &AppState, sid: String) -> Result<String, St
 }
 
 /// 设置一次性 SSH OTP（keyboard-interactive 多因素第二个提示用）。
-/// jsh-ssh 在 KI 认证分支读取 `JSH_SSH_OTP` 后立即清除，避免复用/泄漏。
+/// 存放在 jsh-ssh 进程内内存槽中，KI 认证分支读取后立即消费清除，避免修改全局环境变量。
 pub fn set_ssh_otp(otp: String) -> Result<(), String> {
     if otp.is_empty() {
-        std::env::remove_var("JSH_SSH_OTP");
+        jsh_ssh::set_pending_otp(None);
     } else {
-        std::env::set_var("JSH_SSH_OTP", otp);
+        jsh_ssh::set_pending_otp(Some(&otp));
     }
     Ok(())
+}
+
+/// 只读查看当前待消费的 SSH OTP（供自检测试断言）。
+pub fn peek_ssh_otp() -> Option<String> {
+    jsh_ssh::peek_pending_otp()
 }
 
 /// 开启/关闭 SSH agent forwarding（需本机存在 ssh-agent；默认关闭）。
@@ -5256,6 +5261,25 @@ pub fn vault_lock(state: &AppState) -> Result<(), String> {
     require_vault(&state)?
         .lock()
         .map_err(|e| format!("锁定凭证保险库失败: {e}"))?;
+    Ok(())
+}
+
+/// 重置（或忘记密码后清空）凭证保险库：
+/// - 默认仅删除主口令与已存储的账户密码/私钥等加密凭据，保留全部连接记录；
+/// - 当 `delete_profiles` 为 true 时，同时删除全部已保存的连接记录。
+pub fn vault_reset(state: &AppState, delete_profiles: bool) -> Result<(), String> {
+    let vault = require_vault(&state)?;
+    vault
+        .reset()
+        .map_err(|e| format!("重置凭证保险库失败: {e}"))?;
+    if delete_profiles {
+        if let Some(store) = &state.store {
+            let ids: Vec<jsh_core::ProfileId> = store.profiles().into_iter().map(|p| p.id).collect();
+            for id in ids {
+                let _ = store.delete_profile(id);
+            }
+        }
+    }
     Ok(())
 }
 

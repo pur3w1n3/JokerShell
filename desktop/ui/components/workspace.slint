@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { TabItem, PaneChoice, PaneDivider, PaneProfileChoice, FileRow, TermLine, TransferRow, MetricsView, AiItemRow, AiImageRow, ForwardRow, PathCrumb, TermThemeItem } from "../types.slint";
 import { LogoMark, Icon } from "icon.slint";
@@ -2363,13 +2363,11 @@ export component WorkspacePage inherits Rectangle {
                         color: Theme.txt3;
                     }
 
-                    if root.file-error == "" && root.files.length > 0 : files-scroll := ScrollView {
+                    if root.file-error == "" && root.files.length > 0 : files-scroll := ListView {
                         x: 0;
                         y: 0;
                         width: parent.width;
                         height: parent.height;
-                        vertical-scrollbar-policy: as-needed;
-                        horizontal-scrollbar-policy: always-off;
                         property <int> reveal-tick: root.file-reveal-tick;
                         changed reveal-tick => {
                             if (root.file-reveal-index >= 0) {
@@ -2381,15 +2379,14 @@ export component WorkspacePage inherits Rectangle {
                         }
                         changed content-y => { root.file-scroll-y = -self.content-y / 1px; }
 
-                        VerticalLayout {
-                            alignment: start;
+                        for f in root.files : Rectangle {
                             width: parent.width;
-                            padding-top: 2px;
-                            padding-bottom: 6px;
-                            spacing: 2px;
+                            height: (Theme.compact ? 24px : 28px) * Theme.layout-scale + 2px;
+                            background: transparent;
 
-                            for f in root.files : Rectangle {
+                            Rectangle {
                                 x: 8px;
+                                y: 1px;
                                 width: root.fw - 16px;
                                 height: (Theme.compact ? 24px : 28px) * Theme.layout-scale;
                                 border-radius: 8px;
@@ -4959,7 +4956,6 @@ export component WorkspacePage inherits Rectangle {
                                     spacing: 4px;
 
                                     HorizontalLayout {
-                                        alignment: start;
                                         spacing: 5px;
                                         cross-axis-alignment: center;
                                         Icon {
@@ -5005,7 +5001,6 @@ export component WorkspacePage inherits Rectangle {
                                     }
 
                                     HorizontalLayout {
-                                        alignment: start;
                                         spacing: 6px;
                                         cross-axis-alignment: center;
                                         Rectangle {
@@ -5032,7 +5027,6 @@ export component WorkspacePage inherits Rectangle {
                                     }
 
                                     HorizontalLayout {
-                                        alignment: start;
                                         spacing: 4px;
                                         cross-axis-alignment: center;
                                         Text {

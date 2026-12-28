@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Icon } from "icon.slint";
 import { Chip, CheckRow, TextField, TextArea } from "primitives.slint";
@@ -669,7 +669,7 @@ export component ConnectionEditor inherits Rectangle {
                             spacing: 5px;
                             HorizontalLayout {
                                 spacing: 6px;
-                                alignment: start;
+                                cross-axis-alignment: center;
                                 FieldLabel { text: "私钥内容（PEM / OpenSSH；编辑留空保留原私钥）"; horizontal-stretch: 1; }
                                 Chip { label: "选择私钥文件"; clicked => { root.pick-key-file(-1); } }
                             }
@@ -684,7 +684,7 @@ export component ConnectionEditor inherits Rectangle {
                             FormInput { value <=> root.key-passphrase; placeholder: "私钥口令"; password: true; }
                             HorizontalLayout {
                                 spacing: 6px;
-                                alignment: start;
+                                cross-axis-alignment: center;
                                 FieldLabel { text: "OpenSSH 用户证书（可选，-cert.pub 全文）"; horizontal-stretch: 1; }
                                 Chip { label: "选择证书文件"; clicked => { root.pick-cert-file(); } }
                             }
@@ -709,8 +709,8 @@ export component ConnectionEditor inherits Rectangle {
                                         spacing: 5px;
                                         alignment: start;
                                         HorizontalLayout {
-                                            alignment: start;
                                             spacing: 6px;
+                                            cross-axis-alignment: center;
                                             Text { text: "私钥 #" + (k.index + 2); font-size: 10.5px; color: Theme.txt3; horizontal-stretch: 1; }
                                             Rectangle {
                                                 width: 68px; height: 20px; border-radius: 5px; border-width: 1px; border-color: Theme.line.with-alpha(0.8);
@@ -774,7 +774,7 @@ export component ConnectionEditor inherits Rectangle {
                             spacing: 4px;
                             HorizontalLayout {
                                 spacing: 6px;
-                                alignment: start;
+                                cross-axis-alignment: center;
                                 FieldLabel { text: "Agent 身份（默认全部；未选择 = 尝试全部身份）"; horizontal-stretch: 1; }
                                 if root.agent-rows.length > 0 : Chip { label: "全选"; clicked => { root.agent-select-all(); } }
                                 if root.agent-rows.length > 0 : Chip { label: "全不选"; clicked => { root.agent-select-none(); } }
@@ -1109,7 +1109,8 @@ export component ConnectionEditor inherits Rectangle {
                                         spacing: 5px;
                                         alignment: start;
                                         HorizontalLayout {
-                                            alignment: start; spacing: 6px;
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
                                             Text { text: "跳板 #" + (j.index + 1); font-size: 10.5px; color: Theme.txt3; horizontal-stretch: 1; }
                                             Rectangle {
                                                 width: 24px; height: 20px; border-radius: 5px; border-width: 1px; border-color: Theme.line.with-alpha(0.8);
@@ -2391,76 +2392,68 @@ export component FileEditorDialog inherits Rectangle {
             }
         }
 
-        // JSON 树视图：可折叠节点、复制值/节点由右键菜单之外的按钮完成
-        if !root.loading && root.kind == "text" && root.json-tree : ScrollView {
+        // JSON 树视图：虚拟化 ListView（仅渲染可视行，大 JSON 秒开）
+        if !root.loading && root.kind == "text" && root.json-tree : ListView {
             x: 0;
             y: 88px + (root.find-open ? 34px : 0px);
             width: parent.width;
             height: parent.height - 88px - (root.find-open ? 34px : 0px) - 52px;
-            vertical-scrollbar-policy: as-needed;
-            horizontal-scrollbar-policy: always-off;
-            VerticalLayout {
-                alignment: start;
-                width: parent.width - 8px;
-                padding-top: 6px;
-                padding-bottom: 10px;
-                spacing: 0px;
-                for row in root.json-rows : Rectangle {
-                    height: 22px;
-                    background: row-ta.has-hover ? Theme.raised.with-alpha(0.55) : transparent;
-                    row-ta := TouchArea {
-                        mouse-cursor: row.has-children ? pointer : default;
-                        clicked => { if (row.has-children) { root.json-row-toggle(row.path); } }
+            for row in root.json-rows : Rectangle {
+                width: parent.width;
+                height: 22px;
+                background: row-ta.has-hover ? Theme.raised.with-alpha(0.55) : transparent;
+                row-ta := TouchArea {
+                    mouse-cursor: row.has-children ? pointer : default;
+                    clicked => { if (row.has-children) { root.json-row-toggle(row.path); } }
+                }
+                HorizontalLayout {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    spacing: 4px;
+                    cross-axis-alignment: center;
+                    Rectangle { width: row.depth * 14px; }
+                    if row.has-children : Icon {
+                        name: row.expanded ? "chevron-down" : "chevron-right";
+                        size: 9px;
+                        tint: Theme.txt3;
                     }
-                    HorizontalLayout {
-                        x: 8px;
-                        width: parent.width - 16px;
-                        height: parent.height;
-                        spacing: 4px;
-                        cross-axis-alignment: center;
-                        Rectangle { width: row.depth * 14px; }
-                        if row.has-children : Icon {
-                            name: row.expanded ? "chevron-down" : "chevron-right";
-                            size: 9px;
-                            tint: Theme.txt3;
+                    if !row.has-children : Rectangle { width: 9px; }
+                    Text {
+                        text: row.key;
+                        font-family: "Consolas";
+                        font-size: 11px * Theme.text-scale;
+                        color: row.kind == 0 || row.kind == 1 ? Theme.accent : Theme.txt1;
+                    }
+                    Text {
+                        text: row.preview;
+                        font-family: "Consolas";
+                        font-size: 11px * Theme.text-scale;
+                        color: row.kind == 2 ? Theme.ok : (row.kind == 3 ? Theme.warn : Theme.txt2);
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    if row-ta.has-hover : Rectangle {
+                        height: 18px;
+                        width: 46px;
+                        border-radius: 4px;
+                        background: cv.has-hover ? Theme.raised : transparent;
+                        cv := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.json-copy-value(row.path); }
                         }
-                        if !row.has-children : Rectangle { width: 9px; }
-                        Text {
-                            text: row.key;
-                            font-family: "Consolas";
-                            font-size: 11px * Theme.text-scale;
-                            color: row.kind == 0 || row.kind == 1 ? Theme.accent : Theme.txt1;
+                        Text { text: "复制值"; font-size: 9px; color: cv.has-hover ? Theme.accent : Theme.txt3; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    if row-ta.has-hover : Rectangle {
+                        height: 18px;
+                        width: 56px;
+                        border-radius: 4px;
+                        background: cn.has-hover ? Theme.raised : transparent;
+                        cn := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.json-copy-node(row.path); }
                         }
-                        Text {
-                            text: row.preview;
-                            font-family: "Consolas";
-                            font-size: 11px * Theme.text-scale;
-                            color: row.kind == 2 ? Theme.ok : (row.kind == 3 ? Theme.warn : Theme.txt2);
-                            horizontal-stretch: 1;
-                            overflow: elide;
-                        }
-                        if row-ta.has-hover : Rectangle {
-                            height: 18px;
-                            width: 46px;
-                            border-radius: 4px;
-                            background: cv.has-hover ? Theme.raised : transparent;
-                            cv := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.json-copy-value(row.path); }
-                            }
-                            Text { text: "复制值"; font-size: 9px; color: cv.has-hover ? Theme.accent : Theme.txt3; horizontal-alignment: center; vertical-alignment: center; }
-                        }
-                        if row-ta.has-hover : Rectangle {
-                            height: 18px;
-                            width: 56px;
-                            border-radius: 4px;
-                            background: cn.has-hover ? Theme.raised : transparent;
-                            cn := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.json-copy-node(row.path); }
-                            }
-                            Text { text: "复制节点"; font-size: 9px; color: cn.has-hover ? Theme.accent : Theme.txt3; horizontal-alignment: center; vertical-alignment: center; }
-                        }
+                        Text { text: "复制节点"; font-size: 9px; color: cn.has-hover ? Theme.accent : Theme.txt3; horizontal-alignment: center; vertical-alignment: center; }
                     }
                 }
             }
@@ -2726,20 +2719,19 @@ export component FileEditorDialog inherits Rectangle {
                     }
                 }
             }
-            if root.archive-entries.length > 0 : ScrollView {
+            if root.archive-entries.length > 0 : ListView {
                 x: 0;
                 y: 34px;
                 width: parent.width;
                 height: parent.height - 34px;
-                vertical-scrollbar-policy: as-needed;
-                horizontal-scrollbar-policy: always-off;
-                VerticalLayout {
-                    alignment: start;
-                    width: parent.width - 8px;
-                    padding-top: 4px;
-                    padding-bottom: 8px;
-                    spacing: 1px;
-                    for e in root.archive-entries : Rectangle {
+                for e in root.archive-entries : Rectangle {
+                    width: parent.width;
+                    height: 29px;
+                    background: transparent;
+                    Rectangle {
+                        x: 4px;
+                        y: 0px;
+                        width: parent.width - 12px;
                         height: 28px;
                         border-radius: 6px;
                         background: e-ta.has-hover ? Theme.raised.with-alpha(0.6) : transparent;
@@ -2838,34 +2830,24 @@ export component FileEditorDialog inherits Rectangle {
                     color: Theme.warn;
                 }
             }
-            ScrollView {
+            ListView {
                 x: 0;
                 y: root.hex-truncated ? 24px : 0px;
                 width: parent.width;
                 height: parent.height - (root.hex-truncated ? 24px : 0px);
-                vertical-scrollbar-policy: as-needed;
-                horizontal-scrollbar-policy: as-needed;
-                VerticalLayout {
-                    alignment: start;
+                for r in root.hex-rows : Rectangle {
                     width: max(parent.width, 900px);
-                    padding-top: 10px;
-                    padding-bottom: 10px;
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    spacing: 0px;
-                    for r in root.hex-rows : Rectangle {
-                        height: 19px;
-                        background: hr-ta.has-hover ? Theme.raised.with-alpha(0.5) : transparent;
-                        hr-ta := TouchArea { }
-                        HorizontalLayout {
-                            x: 12px;
-                            height: parent.height;
-                            spacing: 0px;
-                            cross-axis-alignment: center;
-                            Text { text: r.offset; font-family: "Consolas"; font-size: 11px; color: Theme.accent.with-alpha(0.8); }
-                            Text { text: "  " + r.hex; font-family: "Consolas"; font-size: 11px; color: Theme.txt1; }
-                            Text { text: r.ascii; font-family: "Consolas"; font-size: 11px; color: Theme.ok; }
-                        }
+                    height: 19px;
+                    background: hr-ta.has-hover ? Theme.raised.with-alpha(0.5) : transparent;
+                    hr-ta := TouchArea { }
+                    HorizontalLayout {
+                        x: 12px;
+                        height: parent.height;
+                        spacing: 0px;
+                        cross-axis-alignment: center;
+                        Text { text: r.offset; font-family: "Consolas"; font-size: 11px; color: Theme.accent.with-alpha(0.8); }
+                        Text { text: "  " + r.hex; font-family: "Consolas"; font-size: 11px; color: Theme.txt1; }
+                        Text { text: r.ascii; font-family: "Consolas"; font-size: 11px; color: Theme.ok; }
                     }
                 }
             }
@@ -3061,44 +3043,35 @@ export component FileEditorDialog inherits Rectangle {
                 }
             }
 
-            if root.kind == "text" && !root.json-tree && root.view-mode == 2 : ScrollView {
+            if root.kind == "text" && !root.json-tree && root.view-mode == 2 : ListView {
                 x: 0;
                 y: 0;
                 width: parent.width;
                 height: parent.height;
-                vertical-scrollbar-policy: as-needed;
-                horizontal-scrollbar-policy: always-off;
-                VerticalLayout {
-                    alignment: start;
+                for line in root.highlight-lines : HorizontalLayout {
                     width: parent.width;
-                    padding-top: 8px;
-                    padding-bottom: 12px;
+                    height: 20px;
                     spacing: 0px;
-                    for line in root.highlight-lines : HorizontalLayout {
-                        width: parent.width;
-                        height: 20px;
-                        spacing: 0px;
-                        alignment: start;
-                        cross-axis-alignment: center;
-                        Text {
-                            width: 44px;
-                            text: line.number;
-                            font-family: "Consolas";
-                            font-size: 11px;
-                            color: Theme.txt3;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
-                        }
-                        Rectangle { width: 12px; height: 1px; background: transparent; }
-                        if line.t0 != "" : Text { text: line.t0; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k0); vertical-alignment: center; }
-                        if line.t1 != "" : Text { text: line.t1; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k1); vertical-alignment: center; }
-                        if line.t2 != "" : Text { text: line.t2; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k2); vertical-alignment: center; }
-                        if line.t3 != "" : Text { text: line.t3; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k3); vertical-alignment: center; }
-                        if line.t4 != "" : Text { text: line.t4; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k4); vertical-alignment: center; }
-                        if line.t5 != "" : Text { text: line.t5; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k5); vertical-alignment: center; }
-                        if line.t6 != "" : Text { text: line.t6; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k6); vertical-alignment: center; }
-                        if line.t7 != "" : Text { text: line.t7; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k7); vertical-alignment: center; }
+                    alignment: start;
+                    cross-axis-alignment: center;
+                    Text {
+                        width: 44px;
+                        text: line.number;
+                        font-family: "Consolas";
+                        font-size: 11px;
+                        color: Theme.txt3;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
                     }
+                    Rectangle { width: 12px; height: 1px; background: transparent; }
+                    if line.t0 != "" : Text { text: line.t0; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k0); vertical-alignment: center; }
+                    if line.t1 != "" : Text { text: line.t1; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k1); vertical-alignment: center; }
+                    if line.t2 != "" : Text { text: line.t2; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k2); vertical-alignment: center; }
+                    if line.t3 != "" : Text { text: line.t3; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k3); vertical-alignment: center; }
+                    if line.t4 != "" : Text { text: line.t4; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k4); vertical-alignment: center; }
+                    if line.t5 != "" : Text { text: line.t5; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k5); vertical-alignment: center; }
+                    if line.t6 != "" : Text { text: line.t6; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k6); vertical-alignment: center; }
+                    if line.t7 != "" : Text { text: line.t7; font-family: "Consolas"; font-size: 12px; color: root.syntax-color(line.k7); vertical-alignment: center; }
                 }
             }
 
@@ -3124,7 +3097,7 @@ export component FileEditorDialog inherits Rectangle {
                     height: editor-scroll.content-height;
                     background: transparent;
 
-                    Text {
+                    if !root.wrap-on : Text {
                         x: 8px;
                         y: 10px;
                         width: 30px;
@@ -3138,9 +3111,9 @@ export component FileEditorDialog inherits Rectangle {
                         vertical-alignment: top;
                     }
                     editor-input := TextInput {
-                        x: 48px;
+                        x: root.wrap-on ? 12px : 48px;
                         y: 10px;
-                        width: parent.width - 56px;
+                        width: root.wrap-on ? parent.width - 24px : parent.width - 56px;
                         height: parent.height - 20px;
                         text <=> root.content;
                         single-line: false;
@@ -3359,7 +3332,7 @@ export component VaultSetupDialog inherits Rectangle {
                         }
                     }
                     Text {
-                        text: "所有连接密码、私钥和 NT hash 都会用你设置的主口令加密后保存在本地数据库。程序不保存主口令，也没有任何后门或重置入口——一旦忘记，已保存的凭证将永久无法解密，只能删除保险库并重新录入全部连接。";
+                        text: "所有连接密码、私钥和 NT hash 都会用你设置的主口令加密后保存在本地数据库。程序不保存主口令，一旦忘记，已保存的凭证将无法解密；可在「设置 → 安全与数据 → 凭证保险库」选择忘记密码/重置保险库（默认仅清空存储的账户密码并保留连接记录，亦可勾选同时删除记录）。";
                         font-size: 10.5px * Theme.text-scale;
                         color: Theme.txt2;
                         wrap: word-wrap;
@@ -3503,6 +3476,147 @@ export component VaultSetupDialog inherits Rectangle {
                 color: Theme.txt3;
                 horizontal-alignment: center;
                 wrap: word-wrap;
+            }
+        }
+    }
+}
+
+/// 忘记保险库密码 / 重置保险库 二次确认弹框（跨平台通用：Windows / macOS / Linux）。
+/// 默认仅删除已存储的账户密码/私钥与主口令，保留连接记录；可勾选同时删除全部连接记录。
+export component VaultResetDialog inherits Rectangle {
+    in-out property <bool> delete-profiles: false;
+    in property <bool> busy: false;
+    property <bool> ack: false;
+    callback cancel();
+    callback confirm(bool);
+
+    background: Theme.scrim.with-alpha(0.62);
+
+    TouchArea {
+        clicked => {
+            if (!root.busy) {
+                root.ack = false;
+                root.cancel();
+            }
+        }
+    }
+
+    Rectangle {
+        width: Math.min(460px, root.width - 32px);
+        height: rbody.height + 40px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: Theme.danger.with-alpha(0.45);
+        background: Theme.panel.with-alpha(0.97);
+        drop-shadow-blur: 40px;
+        drop-shadow-color: Theme.dialog-shadow;
+        drop-shadow-offset-y: 14px;
+        drop-shadow-spread: -6px;
+
+        TouchArea { }
+
+        rbody := VerticalLayout {
+            alignment: start;
+            x: 20px;
+            y: 20px;
+            width: parent.width - 40px;
+            height: rbody.preferred-height;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: start;
+                spacing: 10px;
+                cross-axis-alignment: center;
+                Icon { name: "alert-triangle"; size: 20px; tint: Theme.danger; }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: "确认重置凭证保险库";
+                        font-size: 15px * Theme.text-scale;
+                        font-weight: 700;
+                        color: Theme.txt1;
+                    }
+                    Text {
+                        text: "忘记主口令或主动重置时可执行此操作";
+                        font-size: 10.5px * Theme.text-scale;
+                        color: Theme.txt3;
+                    }
+                }
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: rwarn.height + 18px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.danger.with-alpha(0.45);
+                background: Theme.danger.with-alpha(0.09);
+                rwarn := Text {
+                    x: 10px;
+                    y: 9px;
+                    width: parent.width - 20px;
+                    text: "重置将清空当前主口令、本机自动解锁密钥（vault.key）以及保险库内全部已保存的账户密码、私钥和 NT hash，默认保留所有连接记录。重置后需重新设置新主口令并按需补录凭据。";
+                    font-size: 11px * Theme.text-scale;
+                    color: Theme.txt2;
+                    wrap: word-wrap;
+                }
+            }
+
+            CheckRow {
+                label: "同时删除全部连接记录（默认不勾选，仅删除存储的账户密码）";
+                checked: root.delete-profiles;
+                clicked => { root.delete-profiles = !root.delete-profiles; }
+            }
+
+            CheckRow {
+                label: "我已确认此操作不可撤销，同意清空已保存的账户密码";
+                checked: root.ack;
+                clicked => { root.ack = !root.ack; }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 10px;
+                Chip {
+                    label: "取消";
+                    clicked => {
+                        if (!root.busy) {
+                            root.ack = false;
+                            root.cancel();
+                        }
+                    }
+                }
+                Rectangle {
+                    height: 32px;
+                    width: confirm-txt.width + 28px;
+                    border-radius: 8px;
+                    background: (!root.ack || root.busy)
+                        ? Theme.danger.with-alpha(0.4)
+                        : (confirm-ta.has-hover ? Theme.danger : Theme.danger.with-alpha(0.88));
+                    confirm-ta := TouchArea {
+                        mouse-cursor: (root.ack && !root.busy) ? pointer : default;
+                        enabled: root.ack && !root.busy;
+                        clicked => {
+                            if (root.ack && !root.busy) {
+                                root.ack = false;
+                                root.confirm(root.delete-profiles);
+                            }
+                        }
+                    }
+                    confirm-txt := Text {
+                        x: 14px;
+                        y: (parent.height - self.height) / 2;
+                        text: root.busy
+                            ? "正在重置…"
+                            : (root.delete-profiles ? "确认重置并删除记录" : "确认仅重置密码");
+                        font-size: 12px * Theme.text-scale;
+                        font-weight: 600;
+                        color: #ffffff;
+                    }
+                }
             }
         }
     }
