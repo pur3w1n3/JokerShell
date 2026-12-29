@@ -1425,28 +1425,35 @@ async fn start_connection(state: &AppState, id: &str, gui: bool) -> Result<(), S
             .map_err(|e| e.to_string());
     }
     if profile.protocol == Protocol::Ftp {
-        return crate::ftp::connect_ftp(state, &profile).await;
+        return crate::ftp::connect_ftp_with_headless(state, &profile, !gui).await;
     }
     if profile.protocol == Protocol::Smb {
-        return crate::smb::connect_smb(state, &profile).await;
+        return crate::smb::connect_smb_with_headless(state, &profile, !gui).await;
     }
     // 串口连接必须回到串口，不能落进 OpenSession（Local → 本地 shell）。
     if profile.options.extra.contains_key("serial_port") {
         let config: jsh_serial::SerialConfig = serial_config_json_from_profile(&profile)
             .ok_or("串口连接缺少端口信息，请重新编辑连接")?
             .into();
-        return state
+        let sid = state
             .runtime
             .connect_serial(&config, Some(&profile.name))
             .await
-            .map(|_| ())
-            .map_err(|e| e.to_string());
+            .map_err(|e| e.to_string())?;
+        if !gui {
+            state.runtime.mark_headless_session(sid);
+        }
+        return Ok(());
+    }
+    let tab_id = jsh_core::TabId::next();
+    if !gui {
+        state.runtime.mark_headless_tab(tab_id);
     }
     state
         .bus
         .try_send_command(Command::OpenSession {
             profile_id: pid,
-            tab_id: jsh_core::TabId::next(),
+            tab_id,
         })
         .ok_or("命令队列已满".to_string())
         .map(|_| ())
@@ -4827,6 +4834,32 @@ pub async fn upload_compressed_impl(
     let archive = archive_path.to_string_lossy().to_string();
     let size = jsh_sftp::pack_targz(local_path, &archive).map_err(|e| e.to_string())?;
 
+    // 根目录 "/" 去掉尾斜杠会变成空串，tar -C "" 直接失败：显式还原为 "/"。
+    let trimmed_target = remote_dir.trim_end_matches('/');
+    let target = if trimmed_target.is_empty() && remote_dir.starts_with('/') {
+        "/"
+    } else {
+        trimmed_target
+    };
+    // 目标目录不存在时自动递归创建，避免 SFTP 上传归档阶段只返回笼统的「传输失败」。
+    if !target.is_empty() && target != "/" {
+        let (mk_code, mk_out) = state
+            .runtime
+            .exec_remote_argv(sid_num, &["mkdir", "-p", "--", target])
+            .await
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&archive_path);
+                format!("创建远端目标目录 {target} 失败: {e}")
+            })?;
+        if mk_code != 0 {
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(format!(
+                "创建远端目标目录 {target} 失败（退出码 {mk_code}）: {}",
+                mk_out.trim()
+            ));
+        }
+    }
+
     // 远端归档也带唯一后缀：并发同名上传不会互相覆盖，也不会读到上次残留的旧包。
     let remote = join_remote_child(remote_dir, &format!("{name}_{suffix}.tar.gz"));
     state
@@ -4872,13 +4905,6 @@ pub async fn upload_compressed_impl(
         let _ = std::fs::remove_file(&archive_path);
         return Err(e);
     }
-    // 根目录 "/" 去掉尾斜杠会变成空串，tar -C "" 直接失败：显式还原为 "/"。
-    let trimmed_target = remote_dir.trim_end_matches('/');
-    let target = if trimmed_target.is_empty() && remote_dir.starts_with('/') {
-        "/"
-    } else {
-        trimmed_target
-    };
     let (code, output) = match state
         .runtime
         .exec_remote_argv(sid_num, &["tar", "-xzf", &remote, "-C", target])

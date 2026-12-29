@@ -83,6 +83,14 @@ pub struct SmbDownloadDto {
 
 /// 连接 SMB 并建立文件会话。凭证支持密码或 NT hash。
 pub async fn connect_smb(state: &AppState, profile: &ConnectionProfile) -> Result<(), String> {
+    connect_smb_with_headless(state, profile, false).await
+}
+
+pub async fn connect_smb_with_headless(
+    state: &AppState,
+    profile: &ConnectionProfile,
+    headless: bool,
+) -> Result<(), String> {
     let cred: Credential = state
         .store
         .as_ref()
@@ -184,6 +192,9 @@ pub async fn connect_smb(state: &AppState, profile: &ConnectionProfile) -> Resul
             session_arc.clone(),
             share.clone(),
         );
+    }
+    if headless {
+        state.runtime.mark_headless_session(sid);
     }
     state.bus.publish(Event::SessionStateChanged {
         session_id: sid,

@@ -85,6 +85,14 @@ pub async fn ftp_session(
 
 /// 建立 FTP 会话并注册到 SessionManager，随后发出 SessionReady / 目录事件。
 pub async fn connect_ftp(state: &AppState, profile: &ConnectionProfile) -> Result<(), String> {
+    connect_ftp_with_headless(state, profile, false).await
+}
+
+pub async fn connect_ftp_with_headless(
+    state: &AppState,
+    profile: &ConnectionProfile,
+    headless: bool,
+) -> Result<(), String> {
     if profile.protocol != Protocol::Ftp {
         return Err("该连接不是 FTP 协议".to_string());
     }
@@ -163,6 +171,9 @@ pub async fn connect_ftp(state: &AppState, profile: &ConnectionProfile) -> Resul
         false,
     );
 
+    if headless {
+        state.runtime.mark_headless_session(sid);
+    }
     state.bus.publish(Event::SessionStateChanged {
         session_id: sid,
         state: SessionState::Active,

@@ -158,13 +158,31 @@ fn local_work_root() -> PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
 }
 
+/// 判断目录是否为 JokerShell 应用数据目录（防止安装版与便携版并存时漏拦工作目录下的 `data/`）。
+fn is_jokershell_data_dir(dir: &Path) -> bool {
+    ["jokershell.db", "vault.key", "layout.json", "known_hosts"]
+        .iter()
+        .any(|marker| dir.join(marker).exists())
+}
+
 /// 校验一次本机文件访问（读/写/列目录/传输源目标）。
 fn check_local_path(state: &AppState, ctx: &CallContext, path: &str) -> Result<(), String> {
-    let protected = [state.data_dir.clone(), state.audit.dir().to_path_buf()];
+    let root = local_work_root();
+    let mut protected = vec![state.data_dir.clone(), state.audit.dir().to_path_buf()];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            protected.push(exe_dir.join("data"));
+            protected.push(exe_dir.join("logs"));
+        }
+    }
+    let cwd_data = root.join("data");
+    if is_jokershell_data_dir(&cwd_data) {
+        protected.push(cwd_data);
+    }
     check_local_path_policy(
         Path::new(path),
         &protected,
-        &local_work_root(),
+        &root,
         ctx.local_fs_unrestricted,
     )
 }
@@ -1119,8 +1137,21 @@ enum FileTarget {
     Local,
 }
 
+/// 判断路径是否明显为 Windows 本机盘符或 UNC 路径（如 `C:\...`、`D:/...`、`\\?\...`），
+/// 防止未传 sid 时误把本机路径路由到远端 Linux SFTP（拼出 `/root/D:\...`）。
+fn looks_like_windows_local_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || path.starts_with(r"\\?\")
+        || path.starts_with(r"\\.\")
+}
+
 fn file_target(state: &AppState, args: &Value, ctx: &CallContext) -> Result<FileTarget, String> {
     match optional_sid(args)? {
+        Some(raw) if raw.eq_ignore_ascii_case("local") => Ok(FileTarget::Local),
         Some(raw) => {
             let sid = parse_sid(&raw)?;
             let known = state
@@ -1138,9 +1169,15 @@ fn file_target(state: &AppState, args: &Value, ctx: &CallContext) -> Result<File
             Ok(FileTarget::Session(sid))
         }
         None => {
+            // 未传 sid 且路径明显是 Windows 本机盘符路径时，直接走本机（避免误写远端 `/root/D:\...`）。
+            if let Some(p) = opt_str(args, "path").or_else(|| opt_str(args, "from")) {
+                if looks_like_windows_local_path(&p) {
+                    return Ok(FileTarget::Local);
+                }
+            }
             // 未显式给 sid：有活动会话且具备文件后端时优先用会话后端，
-            // 否则回退本机目录（与旧服务端行为一致）。
-            let active = *state.active_sid.lock().unwrap();
+            // 否则回退本机目录（传 `sid: "local"` 可在活动会话期间强制操作本机文件）。
+            let active = *state.active_sid.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(sid) = active {
                 if state.runtime.has_sftp(sid)
                     || state.smb_sessions.contains_key(&sid)

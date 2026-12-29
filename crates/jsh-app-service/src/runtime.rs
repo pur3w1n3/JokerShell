@@ -846,6 +846,10 @@ pub struct AppRuntime {
     /// 会丢失导致 Local Shell 永久黑屏。此处记录待应答时间戳：若前端正常应答则由
     /// `write_pty` 清除（零冲突）；若超时未收到前端应答则由 Rust 按真实网格光标兜底应答。
     pending_dsr: DashMap<SessionId, std::time::Instant>,
+    /// MCP / 无头后台发起的连接对应的 TabId 与 SessionId：
+    /// 这类会话供 MCP 工具正常读写操作，但不在 GUI 标签栏弹出显示。
+    headless_tabs: dashmap::DashSet<u64>,
+    headless_sessions: dashmap::DashSet<SessionId>,
 }
 
 /// 计算是否需要为 RDP NT hash 预启用受限管理员。
@@ -943,7 +947,29 @@ impl AppRuntime {
                 None,
             ))),
             pending_dsr: DashMap::new(),
+            headless_tabs: dashmap::DashSet::new(),
+            headless_sessions: dashmap::DashSet::new(),
         }
+    }
+
+    /// 标记一个尚未建立完成的 TabId 为无头会话（MCP 发起，不在 GUI 显示）。
+    pub fn mark_headless_tab(&self, tab_id: TabId) {
+        self.headless_tabs.insert(tab_id.get());
+    }
+
+    /// 标记一个会话为无头会话（MCP 发起，不在 GUI 显示）。
+    pub fn mark_headless_session(&self, sid: SessionId) {
+        self.headless_sessions.insert(sid);
+    }
+
+    /// 判断会话是否属于 MCP 无头后台会话（GUI 事件桥据此忽略，不弹出标签页）。
+    pub fn is_headless_session(&self, sid: SessionId) -> bool {
+        self.headless_sessions.contains(&sid)
+    }
+
+    /// 判断 TabId 是否已标记为无头会话。
+    pub fn is_headless_tab(&self, tab_id: TabId) -> bool {
+        self.headless_tabs.contains(&tab_id.get())
     }
 
     /// 开启/关闭会话录像（前端显式操作；关闭后不再追加字节，已有文件保留）。
@@ -2021,6 +2047,9 @@ impl AppRuntime {
                 self.spawn_os_probe(sid, profile_id);
             }
 
+            if self.headless_tabs.remove(&tab_id.get()).is_some() {
+                self.headless_sessions.insert(sid);
+            }
             self.sessions.drive(sid, SessionEvent::Ready)?;
             self.sessions.drive(sid, SessionEvent::Activate)?;
             *self.active.lock().await = Some(sid);
@@ -3021,6 +3050,9 @@ impl AppRuntime {
                     forward_handles: std::collections::HashMap::new(),
                 },
             );
+            if self.headless_tabs.remove(&tab_id.get()).is_some() {
+                self.headless_sessions.insert(sid);
+            }
             self.sessions.drive(sid, SessionEvent::Ready)?;
             self.sessions.drive(sid, SessionEvent::Activate)?;
             *self.active.lock().await = Some(sid);
@@ -3235,6 +3267,7 @@ impl AppRuntime {
             SessionWriter::Local(p) => {
                 // 前端（xterm.js）已向 PTY 写回数据（含 DSR 应答），取消 Rust 侧兜底计时。
                 self.pending_dsr.remove(&session_id);
+        self.headless_sessions.remove(&session_id);
                 let _ = p.lock().await.write(data);
             }
             SessionWriter::Telnet(t) => {
@@ -3254,6 +3287,7 @@ impl AppRuntime {
         // 关闭会话时中止该会话的 AI 自动工具调用（含在途工具与待确认）。
         self.cancel_ai_runs(Some(session_id));
         self.pending_dsr.remove(&session_id);
+        self.headless_sessions.remove(&session_id);
         if let Some((_, rt)) = self.runtimes.remove(&session_id) {
             rt.alive.store(false, Ordering::Relaxed);
             for (h, _) in rt.forward_handles.values() {

@@ -274,7 +274,7 @@ fn tool_specs() -> Vec<ToolSpec> {
             schema: schema(
                 json!({
                     "path": prop_default("string", "目录路径", json!("/")),
-                    "sid": prop("string", "可选：会话 id（远程目录）"),
+                    "sid": prop("string", "可选：会话 id（传 \"local\" 强制操作本机；省略时若有活动远程会话则操作远程，无活动会话或路径为 Windows 盘符路径时操作本机）"),
                 }),
                 &[],
             ),
@@ -286,7 +286,7 @@ fn tool_specs() -> Vec<ToolSpec> {
             schema: schema(
                 json!({
                     "path": prop("string", "路径"),
-                    "sid": prop("string", "可选：会话 id"),
+                    "sid": prop("string", "可选：会话 id（传 \"local\" 强制操作本机；省略时若有活动远程会话则操作远程，无活动会话或路径为 Windows 盘符路径时操作本机）"),
                 }),
                 &["path"],
             ),
@@ -298,7 +298,7 @@ fn tool_specs() -> Vec<ToolSpec> {
             schema: schema(
                 json!({
                     "path": prop("string", "路径"),
-                    "sid": prop("string", "可选：会话 id（远程文件）"),
+                    "sid": prop("string", "可选：会话 id（传 \"local\" 强制操作本机；省略时若有活动远程会话则操作远程，无活动会话或路径为 Windows 盘符路径时操作本机）"),
                     "maxBytes": prop_default("integer", "读取上限字节（默认 262144，上限 1048576）", json!(262144)),
                 }),
                 &["path"],
@@ -312,7 +312,7 @@ fn tool_specs() -> Vec<ToolSpec> {
                 json!({
                     "path": prop("string", "路径"),
                     "content": prop("string", "文件内容"),
-                    "sid": prop("string", "可选：会话 id（远程文件）"),
+                    "sid": prop("string", "可选：会话 id（传 \"local\" 强制操作本机；省略时若有活动远程会话则操作远程，无活动会话或路径为 Windows 盘符路径时操作本机）"),
                 }),
                 &["path", "content"],
             ),
@@ -324,7 +324,7 @@ fn tool_specs() -> Vec<ToolSpec> {
             schema: schema(
                 json!({
                     "path": prop("string", "目录路径"),
-                    "sid": prop("string", "可选：会话 id"),
+                    "sid": prop("string", "可选：会话 id（传 \"local\" 强制操作本机；省略时若有活动远程会话则操作远程，无活动会话或路径为 Windows 盘符路径时操作本机）"),
                 }),
                 &["path"],
             ),
@@ -337,7 +337,7 @@ fn tool_specs() -> Vec<ToolSpec> {
                 json!({
                     "from": prop("string", "原路径"),
                     "to": prop("string", "新路径"),
-                    "sid": prop("string", "可选：会话 id"),
+                    "sid": prop("string", "可选：会话 id（传 \"local\" 强制操作本机；省略时若有活动远程会话则操作远程，无活动会话或路径为 Windows 盘符路径时操作本机）"),
                 }),
                 &["from", "to"],
             ),
@@ -349,7 +349,7 @@ fn tool_specs() -> Vec<ToolSpec> {
             schema: schema(
                 json!({
                     "path": prop("string", "路径"),
-                    "sid": prop("string", "可选：会话 id"),
+                    "sid": prop("string", "可选：会话 id（传 \"local\" 强制操作本机；省略时若有活动远程会话则操作远程，无活动会话或路径为 Windows 盘符路径时操作本机）"),
                 }),
                 &["path"],
             ),

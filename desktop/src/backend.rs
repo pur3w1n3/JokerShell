@@ -1853,14 +1853,17 @@ fn map_event(
     dir_pending: &Arc<Mutex<HashMap<u64, DirRequest>>>,
     dir_sessions: &Arc<Mutex<HashMap<String, (u64, String)>>>,
 ) -> Option<UiEvent> {
+    let rt = service.runtime();
     match ev {
         Event::SessionReady {
             session_id,
             tab_id,
         } => {
+            if rt.is_headless_session(session_id) || rt.is_headless_tab(tab_id) {
+                return None;
+            }
             let sid = session_id.get().to_string();
-            let profile_id = service
-                .runtime()
+            let profile_id = rt
                 .sessions_snapshot()
                 .into_iter()
                 .find(|s| s.id == session_id)
@@ -1871,23 +1874,41 @@ fn map_event(
                 service_tab_id: Some(tab_id.get()),
             })
         }
-        Event::SessionStateChanged { session_id, state } => Some(UiEvent::SessionState {
-            session_id: session_id.get().to_string(),
-            state: state_name(&state).to_string(),
-        }),
-        Event::TerminalOutput { session_id, chunk } => Some(UiEvent::TerminalOutput {
-            session_id: session_id.get().to_string(),
-            bytes: chunk,
-        }),
-        Event::ShellCwdChanged { session_id, path } => Some(UiEvent::ShellCwd {
-            session_id: session_id.get().to_string(),
-            path,
-        }),
+        Event::SessionStateChanged { session_id, state } => {
+            if rt.is_headless_session(session_id) {
+                return None;
+            }
+            Some(UiEvent::SessionState {
+                session_id: session_id.get().to_string(),
+                state: state_name(&state).to_string(),
+            })
+        }
+        Event::TerminalOutput { session_id, chunk } => {
+            if rt.is_headless_session(session_id) {
+                return None;
+            }
+            Some(UiEvent::TerminalOutput {
+                session_id: session_id.get().to_string(),
+                bytes: chunk,
+            })
+        }
+        Event::ShellCwdChanged { session_id, path } => {
+            if rt.is_headless_session(session_id) {
+                return None;
+            }
+            Some(UiEvent::ShellCwd {
+                session_id: session_id.get().to_string(),
+                path,
+            })
+        }
         Event::DirListing {
             request_id,
             entries,
             session_id,
         } => {
+            if session_id.is_some_and(|s| rt.is_headless_session(s)) {
+                return None;
+            }
             let mut sid = session_id.map(|s| s.get().to_string());
             let mut client_token = 0u64;
             let mut path = None;
