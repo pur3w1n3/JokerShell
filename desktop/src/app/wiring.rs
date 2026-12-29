@@ -2851,7 +2851,7 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
     on!(ui, inner, on_settings_cancel, |ui, st| {
         close_settings(ui, st, false);
     });
-    on!(ui, inner, on_settings_save, |ui, st| {
+    fn commit_settings(ui: &AppWindow, st: &mut Inner, close_after: bool) {
         if st.extra_ui.mcp_editor.is_some() {
             if let Err(e) = commit_mcp_editor(st) {
                 st.extra_ui.mcp_editor_error = e.clone();
@@ -2896,15 +2896,31 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
                 st.extra_ui.mcp_error.clear();
                 st.extra_ui.http_error.clear();
                 st.extra_ui.gfx_error.clear();
-                close_settings(ui, st, true);
+                if close_after {
+                    close_settings(ui, st, true);
+                } else {
+                    st.settings_saved = st.settings_draft.clone();
+                    apply_theme(ui, &st.settings_saved);
+                    let saved = st.settings_saved.clone();
+                    terminal::apply_settings(st, &saved);
+                    push_settings(ui, st);
+                    push_workspace(ui, st);
+                    push_home(ui, st);
+                }
                 publish_settings_broadcast(st);
                 let tg = st.toast_gen.clone();
-                notify(ui, &tg, "设置已保存");
+                notify(ui, &tg, if close_after { "设置已保存" } else { "设置已应用" });
             }
             Err(e) => {
                 notify(ui, &st.toast_gen, format!("保存设置失败：{e}"));
             }
         }
+    }
+    on!(ui, inner, on_settings_save, |ui, st| {
+        commit_settings(ui, st, true);
+    });
+    on!(ui, inner, on_settings_apply, |ui, st| {
+        commit_settings(ui, st, false);
     });
     on!(ui, inner, on_settings_resized, |ui, st, w: f32, h: f32| {
         let clamped = clamp_dialog_size(

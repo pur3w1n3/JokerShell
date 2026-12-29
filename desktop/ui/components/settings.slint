@@ -599,6 +599,7 @@ export component SettingsDialog inherits Rectangle {
     callback set-density(bool);
     callback reset-defaults();
     callback save();
+    callback apply();
     callback cancel();
     callback step-term-font-size(int);
     callback step-term-line-height(int);
@@ -2044,6 +2045,33 @@ export component SettingsDialog inherits Rectangle {
                             font-size: 12px * Theme.text-scale;
                             font-weight: 600;
                             color: Theme.txt1;
+                        }
+                    }
+
+                    Rectangle {
+                        height: 32px;
+                        width: apply-txt.width + 26px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: root.dirty
+                            ? (apply-ta.has-hover ? Theme.accent : Theme.accent.with-alpha(0.55))
+                            : Theme.line.with-alpha(0.6);
+                        background: root.dirty
+                            ? (apply-ta.has-hover ? Theme.accent.with-alpha(0.18) : Theme.accent.with-alpha(0.1))
+                            : Theme.raised.with-alpha(0.4);
+                        opacity: root.dirty ? 1.0 : 0.55;
+                        apply-ta := TouchArea {
+                            mouse-cursor: root.dirty ? pointer : default;
+                            enabled: root.dirty;
+                            clicked => { if (root.dirty) { root.apply(); } }
+                        }
+                        apply-txt := Text {
+                            x: 13px;
+                            y: (parent.height - self.height) / 2;
+                            text: "应用";
+                            font-size: 12px * Theme.text-scale;
+                            font-weight: 600;
+                            color: root.dirty ? Theme.accent : Theme.txt3;
                         }
                     }
 

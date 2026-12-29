@@ -913,6 +913,7 @@ export component AppWindow inherits Window {
     callback settings-set-density(bool);
     callback settings-reset-defaults();
     callback settings-save();
+    callback settings-apply();
     callback settings-cancel();
     callback settings-step-font-size(int);
     callback settings-step-line-height(int);
@@ -2047,6 +2048,7 @@ export component AppWindow inherits Window {
                 set-density(c) => { root.settings-set-density(c); }
                 reset-defaults => { root.settings-reset-defaults(); }
                 save => { root.settings-save(); }
+                apply => { root.settings-apply(); }
                 cancel => { root.settings-cancel(); }
                 step-term-font-size(d) => { root.settings-step-font-size(d); }
                 step-term-line-height(d) => { root.settings-step-line-height(d); }
