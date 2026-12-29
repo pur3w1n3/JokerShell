@@ -1164,12 +1164,17 @@ export component SettingsOtherPages inherits VerticalLayout {
                     VerticalLayout {
                         alignment: start;
                         width: mcp-cfg-scroll.visible-width;
-                        Text {
+                        TextInput {
+                            width: mcp-cfg-scroll.visible-width;
                             text: root.mcp-form.config-json;
                             font-family: "Consolas";
                             font-size: 10px * Theme.text-scale;
                             color: Theme.txt2;
+                            single-line: false;
                             wrap: word-wrap;
+                            read-only: true;
+                            selection-background-color: Theme.accent.with-alpha(0.3);
+                            selection-foreground-color: Theme.txt1;
                         }
                     }
                 }

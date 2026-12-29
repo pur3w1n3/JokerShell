@@ -2433,10 +2433,11 @@ export component FileEditorDialog inherits Rectangle {
                         horizontal-stretch: 1;
                         overflow: elide;
                     }
-                    if row-ta.has-hover : Rectangle {
+                    Rectangle {
                         height: 18px;
                         width: 46px;
                         border-radius: 4px;
+                        opacity: (row-ta.has-hover || cv.has-hover || cn.has-hover) ? 1 : 0;
                         background: cv.has-hover ? Theme.raised : transparent;
                         cv := TouchArea {
                             mouse-cursor: pointer;
@@ -2444,10 +2445,11 @@ export component FileEditorDialog inherits Rectangle {
                         }
                         Text { text: "复制值"; font-size: 9px; color: cv.has-hover ? Theme.accent : Theme.txt3; horizontal-alignment: center; vertical-alignment: center; }
                     }
-                    if row-ta.has-hover : Rectangle {
+                    Rectangle {
                         height: 18px;
                         width: 56px;
                         border-radius: 4px;
+                        opacity: (row-ta.has-hover || cv.has-hover || cn.has-hover) ? 1 : 0;
                         background: cn.has-hover ? Theme.raised : transparent;
                         cn := TouchArea {
                             mouse-cursor: pointer;

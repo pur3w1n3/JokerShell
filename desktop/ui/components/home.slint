@@ -214,14 +214,15 @@ component GroupButton inherits Rectangle {
             overflow: elide;
         }
 
-        if !item.builtin && ta.has-hover : HorizontalLayout {
-            alignment: start;
+        if !item.builtin : HorizontalLayout {
+            horizontal-stretch: 0;
+            alignment: end;
             spacing: 2px;
             cross-axis-alignment: center;
 
             Rectangle {
-                width: 20px;
-                height: 20px;
+                width: 22px;
+                height: 22px;
                 border-radius: 5px;
                 background: rename-ta.has-hover ? Theme.raised : transparent;
                 rename-ta := TouchArea {
@@ -238,8 +239,8 @@ component GroupButton inherits Rectangle {
                 }
             }
             Rectangle {
-                width: 20px;
-                height: 20px;
+                width: 22px;
+                height: 22px;
                 border-radius: 5px;
                 background: del-ta.has-hover ? Theme.raised : transparent;
                 del-ta := TouchArea {
@@ -257,7 +258,7 @@ component GroupButton inherits Rectangle {
             }
         }
 
-        if item.builtin || !ta.has-hover : Rectangle {
+        Rectangle {
             height: 18px;
             width: gcount.width + 12px;
             border-radius: 9px;
