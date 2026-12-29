@@ -61,6 +61,7 @@ const VIEWS: &[&str] = &[
     "home",
     "workspace",
     "workspace-local",
+    "workspace-tabs",
     "workspace-term-picker",
     "workspace-ssh",
     "workspace-rdp",
@@ -75,6 +76,7 @@ const VIEWS: &[&str] = &[
     "workspace-split-tree",
     "workspace-split-tree4",
     "command-palette",
+    "connection-picker",
     "settings-appearance",
     "settings-shortcuts",
     "settings-terminal",
@@ -564,6 +566,7 @@ fn run() -> Result<i32, String> {
             eprintln!("warning: detach preview failed");
         }
         ui.show().map_err(|e| format!("show failed: {e}"))?;
+        app::apply_saved_window_opacity(&ui, &inner);
         let _pump = app::start_ui_pump(&ui, &inner);
         if geometry_restore {
             let weak = ui.as_weak();
@@ -674,6 +677,7 @@ fn run() -> Result<i32, String> {
     }
     ui.show().map_err(|e| format!("show failed: {e}"))?;
     // 交互启动后立即注册右下角系统托盘图标（使用内嵌 JokerShell 图标，支持单击/双击恢复与右键退出）。
+    app::apply_saved_window_opacity(&ui, &inner);
     let _ = tray::ensure_started();
     let _pump = app::start_ui_pump(&ui, &inner);
     if geometry_restore {

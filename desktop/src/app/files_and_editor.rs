@@ -543,6 +543,7 @@ fn restore_focus_if_workspace(st: &mut Inner) {
         && !st.confirm_open
         && !st.file_editor_open
         && !st.command_open
+        && !st.picker_open
     {
         terminal::request_focus(st);
     }

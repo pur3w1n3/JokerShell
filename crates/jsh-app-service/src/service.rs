@@ -32,6 +32,7 @@ use crate::commands::{
     TestConnectionInput, TestConnectionResult, VaultStatusDto,
 };
 use crate::gfx_hub::{FrameSink, GfxHub};
+use crate::host_targets::HostTargets;
 use crate::metrics::MetricsSink;
 use crate::runtime::AppRuntime;
 use crate::settings::AppSettings;
@@ -829,6 +830,32 @@ impl AppService {
     /// 连接指定 id 的连接（SSH 直接等待握手错误，其它协议投递命令/直连）。
     pub async fn connect(&self, profile_id: &str) -> Result<(), String> {
         commands::connect(&self.state, profile_id.to_string()).await
+    }
+
+    /// 以附加启动命令连接指定 SSH 连接（进入容器 / 附加隐藏 Shell 会话）。
+    pub async fn connect_with_command(&self, profile_id: &str, command: &str) -> Result<(), String> {
+        commands::connect_with_command(&self.state, profile_id.to_string(), command.to_string())
+            .await
+    }
+
+    /// 自动发现当前 SSH 会话主机上的 Proxmox/Docker/Podman 容器与 tmux/screen/herdr 会话。
+    pub async fn discover_host_targets(&self, sid: &str) -> Result<HostTargets, String> {
+        let sid_num = sid
+            .parse::<u64>()
+            .map(jsh_core::SessionId)
+            .map_err(|_| format!("无效会话: {sid}"))?;
+        let command = crate::host_targets::discovery_command();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.state.runtime.exec_ssh_command(sid_num, &command),
+        )
+        .await
+        .map_err(|_| "自动发现超时：目标主机响应过慢".to_string())?
+        .map_err(|e| format!("自动发现失败：{e}"))?;
+        let (_code, output) = result;
+        crate::host_targets::parse_look_output(&output).ok_or_else(|| {
+            "未获取到发现结果（目标可能不是 Linux/POSIX 环境，或 /bin/sh 不可用）".to_string()
+        })
     }
 
     /// 新建本地 shell 标签页（复用/自动补建 Local Shell 连接）。

@@ -1311,7 +1311,7 @@ export component SettingsOtherPages inherits VerticalLayout {
             }
             Text { text: root.grant-desc(root.mcp-form.http-grant-level); font-size: 10.5px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
             CheckRow {
-                label: "允许访问工作根目录外的本机路径（local-fs；应用 data/ 与日志始终拒绝）";
+                label: "允许访问默认授权目录（调用 MCP 的目录）外的本机路径（local-fs；应用 data/ 与日志始终拒绝）";
                 checked: root.mcp-form.http-allow-local-fs;
                 clicked => { root.extra-action("mcp-http:toggle-local-fs", ""); }
             }

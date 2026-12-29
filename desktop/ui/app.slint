@@ -2,7 +2,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { SearchHighlight } from "terminal_view.slint";
 export { Theme }
-import { ListRow, GroupItem, TabItem, PaneChoice, PaneDivider, PaneProfileChoice, CommandItem, FileRow, TermLine, TransferRow, MetricsView, AiItemRow, ForwardRow, AiFormView, McpRow, GraphicsFormView, McpFormView, SecurityFormView, AboutFormView, ComboItem, BgItem, AccentItem, TermThemeItem, SettingsDraft, ShortcutRow, MenuItem, ArchiveEntryRow, ToastItem, ActivityItem, AiImageRow, UpdateView, PathCrumb, SyntaxLineRow, ExtraKeyRow, JumpHostRow, JumpCandidateRow, AgentIdentityRow, JsonTreeRow, MarkdownPreviewRow, CsvCellRow, HexRow } from "types.slint";
+import { ListRow, GroupItem, TabItem, PaneChoice, PaneDivider, PaneProfileChoice, CommandItem, PickerRow, FileRow, TermLine, TransferRow, MetricsView, AiItemRow, ForwardRow, ContainerRow, HiddenShellRow, AiFormView, McpRow, GraphicsFormView, McpFormView, SecurityFormView, AboutFormView, ComboItem, BgItem, AccentItem, TermThemeItem, SettingsDraft, ShortcutRow, MenuItem, ArchiveEntryRow, ToastItem, ActivityItem, AiImageRow, UpdateView, PathCrumb, SyntaxLineRow, ExtraKeyRow, JumpHostRow, JumpCandidateRow, AgentIdentityRow, JsonTreeRow, MarkdownPreviewRow, CsvCellRow, HexRow } from "types.slint";
 import { Icon } from "components/icon.slint";
 import { TitleBar } from "components/title_bar.slint";
 import { HomePage } from "components/home.slint";
@@ -10,6 +10,7 @@ import { WorkspacePage, CompactTabBar } from "components/workspace.slint";
 import { SettingsDialog } from "components/settings.slint";
 import { ConnectionEditor, FileEditorDialog, PromptDialog, ConfirmDialog, VaultSetupDialog, VaultResetDialog, ServerModDialog } from "components/dialogs.slint";
 import { CommandPalette } from "components/command_palette.slint";
+import { ConnectionPicker } from "components/connection_picker.slint";
 import { UpdateModal } from "components/update_modal.slint";
 import { ShortcutHelpDialog } from "components/shortcut_help.slint";
 import { ContextMenu } from "components/context_menu.slint";
@@ -227,6 +228,14 @@ export component AppWindow inherits Window {
     in-out property <string> ws-forward-target: "";
     in-out property <bool> ws-forward-session-ready: false;
     in-out property <bool> ws-agent-forwarding: false;
+    // right narrow panel: auto-discovered containers / hidden shell sessions
+    in-out property <[ContainerRow]> ws-containers;
+    in-out property <[HiddenShellRow]> ws-hidden-shells;
+    in-out property <bool> ws-host-targets-loading: false;
+    in-out property <string> ws-host-targets-error: "";
+    in-out property <string> ws-host-targets-notes: "";
+    in-out property <string> ws-host-targets-system: "";
+    in-out property <bool> ws-host-targets-ready: false;
     in-out property <bool> ws-recording-enabled: false;
     in-out property <[TermThemeItem]> ws-term-quick;
     in-out property <[TermThemeItem]> ws-term-themes;
@@ -346,6 +355,7 @@ export component AppWindow inherits Window {
         ui-scale: 100,
         ui-font: 13,
         compact: false,
+        window-opacity: 100,
         term-font-size: 13,
         term-line-height: 125,
         line-height-label: "1.25",
@@ -708,6 +718,14 @@ export component AppWindow inherits Window {
     in-out property <int> command-focus-request: 0;
     in-out property <float> command-scroll-y: 0.0;
 
+    // ── 选择已有连接（点击“+”打开的窗口）────────────────────────────────
+    in-out property <bool> picker-open: false;
+    in-out property <[PickerRow]> picker-items;
+    in-out property <string> picker-query: "";
+    in-out property <int> picker-selected: 0;
+    in-out property <int> picker-focus-request: 0;
+    in-out property <float> picker-scroll-y: 0.0;
+
     // ── toast / window ────────────────────────────────────────────────────
     in-out property <string> toast-text: "";
     in-out property <bool> toast-visible: false;
@@ -730,6 +748,7 @@ export component AppWindow inherits Window {
     callback win-minimize();
     callback win-maximize();
     callback win-close();
+    callback win-drag-start();
 
     callback search-edited(string);
     callback home-search-focus-changed(bool);
@@ -870,6 +889,9 @@ export component AppWindow inherits Window {
     callback forward-add();
     callback forward-remove(int);
     callback toggle-agent-forwarding();
+    callback refresh-host-targets();
+    callback container-activated(int);
+    callback hidden-shell-activated(int);
     callback ws-toggle-recording();
     callback ws-pick-term-theme(string);
     callback ws-session-dismiss-error();
@@ -911,6 +933,7 @@ export component AppWindow inherits Window {
     callback settings-set-ui-scale(int);
     callback settings-set-ui-font(int);
     callback settings-set-density(bool);
+    callback settings-set-window-opacity(int);
     callback settings-reset-defaults();
     callback settings-save();
     callback settings-apply();
@@ -1022,6 +1045,11 @@ export component AppWindow inherits Window {
     callback command-selection-moved(int);
     callback command-selection-set(int);
     callback command-execute(int);
+    callback picker-close();
+    callback picker-query-edited(string);
+    callback picker-selection-moved(int);
+    callback picker-selection-set(int);
+    callback picker-connect(int);
 
     frame := Rectangle {
         width: root.width;
@@ -1045,24 +1073,27 @@ export component AppWindow inherits Window {
             background: @radial-gradient(circle, Theme.icon-blue.with-alpha(0.05) 0%, Theme.icon-blue.with-alpha(0.0) 60%, Theme.icon-blue.with-alpha(0.0) 100%);
         }
 
+        // Full-width window drag strip (behind page content so tabs/buttons win;
+        // blank areas anywhere on the top bar — including the left sidebar — drag).
+        WindowMoveArea {
+            x: 0;
+            y: 0;
+            width: parent.width - 138px;
+            height: 36px;
+        }
+
         VerticalLayout {
             width: parent.width;
             height: parent.height;
-        TitleBar {
-            height: 36px;
-            maximized: root.win-maximized;
-            minimize => { root.win-minimize(); }
-            maximize => { root.win-maximize(); }
-            close => { root.win-close(); }
-        }
+            spacing: 0px;
 
-        // main page area
-        Rectangle {
-            vertical-stretch: 1;
-            background: transparent;
-            clip: true;
+            // main page area (starts at top; window controls overlay top-right)
+            Rectangle {
+                vertical-stretch: 1;
+                background: transparent;
+                clip: true;
 
-            // 首页紧凑标签条：后台存在会话时显示，可切换/关闭/新建标签。
+                // 首页紧凑标签条：后台存在会话时显示，可切换/关闭/新建标签。
             if root.page == 0 && root.session-count > 0 : CompactTabBar {
                 x: 0;
                 y: 0;
@@ -1074,6 +1105,7 @@ export component AppWindow inherits Window {
                 tab-closed(id) => { root.tab-closed(id); }
                 new-tab => { root.new-tab(); }
                 goto-workspace => { root.goto-workspace(); }
+                start-window-drag => { root.win-drag-start(); }
             }
 
             if root.page == 0 : HomePage {
@@ -1264,6 +1296,13 @@ export component AppWindow inherits Window {
                 forward-target <=> root.ws-forward-target;
                 forward-session-ready: root.ws-forward-session-ready;
                 agent-forwarding: root.ws-agent-forwarding;
+                containers: root.ws-containers;
+                hidden-shells: root.ws-hidden-shells;
+                host-targets-loading: root.ws-host-targets-loading;
+                host-targets-error: root.ws-host-targets-error;
+                host-targets-notes: root.ws-host-targets-notes;
+                host-targets-system: root.ws-host-targets-system;
+                host-targets-ready: root.ws-host-targets-ready;
                 recording-enabled: root.ws-recording-enabled;
                 os-drag-active: root.os-drag-active;
                 os-drag-target: root.os-drag-target;
@@ -1398,6 +1437,7 @@ export component AppWindow inherits Window {
                 tab-move(id, delta) => { root.tab-move(id, delta); }
                 tab-drag-ended(id, dx, dy) => { root.tab-drag-ended(id, dx, dy); }
                 new-tab => { root.new-tab(); }
+                start-window-drag => { root.win-drag-start(); }
                 back-home => { root.back-home(); }
                 merge-to-main => { root.merge-to-main(); }
                 toggle-files => { root.toggle-files(); }
@@ -1471,6 +1511,9 @@ export component AppWindow inherits Window {
                 forward-add => { root.forward-add(); }
                 forward-remove(id) => { root.forward-remove(id); }
                 toggle-agent-forwarding => { root.toggle-agent-forwarding(); }
+                refresh-host-targets => { root.refresh-host-targets(); }
+                container-activated(i) => { root.container-activated(i); }
+                hidden-shell-activated(i) => { root.hidden-shell-activated(i); }
                 toggle-recording => { root.ws-toggle-recording(); }
                 pick-term-theme(id) => { root.ws-pick-term-theme(id); }
                 session-dismiss-error => { root.ws-session-dismiss-error(); }
@@ -1959,7 +2002,7 @@ export component AppWindow inherits Window {
                     color: Theme.txt3;
                 }
             }
-        }
+            }
         }
 
             // ── overlays ──────────────────────────────────────────────────
@@ -2046,6 +2089,7 @@ export component AppWindow inherits Window {
                 set-ui-scale(v) => { root.settings-set-ui-scale(v); }
                 set-ui-font(v) => { root.settings-set-ui-font(v); }
                 set-density(c) => { root.settings-set-density(c); }
+                set-window-opacity(v) => { root.settings-set-window-opacity(v); }
                 reset-defaults => { root.settings-reset-defaults(); }
                 save => { root.settings-save(); }
                 apply => { root.settings-apply(); }
@@ -2488,6 +2532,24 @@ export component AppWindow inherits Window {
                 execute(i) => { root.command-execute(i); }
             }
 
+            if root.picker-open : ConnectionPicker {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                items: root.picker-items;
+                query <=> root.picker-query;
+                selected: root.picker-selected;
+                focus-request: root.picker-focus-request;
+                scroll-y: root.picker-scroll-y;
+
+                close => { root.picker-close(); }
+                query-edited(t) => { root.picker-query-edited(t); }
+                selection-moved(d) => { root.picker-selection-moved(d); }
+                selection-set(i) => { root.picker-selection-set(i); }
+                connect(i) => { root.picker-connect(i); }
+            }
+
             // 快捷键总览弹层（Ctrl+Shift+/）
             if root.shortcut-help-open : ShortcutHelpDialog {
                 x: 0;
@@ -2547,5 +2609,17 @@ export component AppWindow inherits Window {
 
                 submit => { root.vault-setup-submit(); }
             }
+
+        // 窗口控制按钮（仅保留最小化/最大化/关闭，叠加在页面顶栏右上角）
+        TitleBar {
+            x: parent.width - 138px;
+            y: 0;
+            width: 138px;
+            height: 32px;
+            maximized: root.win-maximized;
+            minimize => { root.win-minimize(); }
+            maximize => { root.win-maximize(); }
+            close => { root.win-close(); }
+        }
     }
 }

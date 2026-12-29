@@ -65,6 +65,20 @@ export struct AiImageRow {
     preview: image,
 }
 
+/// One row in the "pick existing connection" dialog opened by the "+" button.
+export struct PickerRow {
+    index: int,
+    id: int,
+    name: string,
+    protocol: string,
+    address: string,
+    login: string,
+    auth: string,
+    group: string,
+    os: string,
+    fav: bool,
+}
+
 /// One choice shown in an empty split pane (move an existing tab session).
 export struct PaneChoice {
     id: int,
@@ -220,6 +234,32 @@ export struct ForwardRow {
     id: int,
     kind: string,
     desc: string,
+}
+
+/// Auto-discovered container / VM row (Proxmox LXC/VM, Docker, Podman).
+export struct ContainerRow {
+    /// 0 Proxmox LXC / 1 Proxmox VM / 2 Docker / 3 Podman.
+    kind-code: int,
+    kind-label: string,
+    id: string,
+    name: string,
+    about: string,
+    status: string,
+    running: bool,
+    enterable: bool,
+    tip: string,
+}
+
+/// Auto-discovered hidden shell session row (tmux / screen / herdr).
+export struct HiddenShellRow {
+    /// 0 tmux / 1 screen / 2 herdr.
+    mux-code: int,
+    mux-label: string,
+    id: string,
+    name: string,
+    detail: string,
+    attachable: bool,
+    tip: string,
 }
 
 /// 文件面板路径面包屑的一段。
@@ -644,6 +684,8 @@ export struct SettingsDraft {
     ui-scale: int,
     ui-font: int,
     compact: bool,
+    /// Whole-window opacity percent (40–100; 100 = opaque).
+    window-opacity: int,
     term-font-size: int,
     /// Line height in percent (125 = 1.25).
     term-line-height: int,

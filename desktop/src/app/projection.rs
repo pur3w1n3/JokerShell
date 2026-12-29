@@ -1,5 +1,50 @@
 // ── theme application (Slint global `Theme`) ──────────────────────────────
 
+/// Apply whole-window opacity (40–100%). On Windows this uses a layered
+/// top-level window with uniform alpha so text, terminal and panels fade
+/// together. No-op on other platforms / before the native window exists.
+#[cfg(target_os = "windows")]
+pub(crate) fn apply_window_opacity(ui: &AppWindow, opacity: u32) {
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use slint::winit_030::WinitWindowAccessor;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
+        WS_EX_LAYERED,
+    };
+
+    let percent = clamp_window_opacity(opacity);
+    let hwnd = ui
+        .window()
+        .with_winit_window(|w| {
+            let handle = w.window_handle().ok()?;
+            match handle.as_raw() {
+                RawWindowHandle::Win32(h) => Some(h.hwnd.get() as *mut std::ffi::c_void),
+                _ => None,
+            }
+        })
+        .flatten();
+    let Some(hwnd) = hwnd else { return };
+    if hwnd.is_null() {
+        return;
+    }
+    let alpha = ((percent * 255 + 50) / 100).clamp(0, 255) as u8;
+    unsafe {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let layered = (ex & WS_EX_LAYERED as i32) != 0;
+        if percent < 100 {
+            if !layered {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as i32);
+            }
+            SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        } else if layered {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn apply_window_opacity(_ui: &AppWindow, _opacity: u32) {}
+
 fn apply_theme(ui: &AppWindow, settings: &Settings) {
     let bg = get_background(&settings.background);
     let accent = get_accent(&settings.accent);
@@ -65,6 +110,7 @@ fn apply_theme(ui: &AppWindow, settings: &Settings) {
     // 原版 .jsh-overlay：color-mix(#03070b 66%, transparent) + blur(8px) saturate(1.1)
     theme.set_scrim(Color::from_argb_u8(168, 3, 7, 11));
     theme.set_theme_name(format!("{} · {}", bg.name, accent.name).into());
+    apply_window_opacity(ui, settings.window_opacity);
 }
 
 // ── projection: home ──────────────────────────────────────────────────────
@@ -214,6 +260,10 @@ fn reload_home(ui: &AppWindow, st: &mut Inner) {
     let service_groups = service.list_groups();
     let combined = backend::combined_groups(&st.prefs, &service_groups);
     st.model.replace_from_service(conns, combined);
+    if st.picker_open {
+        refresh_picker_filter(st);
+        push_connection_picker(ui, st);
+    }
     push_home(ui, st);
 }
 

@@ -636,6 +636,65 @@ fn push_forwards_ui(ui: &AppWindow, st: &Inner) {
     ui.set_ws_agent_forwarding(st.agent_forwarding);
 }
 
+fn push_host_targets_ui(ui: &AppWindow, st: &Inner) {
+    let Some(idx) = st.active_index() else {
+        return;
+    };
+    let s = &st.sessions[idx];
+    let ready = s.protocol == Protocol::Ssh && s.phase == Phase::Ready && s.service_sid.is_some();
+    let mut container_rows: Vec<ContainerRow> = Vec::new();
+    let mut shell_rows: Vec<HiddenShellRow> = Vec::new();
+    let mut system = String::new();
+    let mut notes = String::new();
+    if let Some(targets) = &s.host_targets {
+        system = targets.system.clone();
+        notes = targets.notes.join("；");
+        for c in &targets.containers {
+            let enter = c.enter_command();
+            let enterable = enter.is_ok();
+            let tip = match enter {
+                Ok(_) => format!("单击在新标签页中进入 {}（{}）", c.name, c.kind.label()),
+                Err(e) => e,
+            };
+            container_rows.push(ContainerRow {
+                kind_code: c.kind.code(),
+                kind_label: c.kind.label().into(),
+                id: c.id.clone().into(),
+                name: c.name.clone().into(),
+                about: c.about.clone().into(),
+                status: c.status_label().into(),
+                running: c.running,
+                enterable,
+                tip: tip.into(),
+            });
+        }
+        for sh in &targets.shells {
+            let attach = sh.attach_command();
+            let attachable = attach.is_ok();
+            let tip = match attach {
+                Ok(_) => format!("单击在新标签页中附加 {} 会话：{}", sh.mux.label(), sh.name),
+                Err(e) => e,
+            };
+            shell_rows.push(HiddenShellRow {
+                mux_code: sh.mux.code(),
+                mux_label: sh.mux.label().into(),
+                id: sh.id.clone().into(),
+                name: sh.name.clone().into(),
+                detail: format!("在新标签页中附加 {}", sh.mux.label()).into(),
+                attachable,
+                tip: tip.into(),
+            });
+        }
+    }
+    ui.set_ws_containers(model(container_rows));
+    ui.set_ws_hidden_shells(model(shell_rows));
+    ui.set_ws_host_targets_loading(s.host_targets_loading);
+    ui.set_ws_host_targets_error(s.host_targets_error.clone().unwrap_or_default().into());
+    ui.set_ws_host_targets_notes(notes.into());
+    ui.set_ws_host_targets_system(system.into());
+    ui.set_ws_host_targets_ready(ready);
+}
+
 fn validate_forward_host_port(raw: &str, label: &str) -> Result<(), String> {
     let t = raw.trim();
     if t.is_empty() {
@@ -2900,6 +2959,8 @@ fn push_workspace(ui: &AppWindow, st: &mut Inner) {
             3 if cw => 3,
             2 => 2,
             4 => 4,
+            5 => 5,
+            6 => 6,
             _ => 0,
         };
         s.right_panel = rp;
@@ -3007,6 +3068,7 @@ fn push_workspace(ui: &AppWindow, st: &mut Inner) {
     push_metrics_ui(ui, st);
     push_ai_ui(ui, st);
     push_forwards_ui(ui, st);
+    push_host_targets_ui(ui, st);
     refresh_recording_ui(ui, st);
     terminal::tick(ui, st);
     crate::graphics::sync(ui, st);
@@ -3037,6 +3099,7 @@ fn build_draft(st: &Inner) -> SettingsDraft {
         ui_scale: d.ui_scale as i32,
         ui_font: d.ui_font as i32,
         compact: d.compact,
+        window_opacity: d.window_opacity as i32,
         term_font_size: d.term_font_size as i32,
         term_line_height: d.term_line_height as i32,
         line_height_label: format!("{:.2}", d.term_line_height as f32 / 100.0).into(),

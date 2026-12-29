@@ -127,6 +127,7 @@ pub(crate) fn open_shortcut_help(ui: &AppWindow, st: &mut Inner) {
         || st.confirm_open
         || st.file_editor_open
         || st.shortcuts_help_open
+        || st.picker_open
     {
         return;
     }
@@ -162,6 +163,7 @@ fn shortcut_overlay_open(st: &Inner) -> bool {
         || st.confirm_open
         || st.file_editor_open
         || st.shortcuts_help_open
+        || st.picker_open
         || st.vault_mode_is_uninitialized()
 }
 
@@ -530,7 +532,7 @@ pub(crate) fn handle_global_host_key(
     }
 
     // 5) 弹层打开时：Esc 关闭对应弹层，其余快捷键不生效（Slint 输入框继续处理文本）。
-    if st.command_open {
+    if st.command_open || st.picker_open {
         return false;
     }
     if st.settings_open {
@@ -1202,6 +1204,7 @@ pub(crate) fn open_terminal_ctx_menu(ui: &AppWindow, st: &mut Inner, x: f32, y: 
     if st.ctx_menu.is_some()
         || st.settings_open
         || st.command_open
+        || st.picker_open
         || st.editor_open
         || st.prompt_open
         || st.confirm_open
@@ -2763,6 +2766,9 @@ fn apply_settings_search(ui: &AppWindow, query: &str) {
 }
 
 pub(crate) fn open_settings(ui: &AppWindow, st: &mut Inner, page: i32) {
+    if st.picker_open || st.command_open {
+        return;
+    }
     close_ctx_menu(ui, st);
     st.settings_draft = st.settings_saved.clone();
     st.ai_draft = st.ai_saved.clone();

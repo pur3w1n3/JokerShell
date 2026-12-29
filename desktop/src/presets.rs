@@ -855,6 +855,8 @@ pub struct Settings {
     pub ui_font: u32,
     /// Global density: false = comfortable, true = compact.
     pub compact: bool,
+    /// Whole-window opacity percent: 40–100 (default 100 = opaque).
+    pub window_opacity: u32,
     /// Terminal font size in px: 9–24.
     pub term_font_size: u32,
     /// Terminal line height in percent (100–200, default 125 = 1.25).
@@ -877,6 +879,7 @@ impl Default for Settings {
             ui_scale: 100,
             ui_font: 13,
             compact: false,
+            window_opacity: 100,
             term_font_size: 13,
             term_line_height: 125,
             term_cursor: "block".into(),
@@ -893,6 +896,10 @@ pub fn clamp_ui_scale(value: u32) -> u32 {
 
 pub fn clamp_ui_font(value: u32) -> u32 {
     value.clamp(11, 16)
+}
+
+pub fn clamp_window_opacity(value: u32) -> u32 {
+    value.clamp(40, 100)
 }
 
 pub fn clamp_term_font_size(value: u32) -> u32 {
@@ -936,6 +943,7 @@ mod tests {
         assert_eq!(s.ui_scale, 100);
         assert_eq!(s.ui_font, 13);
         assert!(!s.compact);
+        assert_eq!(s.window_opacity, 100);
         assert_eq!(s.term_font_size, 13);
         assert_eq!(s.term_line_height, 125);
         assert_eq!(s.term_scrollback, 5000);

@@ -129,6 +129,34 @@ fn init_session_files(st: &mut Inner, idx: usize) {
     }
 }
 
+/// Kick off (or force-refresh) auto-discovery of containers / hidden shells for
+/// the given SSH session. Returns true when a request was actually launched.
+fn request_host_targets(st: &mut Inner, idx: usize, force: bool) -> bool {
+    let Some(s) = st.sessions.get(idx) else {
+        return false;
+    };
+    if s.protocol != Protocol::Ssh || s.phase != Phase::Ready {
+        return false;
+    }
+    let Some(sid) = s.service_sid.clone() else {
+        return false;
+    };
+    if !force && s.host_targets_loading {
+        return false;
+    }
+    if !force && s.host_targets_last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+        return false;
+    }
+    let token = st.backend.next_token();
+    let s = &mut st.sessions[idx];
+    s.host_targets_token = token;
+    s.host_targets_loading = true;
+    s.host_targets_error = None;
+    s.host_targets_last = Some(Instant::now());
+    st.backend.spawn_discover_host_targets(token, sid);
+    true
+}
+
 /// 将服务端认证报告压缩为脱敏摘要（去除控制字符、常见密钥/密码片段与超长内容）。
 fn sanitize_auth_report(method: &str, detail: &str) -> String {
     let clean_method: String = method
@@ -385,6 +413,28 @@ fn handle_ui_event(
                 }
             }
         }
+        UiEvent::HostTargets {
+            token,
+            session_id,
+            result,
+        } => {
+            if let Some(idx) = session_index_by_sid(st, &session_id) {
+                if st.sessions[idx].host_targets_token == token && token != 0 {
+                    let s = &mut st.sessions[idx];
+                    s.host_targets_loading = false;
+                    match result {
+                        Ok(targets) => {
+                            s.host_targets = Some(targets);
+                            s.host_targets_error = None;
+                        }
+                        Err(e) => {
+                            s.host_targets_error = Some(e);
+                        }
+                    }
+                    *need_ws = true;
+                }
+            }
+        }
         UiEvent::SessionReady {
             session_id,
             profile_id,
@@ -424,6 +474,11 @@ fn handle_ui_event(
                         s.metrics_error = None;
                         s.forwards.clear();
                         s.forwards_loaded = false;
+                        s.host_targets = None;
+                        s.host_targets_loading = false;
+                        s.host_targets_error = None;
+                        s.host_targets_token = 0;
+                        s.host_targets_last = None;
                         if !orphan.is_empty() {
                             append_output(&mut s.output, &orphan);
                         }
@@ -434,7 +489,9 @@ fn handle_ui_event(
                     if let Some(p) = pid.as_deref() {
                         if let Some(conn) = st.model.find_by_service_id(p).cloned() {
                             let s = &mut st.sessions[idx];
-                            s.name = conn.name;
+                            if s.custom_title.is_none() {
+                                s.name = conn.name;
+                            }
                             s.protocol = conn.protocol;
                             s.host = conn.host;
                             s.port = conn.port;
@@ -457,6 +514,7 @@ fn handle_ui_event(
                         }
                     }
                     init_session_files(st, idx);
+                    let _ = request_host_targets(st, idx, false);
                     *need_home = true;
                     if let Some(p) = pid.as_deref() {
                         let _ = st.backend.service().mark_profile_used(p);
@@ -523,6 +581,11 @@ fn handle_ui_event(
                         s.metrics_error = None;
                         s.forwards.clear();
                         s.forwards_loaded = false;
+                        s.host_targets = None;
+                        s.host_targets_loading = false;
+                        s.host_targets_error = None;
+                        s.host_targets_token = 0;
+                        s.host_targets_last = None;
                         if !orphan.is_empty() {
                             append_output(&mut s.output, &orphan);
                         }
@@ -542,7 +605,9 @@ fn handle_ui_event(
                     if let Some(p) = pid.as_deref() {
                         if let Some(conn) = st.model.find_by_service_id(p).cloned() {
                             let s = &mut st.sessions[idx];
-                            s.name = conn.name;
+                            if s.custom_title.is_none() {
+                                s.name = conn.name;
+                            }
                             s.protocol = conn.protocol;
                             s.host = conn.host;
                             s.port = conn.port;
@@ -564,6 +629,7 @@ fn handle_ui_event(
                         }
                     }
                     init_session_files(st, idx);
+                    let _ = request_host_targets(st, idx, false);
                     *need_home = true;
                     if let Some(p) = pid.as_deref() {
                         let _ = st.backend.service().mark_profile_used(p);
@@ -621,6 +687,7 @@ fn handle_ui_event(
                         terminal::ensure_terminal(st, idx, Some(orphan));
                         crate::graphics::on_session_ready(st, idx);
                         init_session_files(st, idx);
+                        let _ = request_host_targets(st, idx, false);
                         st.active_sid = tab_id;
                         st.page = 1;
                         terminal::request_focus(st);
@@ -2811,6 +2878,24 @@ pub fn process_backend_events(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> boo
             st.transfers_last_ui = Instant::now();
             need_ws = true;
         }
+        // 容器 / 隐藏 Shell 面板可见时每 12 秒自动刷新一次发现结果。
+        let targets_panel = st.page == 1
+            && st.active_index().is_some_and(|i| {
+                matches!(st.sessions[i].right_panel, 5 | 6)
+                    && st.sessions[i].protocol == Protocol::Ssh
+                    && st.sessions[i].phase == Phase::Ready
+            });
+        if targets_panel {
+            if let Some(idx) = st.active_index() {
+                let due = !st.sessions[idx].host_targets_loading
+                    && st.sessions[idx]
+                        .host_targets_last
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(12));
+                if due && request_host_targets(&mut st, idx, false) {
+                    need_ws = true;
+                }
+            }
+        }
         if need_ws {
             push_workspace(ui, &mut st);
         }
@@ -2892,6 +2977,13 @@ pub fn process_backend_events(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> boo
         request_quit(ui, &mut st);
     }
     processed
+}
+
+/// Re-apply the persisted window opacity after the native window has been shown
+/// (Win32 HWND is only available once `show()` succeeded).
+pub fn apply_saved_window_opacity(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) {
+    let opacity = inner.borrow().settings_saved.window_opacity;
+    apply_window_opacity(ui, opacity);
 }
 
 /// Start the 20 ms UI pump timer (returns the timer; keep it alive in `main`).

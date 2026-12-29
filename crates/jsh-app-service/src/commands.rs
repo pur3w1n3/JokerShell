@@ -1399,6 +1399,37 @@ pub async fn connect_impl(state: &AppState, id: &str) -> Result<(), String> {
     start_connection(state, id, false).await
 }
 
+/// 以附加启动命令发起连接（进入容器 / 附加 tmux 会话等）：仅 SSH 支持。
+/// 命令只在内存 profile 副本的登录初始化命令中追加，不写回数据库。
+pub async fn connect_with_command(
+    state: &AppState,
+    id: String,
+    command: String,
+) -> Result<(), String> {
+    let pid = id
+        .parse::<u64>()
+        .map(ProfileId)
+        .map_err(|_| format!("无效的连接 id: {id}"))?;
+    let command = command.trim().to_string();
+    if command.is_empty() {
+        return Err("启动命令不能为空".into());
+    }
+    let profile = state
+        .store
+        .as_ref()
+        .and_then(|s| s.profile(pid))
+        .ok_or_else(|| format!("连接不存在: {id}"))?;
+    if profile.protocol != Protocol::Ssh {
+        return Err("仅 SSH 连接支持进入容器或附加隐藏 Shell".into());
+    }
+    state
+        .runtime
+        .open_session_with_command(pid, jsh_core::TabId::next(), command)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 async fn start_connection(state: &AppState, id: &str, gui: bool) -> Result<(), String> {
     let pid = id
         .parse::<u64>()

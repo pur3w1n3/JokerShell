@@ -922,6 +922,9 @@ fn detach_leaf_to_window(ui: &AppWindow, st: &mut Inner, leaf_id: Option<i32>) -
         }
     }
 
+    let opacity = inner2.borrow().settings_saved.window_opacity;
+    apply_window_opacity(&ui2, opacity);
+
     let Some(moved) = extract_leaf_session_for_detach(ui, st, top_idx, target_leaf) else {
         let _ = ui2.hide();
         notify(ui, &st.toast_gen, "分离窗格失败：目标窗格已不存在");
@@ -1376,6 +1379,7 @@ fn event_primary_sid(ev: &UiEvent) -> Option<String> {
         | UiEvent::ShellCwd { session_id, .. }
         | UiEvent::DirListFailed { session_id, .. }
         | UiEvent::SudoState { session_id, .. }
+        | UiEvent::HostTargets { session_id, .. }
         | UiEvent::RdpClipboard { session_id, .. }
         | UiEvent::RdpFiles { session_id, .. } => Some(session_id.clone()),
         UiEvent::DirListing { session_id, .. } => session_id.clone(),
@@ -2092,6 +2096,47 @@ fn open_profile_session(ui: &AppWindow, st: &mut Inner, profile_id: i32) -> bool
     push_workspace(ui, st);
     push_home(ui, st);
     st.backend.spawn_connect(token, service_id);
+    true
+}
+
+/// 为当前活动 SSH 会话所属连接新建标签页，并在登录后自动执行 `command`
+/// （进入容器 / 附加 tmux、screen、herdr 会话）。
+fn open_target_session(ui: &AppWindow, st: &mut Inner, title: String, command: String) -> bool {
+    let Some(idx) = st.active_index() else {
+        return false;
+    };
+    let service_profile_id = st.sessions[idx].service_profile_id.clone();
+    let Some(conn) = st
+        .model
+        .connections
+        .iter()
+        .find(|c| c.service_id == service_profile_id)
+        .cloned()
+    else {
+        notify(ui, &st.toast_gen, "当前会话缺少连接配置，无法打开新标签");
+        return false;
+    };
+    if conn.protocol != Protocol::Ssh {
+        notify(ui, &st.toast_gen, "仅 SSH 会话支持打开容器或隐藏 Shell");
+        return false;
+    }
+    st.next_tab_id += 1;
+    let tab_id = st.next_tab_id;
+    let token = st.backend.next_token();
+    let service_id = conn.service_id.clone();
+    let mut sess = new_session_from_conn(tab_id, token, &conn);
+    sess.name = title.clone();
+    sess.custom_title = Some(title);
+    st.sessions.push(sess);
+    let idx = st.sessions.len() - 1;
+    apply_pane_template_for_new_session(st, idx);
+    st.active_sid = tab_id;
+    st.page = 1;
+    st.right_panel_input_focused = false;
+    push_workspace(ui, st);
+    push_home(ui, st);
+    st.backend
+        .spawn_connect_command(token, service_id, command);
     true
 }
 

@@ -43,7 +43,8 @@ use crate::pane::{
 };
 use crate::presets::{
     clamp_scrollback, clamp_term_font_size, clamp_term_line_height, clamp_ui_font, clamp_ui_scale,
-    get_accent, get_background, resolve_term_theme, suggested_term_theme, Settings, TermTheme,
+    clamp_window_opacity, get_accent, get_background, resolve_term_theme, suggested_term_theme,
+    Settings, TermTheme,
     AUTO_TERM_THEME_ID, BACKGROUNDS, QUICK_COMBOS, TERM_THEMES,
 };
 use crate::terminal::{self, TerminalManager};
@@ -52,9 +53,11 @@ use crate::{
     AboutFormView, AccentItem, ActivityItem, AgentIdentityRow, AiFormView, AiImageRow, AiItemRow,
     AppWindow, ArchiveEntryRow, BgItem, ComboItem, CommandItem, CsvCellRow, ExtraKeyRow, FileRow,
     ForwardRow, GraphicsFormView, GroupItem, HexRow, JsonTreeRow, JumpCandidateRow, JumpHostRow,
+    ContainerRow, HiddenShellRow,
     ListRow, MarkdownPreviewRow, MarkdownSpan, McpFormView, McpRow, McpScopeProfile, McpScopeTag,
-    MenuItem, MetricsView, PaneChoice, PaneDivider, PaneProfileChoice, PathCrumb, SecurityFormView,
-    SettingsDraft, ShortcutRow, SyntaxLineRow, TabItem, TermLine, TermThemeItem, Theme, ToastItem,
+    MenuItem, MetricsView, PaneChoice, PaneDivider, PaneProfileChoice, PathCrumb, PickerRow,
+    SecurityFormView, SettingsDraft, ShortcutRow, SyntaxLineRow, TabItem, TermLine, TermThemeItem,
+    Theme, ToastItem,
     TransferRow, UpdateView,
 };
 
@@ -381,6 +384,16 @@ pub(crate) struct Session {
     forward_kind: i32,
     forward_listen: String,
     forward_target: String,
+    /// Cached auto-discovery result for containers / hidden shells on this SSH session.
+    pub(crate) host_targets: Option<jsh_app_service::HostTargets>,
+    pub(crate) host_targets_loading: bool,
+    pub(crate) host_targets_error: Option<String>,
+    /// Correlation token of the latest in-flight discovery request.
+    pub(crate) host_targets_token: u64,
+    /// Last discovery launch time (throttles automatic refresh).
+    pub(crate) host_targets_last: Option<Instant>,
+    /// Custom tab title for sessions launched with a container/shell enter command.
+    custom_title: Option<String>,
 }
 
 fn default_session_panels() -> (AiChatState, Vec<ForwardData>, bool, i32, String, String) {
@@ -533,6 +546,12 @@ fn new_session_from_conn(tab_id: i32, token: u64, c: &Connection) -> Session {
         forward_kind,
         forward_listen,
         forward_target,
+        host_targets: None,
+        host_targets_loading: false,
+        host_targets_error: None,
+        host_targets_token: 0,
+        host_targets_last: None,
+        custom_title: None,
     }
 }
 
@@ -611,6 +630,12 @@ fn new_local_pending(tab_id: i32, token: u64, local: Option<&Connection>) -> Ses
         forward_kind,
         forward_listen,
         forward_target,
+        host_targets: None,
+        host_targets_loading: false,
+        host_targets_error: None,
+        host_targets_token: 0,
+        host_targets_last: None,
+        custom_title: None,
     }
 }
 
@@ -1362,6 +1387,13 @@ pub struct Inner {
     /// 命令面板当前滚动偏移（用于选中项滚动入视野的可见性判断）。
     command_scroll: f32,
     command_focus_seq: i32,
+    // Connection picker opened by the "+" button.
+    picker_open: bool,
+    picker_query: String,
+    picker_selected: usize,
+    picker_filtered: Vec<i32>,
+    picker_scroll: f32,
+    picker_focus_seq: i32,
     quit_suppressed_for_test: bool,
     quit_requested_for_test: bool,
     // startup notice (e.g. preference import result)

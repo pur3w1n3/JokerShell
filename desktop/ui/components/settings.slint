@@ -597,6 +597,7 @@ export component SettingsDialog inherits Rectangle {
     callback set-ui-scale(int);
     callback set-ui-font(int);
     callback set-density(bool);
+    callback set-window-opacity(int);
     callback reset-defaults();
     callback save();
     callback apply();
@@ -1384,6 +1385,28 @@ export component SettingsDialog inherits Rectangle {
                                         }
                                     }
                                 }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.line.with-alpha(0.45); }
+
+                            // window opacity
+                            HorizontalLayout {
+                                width: parent.width;
+                                cross-axis-alignment: center;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    alignment: start;
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text { text: "窗口整体透明度"; font-size: 12px * Theme.text-scale; color: Theme.txt1; }
+                                    Text { text: "调节整个窗口的不透明度，文字、终端与面板一并生效"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                                }
+                                Chip { label: "100%"; mono: true; active: root.draft.window-opacity == 100; clicked => { root.set-window-opacity(100); } }
+                                Chip { label: "95%"; mono: true; active: root.draft.window-opacity == 95; clicked => { root.set-window-opacity(95); } }
+                                Chip { label: "90%"; mono: true; active: root.draft.window-opacity == 90; clicked => { root.set-window-opacity(90); } }
+                                Chip { label: "85%"; mono: true; active: root.draft.window-opacity == 85; clicked => { root.set-window-opacity(85); } }
+                                Chip { label: "80%"; mono: true; active: root.draft.window-opacity == 80; clicked => { root.set-window-opacity(80); } }
+                                Chip { label: "70%"; mono: true; active: root.draft.window-opacity == 70; clicked => { root.set-window-opacity(70); } }
                             }
 
                             Rectangle { height: 1px; background: Theme.line.with-alpha(0.45); }

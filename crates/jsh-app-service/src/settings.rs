@@ -27,6 +27,10 @@ fn default_ui_density() -> String {
     "comfortable".into()
 }
 
+fn default_window_opacity() -> u32 {
+    100
+}
+
 fn default_gfx_resolution() -> String {
     "1600x900".into()
 }
@@ -306,7 +310,7 @@ pub struct McpHttpSettings {
     /// 授权级别："read"（默认只读）| "write" | "dangerous"。
     #[serde(default = "default_mcp_http_grant_level")]
     pub grant_level: String,
-    /// 是否允许访问工作根目录以外的本机路径（应用自身 data/ 与日志仍始终拒绝）。
+    /// 是否允许访问默认授权目录（调用 MCP 的目录）之外的本机路径（应用自身 data/ 与日志仍始终拒绝）。
     #[serde(default)]
     pub allow_local_fs: bool,
 }
@@ -423,6 +427,9 @@ pub struct AppSettings {
     /// 前端在根节点写 data-density，并通过 CSS 变量收紧行高与内边距。
     #[serde(default = "default_ui_density")]
     pub ui_density: String,
+    /// Whole-window opacity percentage (40-100, 100 = opaque).
+    #[serde(default = "default_window_opacity")]
+    pub window_opacity: u32,
     /// 图形会话规格（分辨率档位 + 帧率上限）。
     pub graphics: GraphicsSettings,
     /// MCP 服务端授权的连接标签/分组范围（用于生成 `--mcp-allow tag:<名称>`，空 = 不限）。
@@ -449,6 +456,7 @@ impl Default for AppSettings {
             ui_scale: default_ui_scale(),
             ui_font_size: default_ui_font_size(),
             ui_density: default_ui_density(),
+            window_opacity: default_window_opacity(),
             graphics: GraphicsSettings::default(),
             mcp_allowed_tags: Vec::new(),
             mcp_allowed_hosts: Vec::new(),

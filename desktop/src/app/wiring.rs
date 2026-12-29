@@ -185,6 +185,12 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
         command_filtered: Vec::new(),
         command_scroll: 0.0,
         command_focus_seq: 0,
+        picker_open: false,
+        picker_query: String::new(),
+        picker_selected: 0,
+        picker_filtered: Vec::new(),
+        picker_scroll: 0.0,
+        picker_focus_seq: 0,
         quit_suppressed_for_test: false,
         quit_requested_for_test: false,
         startup_notice: prefs_issue.map(|e| {
@@ -226,6 +232,12 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
     on!(ui, inner, on_win_close, |ui, st| {
         let _ = handle_window_close_requested(ui, st);
     });
+    on!(ui, inner, on_win_drag_start, |ui, _st| {
+        use slint::winit_030::WinitWindowAccessor;
+        ui.window().with_winit_window(|w| {
+            let _ = w.drag_window();
+        });
+    });
     // ── command palette ───────────────────────────────────────────────────
     on!(ui, inner, on_open_command_palette, |ui, st| {
         open_command_palette(ui, st);
@@ -254,6 +266,36 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
     });
     on!(ui, inner, on_command_execute, |ui, st, index: i32| {
         execute_command_at(ui, st, index);
+    });
+    on!(ui, inner, on_picker_close, |ui, st| {
+        close_connection_picker(ui, st, true);
+    });
+    on!(
+        ui,
+        inner,
+        on_picker_query_edited,
+        |ui, st, text: SharedString| {
+            connection_picker_query_changed(ui, st, text.to_string());
+        }
+    );
+    on!(
+        ui,
+        inner,
+        on_picker_selection_moved,
+        |ui, st, delta: i32| {
+            move_picker_selection(ui, st, delta);
+        }
+    );
+    on!(
+        ui,
+        inner,
+        on_picker_selection_set,
+        |ui, st, index: i32| {
+            set_picker_selection(ui, st, index);
+        }
+    );
+    on!(ui, inner, on_picker_connect, |ui, st, index: i32| {
+        connect_picker_at(ui, st, index);
     });
 
     // ── home ──────────────────────────────────────────────────────────────
@@ -629,16 +671,7 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
         }
     });
     on!(ui, inner, on_new_tab, |ui, st| {
-        if st.detached_window_id.is_some() {
-            notify(ui, &st.toast_gen, "独立窗口暂不支持新建标签，请回到主窗口操作");
-            return;
-        }
-        if let Some(idx) = st.active_index() {
-            let tab_id = st.sessions[idx].id;
-            duplicate_session_by_id(ui, st, tab_id);
-        } else {
-            open_local_tab(ui, st);
-        }
+        open_connection_picker(ui, st);
     });
     on!(ui, inner, on_back_home, |ui, st| {
         st.page = 0;
@@ -851,7 +884,7 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
             let allowed = match panel {
                 1 => st.sessions[idx].can_monitor(),
                 3 => st.sessions[idx].can_forward(),
-                2 | 4 => true,
+                2 | 4 | 5 | 6 => true,
                 _ => false,
             };
             if allowed {
@@ -873,6 +906,16 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
             .is_some_and(|i| st.sessions[i].right_panel == 3);
         if open3 {
             st.forwards_dirty = true;
+        }
+        let open_targets = st.active_index().is_some_and(|i| {
+            matches!(st.sessions[i].right_panel, 5 | 6)
+                && st.sessions[i].protocol == Protocol::Ssh
+                && st.sessions[i].phase == Phase::Ready
+        });
+        if open_targets {
+            if let Some(idx) = st.active_index() {
+                request_host_targets(st, idx, true);
+            }
         }
         push_workspace(ui, st);
     });
@@ -2206,6 +2249,77 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
             Err(e) => notify(ui, &st.toast_gen, format!("切换端口转发失败：{e}")),
         }
     });
+    on!(ui, inner, on_refresh_host_targets, |ui, st| {
+        let Some(idx) = st.active_index() else {
+            return;
+        };
+        if st.sessions[idx].protocol != Protocol::Ssh || st.sessions[idx].phase != Phase::Ready {
+            notify(
+                ui,
+                &st.toast_gen,
+                "仅已连接的 SSH 会话支持自动发现容器与隐藏 Shell",
+            );
+            return;
+        }
+        if request_host_targets(st, idx, true) {
+            push_workspace(ui, st);
+        }
+    });
+    on!(ui, inner, on_container_activated, |ui, st, index: i32| {
+        let Some(idx) = st.active_index() else {
+            return;
+        };
+        let Some(container) = st.sessions[idx]
+            .host_targets
+            .as_ref()
+            .and_then(|t| t.containers.get(index.max(0) as usize))
+            .cloned()
+        else {
+            return;
+        };
+        match container.enter_command() {
+            Ok(command) => {
+                let title = format!("{} [{}]", container.name, container.kind.tag());
+                let name = container.name.clone();
+                if open_target_session(ui, st, title, command) {
+                    notify(
+                        ui,
+                        &st.toast_gen,
+                        format!("正在新标签页中进入容器：{name}"),
+                    );
+                }
+            }
+            Err(e) => notify(ui, &st.toast_gen, e),
+        }
+    });
+    on!(ui, inner, on_hidden_shell_activated, |ui, st, index: i32| {
+        let Some(idx) = st.active_index() else {
+            return;
+        };
+        let Some(shell) = st.sessions[idx]
+            .host_targets
+            .as_ref()
+            .and_then(|t| t.shells.get(index.max(0) as usize))
+            .cloned()
+        else {
+            return;
+        };
+        match shell.attach_command() {
+            Ok(command) => {
+                let title = format!("{} [{}]", shell.name, shell.mux.label());
+                let name = shell.name.clone();
+                let mux = shell.mux.label();
+                if open_target_session(ui, st, title, command) {
+                    notify(
+                        ui,
+                        &st.toast_gen,
+                        format!("正在新标签页中附加 {mux} 会话：{name}"),
+                    );
+                }
+            }
+            Err(e) => notify(ui, &st.toast_gen, e),
+        }
+    });
     on!(ui, inner, on_ws_toggle_recording, |ui, st| {
         toggle_session_recording(ui, st);
     });
@@ -3050,6 +3164,15 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
             st.settings_draft.compact = compact;
             preview_settings(ui, st);
             push_workspace(ui, st);
+        }
+    );
+    on!(
+        ui,
+        inner,
+        on_settings_set_window_opacity,
+        |ui, st, value: i32| {
+            st.settings_draft.window_opacity = clamp_window_opacity(value.max(0) as u32);
+            preview_settings(ui, st);
         }
     );
     on!(ui, inner, on_settings_reset_defaults, |ui, st| {
@@ -4707,6 +4830,12 @@ pub fn apply_view(ui: &AppWindow, inner: &Rc<RefCell<Inner>>, view: &str) -> boo
             open_local_tab(ui, &mut st);
             true
         }
+        "workspace-tabs" => {
+            for _ in 0..6 {
+                open_local_tab(ui, &mut st);
+            }
+            true
+        }
         "workspace-term-picker" => {
             open_local_tab(ui, &mut st);
             ui.set_ws_term_picker_open(true);
@@ -4804,6 +4933,12 @@ pub fn apply_view(ui: &AppWindow, inner: &Rc<RefCell<Inner>>, view: &str) -> boo
         "command-palette" => {
             open_local_tab(ui, &mut st);
             open_command_palette(ui, &mut st);
+            ui.set_toast_visible(false);
+            ui.set_toast_text("".into());
+            true
+        }
+        "connection-picker" => {
+            open_connection_picker(ui, &mut st);
             ui.set_toast_visible(false);
             ui.set_toast_text("".into());
             true
@@ -5418,6 +5553,12 @@ pub(crate) fn add_graphics_test_session(
         forward_kind: 2,
         forward_listen: "0.0.0.0:1080".into(),
         forward_target: String::new(),
+        host_targets: None,
+        host_targets_loading: false,
+        host_targets_error: None,
+        host_targets_token: 0,
+        host_targets_last: None,
+        custom_title: None,
     };
     st.sessions.push(s);
     st.active_sid = tab_id;

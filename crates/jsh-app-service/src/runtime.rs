@@ -1918,7 +1918,19 @@ impl AppRuntime {
         profile_id: ProfileId,
         tab_id: jsh_core::TabId,
     ) -> jsh_core::Result<SessionId> {
-        self.open_session_with_id(profile_id, tab_id, None).await
+        self.open_session_with_id(profile_id, tab_id, None, Vec::new())
+            .await
+    }
+
+    /// 建立新会话并在交互 shell 就绪后追加执行一条启动命令（进入容器 / 附加 tmux 等）。
+    pub(crate) async fn open_session_with_command(
+        &self,
+        profile_id: ProfileId,
+        tab_id: jsh_core::TabId,
+        command: String,
+    ) -> jsh_core::Result<SessionId> {
+        self.open_session_with_id(profile_id, tab_id, None, vec![command])
+            .await
     }
 
     /// `reuse` 为原地重连时复用的会话 id（见 [`AppRuntime::reconnect_in_place`]）。
@@ -1927,6 +1939,7 @@ impl AppRuntime {
         profile_id: ProfileId,
         tab_id: jsh_core::TabId,
         reuse: Option<SessionId>,
+        extra_init_commands: Vec<String>,
     ) -> jsh_core::Result<SessionId> {
         // 解析 profile 与凭证（标题用于自动补建标签）。
         // 不存在的 profile 必须明确报错，不能把 None 当作本地 shell 静默降级。
@@ -1935,6 +1948,10 @@ impl AppRuntime {
             .as_ref()
             .and_then(|s| s.profile(profile_id))
             .ok_or_else(|| jsh_core::DomainError::user(format!("连接不存在: {profile_id}")))?;
+        if profile.protocol == jsh_core::Protocol::Ssh && !extra_init_commands.is_empty() {
+            // 仅在本次连接的内存副本上追加启动命令，不落库、不影响普通标签页。
+            profile.options.init_commands.extend(extra_init_commands);
+        }
         let title = profile.name.clone();
         let kind = match profile.protocol {
             jsh_core::Protocol::Rdp => jsh_core::TabKind::RdpView,
@@ -3393,7 +3410,7 @@ impl AppRuntime {
             }
             None => (profile_id, tab_id),
         };
-        self.open_session_with_id(profile_id, tab_id, Some(session_id))
+        self.open_session_with_id(profile_id, tab_id, Some(session_id), Vec::new())
             .await
             .map(|_| ())
     }
@@ -3493,6 +3510,23 @@ impl AppRuntime {
                 }
             }
         }
+    }
+
+    /// 在指定 SSH 会话上执行远端命令（轻量只读探测 / exec 通道复用）。
+    pub(crate) async fn exec_ssh_command(
+        &self,
+        sid: SessionId,
+        command: &str,
+    ) -> jsh_core::Result<(i32, String)> {
+        let session = self
+            .runtimes
+            .get(&sid)
+            .and_then(|rt| match &rt.write {
+                SessionWriter::Ssh(_) => rt.ssh_handle.clone(),
+                _ => None,
+            })
+            .ok_or_else(|| jsh_core::DomainError::user("该操作仅支持 SSH 会话"))?;
+        exec_on_handle(&session, command).await
     }
 
     /// 在指定会话上执行远端命令（压缩传输的 tar 解包/打包用）。

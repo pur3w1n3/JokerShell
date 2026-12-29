@@ -1,6 +1,6 @@
 import { ScrollView, ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { TabItem, PaneChoice, PaneDivider, PaneProfileChoice, FileRow, TermLine, TransferRow, MetricsView, AiItemRow, AiImageRow, ForwardRow, PathCrumb, TermThemeItem } from "../types.slint";
+import { TabItem, PaneChoice, PaneDivider, PaneProfileChoice, FileRow, TermLine, TransferRow, MetricsView, AiItemRow, AiImageRow, ForwardRow, ContainerRow, HiddenShellRow, PathCrumb, TermThemeItem } from "../types.slint";
 import { LogoMark, Icon } from "icon.slint";
 import { Mascot } from "mascot.slint";
 import { TerminalHost } from "terminal_host.slint";
@@ -9,6 +9,7 @@ import { SearchHighlight } from "terminal_view.slint";
 
 component SideBtn inherits Rectangle {
     in property <string> icon-name;
+    in property <string> tip: "";
     in property <bool> active: false;
     callback clicked();
 
@@ -21,6 +22,7 @@ component SideBtn inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
+    if root.tip != "" : Tooltip { text: @markdown("\{root.tip}"); }
     Icon {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
@@ -155,6 +157,12 @@ component TActionBtn inherits Rectangle {
 /// pointer events; wheel / Shift+wheel and the scrollbar still scroll it.
 component HStrip inherits Rectangle {
     in property <length> bar-h: 4px;
+    /// When true, a left-press on empty strip area starts dragging the window.
+    in property <bool> window-drag-on-empty: false;
+    /// Natural (unclipped) width of the strip content, used to size compact tab bars.
+    in property <length> content-width: 0px;
+    out property <length> natural-width: root.content-width;
+    callback window-drag();
     property <length> content-w: max(flick.width, flick.content-width);
     property <length> max-x: max(0px, root.content-w - flick.width);
     property <length> thumb-w: min(root.width, max(24px, root.width * root.width / max(1px, root.content-w)));
@@ -170,6 +178,11 @@ component HStrip inherits Rectangle {
 
     function scroll-from-pointer(px: length) {
         root.scroll-from-thumb(px - root.thumb-w / 2);
+    }
+
+    /// Scroll the horizontal content by `delta` (negative = right, positive = left).
+    public function scroll-by(delta: length) {
+        flick.content-x = max(-root.max-x, min(0px, flick.content-x + delta));
     }
 
     background: transparent;
@@ -188,12 +201,19 @@ component HStrip inherits Rectangle {
             }
             reject
         }
+        // Child tabs/buttons accept the press first; only empty strip area reaches here.
+        pointer-event(e) => {
+            if (root.window-drag-on-empty && e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                root.window-drag();
+            }
+        }
 
         flick := Flickable {
             x: 0;
             y: 0;
             width: parent.width;
             height: parent.height;
+            content-width: root.content-width;
             interactive: false;
             mouse-drag-pan-enabled: false;
 
@@ -706,6 +726,7 @@ export component CompactTabBar inherits Rectangle {
     callback tab-closed(int);
     callback new-tab();
     callback goto-workspace();
+    callback start-window-drag();
 
     property <int> reveal-tick: 0;
     property <bool> reveal-pending: true;
@@ -727,6 +748,13 @@ export component CompactTabBar inherits Rectangle {
 
     height: 36px;
     background: Theme.panel.with-alpha(0.55);
+    // 顶部空白处可拖动窗口（右上角 138px 留给窗口控制按钮）
+    WindowMoveArea {
+        x: 0;
+        y: 0;
+        width: parent.width - 138px;
+        height: parent.height;
+    }
     Rectangle {
         y: parent.height - 1px;
         height: 1px;
@@ -736,83 +764,149 @@ export component CompactTabBar inherits Rectangle {
 
     HorizontalLayout {
         x: 10px;
-        width: parent.width - 20px;
+        width: parent.width - 20px - 138px;
         height: parent.height;
         spacing: 6px;
         cross-axis-alignment: center;
 
         Icon { name: "terminal"; size: 13px; tint: Theme.txt3; }
 
-        HStrip {
-            horizontal-stretch: 1;
-            min-width: 0px;
-            height: parent.height;
-            bar-h: 4px;
+        // 标签随数量自动缩放；过窄时在右侧显示左右滚动按钮。
+        // 面积按内容宽度自适应，避免最后一个标签与 + 之间留下多余空白。
+        ctab-area := Rectangle {
+            property <length> min-tab-w: 88px;
+            property <length> max-tab-w: 156px;
+            property <length> available-w: max(1px, root.width - 237px);
+            property <bool> overflow: ctab-strip-host.natural-width > self.available-w;
 
-            ctab-strip := HorizontalLayout {
-                alignment: start;
+            width: min(ctab-strip-host.natural-width, self.available-w);
+            height: parent.height;
+
+            ctab-strip-host := HStrip {
                 x: 0;
                 y: 0;
-                width: ctab-strip.preferred-width;
-                height: root.height;
-                spacing: 5px;
-                cross-axis-alignment: center;
+                width: parent.width - (parent.overflow ? 50px : 0px);
+                height: parent.height;
+                bar-h: 4px;
+                content-width: ctab-strip.preferred-width;
+                window-drag-on-empty: true;
+                window-drag => { root.start-window-drag(); }
 
-                for tab in root.tabs : Rectangle {
-                    property <int> seen-tick: root.reveal-tick;
-                    property <bool> is-active: tab.active;
-                    changed seen-tick => {
-                        if (tab.active) { self.ensure-visible(ScrollBehavior.smooth); }
-                    }
-                    changed is-active => {
-                        if (self.is-active) { self.ensure-visible(ScrollBehavior.smooth); }
-                    }
-                    height: 26px;
-                    width: ctab-row.width + 20px;
-                    border-radius: 7px;
-                    background: tab.active ? Theme.raised : (cta.has-hover ? Theme.raised.with-alpha(0.5) : transparent);
-                    border-width: 1px;
-                    border-color: tab.active ? Theme.linehi.with-alpha(0.6) : transparent;
+                ctab-strip := HorizontalLayout {
+                    alignment: start;
+                    x: 0;
+                    y: 0;
+                    width: ctab-strip.preferred-width;
+                    height: root.height;
+                    spacing: 5px;
+                    cross-axis-alignment: center;
 
-                    cta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.tab-selected(tab.id); }
-                    }
-                    ctab-row := HorizontalLayout {
-                        alignment: start;
-                        x: 8px;
-                        width: ctab-row.preferred-width;
-                        height: parent.height;
-                        spacing: 5px;
-                        cross-axis-alignment: center;
-                        Icon {
-                            name: Theme.proto-icon(tab.protocol);
-                            size: 12px;
-                            tint: tab.active ? Theme.proto-color(tab.protocol) : Theme.txt3;
+                    for tab in root.tabs : Rectangle {
+                        property <int> seen-tick: root.reveal-tick;
+                        property <bool> is-active: tab.active;
+                        changed seen-tick => {
+                            if (tab.active) { self.ensure-visible(ScrollBehavior.smooth); }
                         }
-                        Text {
-                            text: tab.name;
-                            font-size: 11.5px * Theme.text-scale;
-                            color: tab.active ? Theme.txt1 : Theme.txt2;
+                        changed is-active => {
+                            if (self.is-active) { self.ensure-visible(ScrollBehavior.smooth); }
                         }
-                        Rectangle {
-                            width: 15px;
-                            height: 15px;
-                            border-radius: 4px;
-                            background: cx.has-hover ? Theme.raised : transparent;
-                            cx := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.tab-closed(tab.id); }
-                            }
+                        height: 26px;
+                        width: max(ctab-area.min-tab-w, min(ctab-area.max-tab-w, ctab-row.preferred-width + 20px));
+                        border-radius: 7px;
+                        background: tab.active ? Theme.raised : (cta.has-hover ? Theme.raised.with-alpha(0.5) : transparent);
+                        border-width: 1px;
+                        border-color: tab.active ? Theme.linehi.with-alpha(0.6) : transparent;
+
+                        cta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.tab-selected(tab.id); }
+                        }
+                        Tooltip { text: @markdown("\{tab.name}"); }
+                        ctab-row := HorizontalLayout {
+                            alignment: start;
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            spacing: 5px;
+                            cross-axis-alignment: center;
                             Icon {
-                                x: (parent.width - self.width) / 2;
-                                y: (parent.height - self.height) / 2;
-                                name: "close";
-                                size: 9px;
-                                stroke-w: 1.2px;
-                                tint: cx.has-hover ? Theme.txt1 : Theme.txt3;
+                                name: Theme.proto-icon(tab.protocol);
+                                size: 12px;
+                                tint: tab.active ? Theme.proto-color(tab.protocol) : Theme.txt3;
+                            }
+                            Text {
+                                text: tab.name;
+                                font-size: 11.5px * Theme.text-scale;
+                                color: tab.active ? Theme.txt1 : Theme.txt2;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            Rectangle {
+                                width: 15px;
+                                height: 15px;
+                                border-radius: 4px;
+                                background: cx.has-hover ? Theme.raised : transparent;
+                                cx := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.tab-closed(tab.id); }
+                                }
+                                Icon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    name: "close";
+                                    size: 9px;
+                                    stroke-w: 1.2px;
+                                    tint: cx.has-hover ? Theme.txt1 : Theme.txt3;
+                                }
                             }
                         }
+                    }
+                }
+            }
+
+            if ctab-area.overflow : Rectangle {
+                x: parent.width - 48px;
+                y: (parent.height - 24px) / 2;
+                width: 48px;
+                height: 24px;
+                background: transparent;
+
+                Rectangle {
+                    x: 0;
+                    width: 23px;
+                    height: 24px;
+                    border-radius: 6px;
+                    background: ctab-prev.has-hover ? Theme.raised : transparent;
+                    ctab-prev := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { ctab-strip-host.scroll-by(130px); }
+                    }
+                    Tooltip { text: @markdown("向左滚动标签"); }
+                    Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: "chevron-left";
+                        size: 12px;
+                        tint: ctab-prev.has-hover ? Theme.accent : Theme.txt2;
+                    }
+                }
+                Rectangle {
+                    x: 25px;
+                    width: 23px;
+                    height: 24px;
+                    border-radius: 6px;
+                    background: ctab-next.has-hover ? Theme.raised : transparent;
+                    ctab-next := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { ctab-strip-host.scroll-by(-130px); }
+                    }
+                    Tooltip { text: @markdown("向右滚动标签"); }
+                    Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: "chevron-right";
+                        size: 12px;
+                        tint: ctab-next.has-hover ? Theme.accent : Theme.txt2;
                     }
                 }
             }
@@ -827,6 +921,7 @@ export component CompactTabBar inherits Rectangle {
                 mouse-cursor: pointer;
                 clicked => { root.new-tab(); }
             }
+            Tooltip { text: @markdown("选择已有连接并在新标签页中连接"); }
             Icon {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
@@ -836,28 +931,23 @@ export component CompactTabBar inherits Rectangle {
             }
         }
 
-        Text {
-            text: "后台 " + root.session-count + " 个会话";
-            font-size: 10.5px * Theme.text-scale;
-            color: Theme.txt3;
-        }
+        // 返回工作区：无边框图标按钮（与 + 号同样式）+ 新图标
         Rectangle {
+            width: 24px;
             height: 24px;
-            width: back-txt.width + 18px;
             border-radius: 6px;
-            border-width: 1px;
-            border-color: back-cta.has-hover ? Theme.accent.with-alpha(0.6) : Theme.linehi.with-alpha(0.5);
-            background: Theme.raised.with-alpha(0.7);
+            background: back-cta.has-hover ? Theme.raised : transparent;
             back-cta := TouchArea {
                 mouse-cursor: pointer;
                 clicked => { root.goto-workspace(); }
             }
-            back-txt := Text {
-                x: 9px;
+            Tooltip { text: @markdown("返回工作区"); }
+            Icon {
+                x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                text: "返回工作区";
-                font-size: 11px * Theme.text-scale;
-                color: Theme.accent;
+                name: "undo";
+                size: 13px;
+                tint: back-cta.has-hover ? Theme.accent : Theme.txt2;
             }
         }
     }
@@ -1012,6 +1102,14 @@ export component WorkspacePage inherits Rectangle {
     in-out property <string> forward-target: "";
     in property <bool> forward-session-ready: false;
     in property <bool> agent-forwarding: false;
+    // right narrow panel: auto-discovered containers / hidden shell sessions
+    in property <[ContainerRow]> containers;
+    in property <[HiddenShellRow]> hidden-shells;
+    in property <bool> host-targets-loading: false;
+    in property <string> host-targets-error: "";
+    in property <string> host-targets-notes: "";
+    in property <string> host-targets-system: "";
+    in property <bool> host-targets-ready: false;
     in property <[TermThemeItem]> term-quick;
     in property <[TermThemeItem]> term-themes;
     in property <string> term-theme-label: "";
@@ -1117,6 +1215,7 @@ export component WorkspacePage inherits Rectangle {
     callback tab-drag-ended(int, float, float);
     callback tab-context(int, float, float);
     callback new-tab();
+    callback start-window-drag();
     callback session-duplicate();
     callback session-copy-ip();
     callback session-reconnect();
@@ -1217,6 +1316,9 @@ export component WorkspacePage inherits Rectangle {
     callback forward-add();
     callback forward-remove(int);
     callback toggle-agent-forwarding();
+    callback refresh-host-targets();
+    callback container-activated(int);
+    callback hidden-shell-activated(int);
 
     callback term-pointer(float, float, PointerEvent);
     callback term-motion(float, float);
@@ -1296,7 +1398,22 @@ export component WorkspacePage inherits Rectangle {
         if (p == 2) { return "AI 助手"; }
         if (p == 3) { return "端口转发"; }
         if (p == 4) { return "传输"; }
+        if (p == 5) { return "容器管理"; }
+        if (p == 6) { return "隐藏 Shell"; }
         return "";
+    }
+
+    function container-kind-color(k: int) -> color {
+        if (k == 0) { return Theme.warn; }
+        if (k == 1) { return Theme.accent; }
+        if (k == 2) { return Theme.accent-bright; }
+        return Theme.ok;
+    }
+
+    function mux-color(k: int) -> color {
+        if (k == 0) { return Theme.ok; }
+        if (k == 1) { return Theme.warn; }
+        return Theme.accent;
     }
 
     function risk-color(k: int) -> color {
@@ -1418,6 +1535,7 @@ export component WorkspacePage inherits Rectangle {
                 mouse-cursor: pointer;
                 clicked => { root.back-home(); }
             }
+            Tooltip { text: @markdown("返回连接管理首页"); }
             LogoMark {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
@@ -1438,42 +1556,62 @@ export component WorkspacePage inherits Rectangle {
         VerticalLayout {
             alignment: start;
             x: 10px;
-            y: 70px;
+            y: 64px;
             width: 32px;
             spacing: 6px;
 
             if root.can_files : SideBtn {
                 icon-name: "folder";
+                tip: "文件面板：远程文件浏览、上传下载与编辑";
                 active: root.files-open;
                 clicked => { root.toggle-files(); }
             }
             if root.can_monitor : SideBtn {
                 icon-name: "monitor";
+                tip: "系统监控：CPU / 内存 / 磁盘 / 网络实时指标";
                 active: root.right-panel == 1;
                 clicked => { root.toggle-panel(1); }
             }
             if root.can_forward : SideBtn {
                 icon-name: "forward";
+                tip: "端口转发与 SSH Agent 转发";
                 active: root.right-panel == 3;
                 clicked => { root.toggle-panel(3); }
             }
             SideBtn {
                 icon-name: "transfer";
+                tip: "传输中心：上传 / 下载队列与进度";
                 active: root.right-panel == 4;
                 clicked => { root.toggle-panel(4); }
             }
             SideBtn {
+                icon-name: "package";
+                tip: "容器管理：自动发现并进入 Proxmox / Docker / Podman 容器与虚拟机";
+                active: root.right-panel == 5;
+                clicked => { root.toggle-panel(5); }
+            }
+            SideBtn {
+                icon-name: "grid";
+                tip: "隐藏 Shell：自动发现并附加 tmux / screen / herdr 会话";
+                active: root.right-panel == 6;
+                clicked => { root.toggle-panel(6); }
+            }
+            SideBtn {
                 icon-name: "ai";
+                tip: "AI 助手：对话式运维与命令执行";
                 active: root.right-panel == 2;
                 clicked => { root.toggle-panel(2); }
             }
-        }
-
-        SideBtn {
-            x: 10px;
-            y: parent.height - 44px;
-            icon-name: "settings";
-            clicked => { root.open-settings(); }
+            Rectangle {
+                width: 24px;
+                height: 1px;
+                background: Theme.line.with-alpha(0.8);
+            }
+            SideBtn {
+                icon-name: "settings";
+                tip: "设置：外观、终端、AI、MCP 与安全";
+                clicked => { root.open-settings(); }
+            }
         }
     }
 
@@ -1493,6 +1631,14 @@ export component WorkspacePage inherits Rectangle {
             height: root.tabbar-h;
             background: Theme.panel.with-alpha(0.5);
 
+            // 顶栏空白处可拖动窗口（右上角 138px 留给窗口控制按钮）
+            WindowMoveArea {
+                x: 0;
+                y: 0;
+                width: parent.width - 138px;
+                height: parent.height;
+            }
+
             Rectangle {
                 y: parent.height - 1px;
                 height: 1px;
@@ -1502,156 +1648,223 @@ export component WorkspacePage inherits Rectangle {
 
             HorizontalLayout {
                 x: 8px;
-                width: parent.width - 16px;
+                // 右上角给窗口控制按钮预留 138px
+                width: parent.width - 16px - 138px;
                 height: parent.height;
                 spacing: 4px;
                 cross-axis-alignment: center;
 
-                HStrip {
-                    horizontal-stretch: 1;
-                    min-width: 0px;
-                    height: parent.height;
-                    bar-h: 4px;
+                // 标签随数量自动缩放；过窄时在右侧显示左右滚动按钮。
+                // 面积按内容宽度自适应，避免最后一个标签与 + 之间留下多余空白。
+                tab-area := Rectangle {
+                    property <length> min-tab-w: 104px;
+                    property <length> max-tab-w: 188px;
+                    property <length> available-w: max(1px, root.width - 275px - (root.detached-window ? 128px : 0px));
+                    property <bool> overflow: tab-strip-host.natural-width > self.available-w;
 
-                    tab-strip := HorizontalLayout {
-                        alignment: start;
+                    width: min(tab-strip-host.natural-width, self.available-w);
+                    height: parent.height;
+
+                    tab-strip-host := HStrip {
                         x: 0;
                         y: 0;
-                        width: tab-strip.preferred-width;
-                        height: root.tabbar-h;
-                        spacing: 4px;
-                        cross-axis-alignment: center;
+                        width: parent.width - (parent.overflow ? 54px : 0px);
+                        height: parent.height;
+                        bar-h: 4px;
+                        content-width: tab-strip.preferred-width;
+                        window-drag-on-empty: true;
+                        window-drag => { root.start-window-drag(); }
 
-                        for tab in root.tabs : Rectangle {
-                            property <int> seen-tick: root.tab-reveal-tick;
-                            property <bool> is-active: tab.active;
-                            changed seen-tick => {
-                                if (tab.active) { self.ensure-visible(ScrollBehavior.smooth); }
-                            }
-                            changed is-active => {
-                                if (self.is-active) { self.ensure-visible(ScrollBehavior.smooth); }
-                            }
-                            height: (Theme.compact ? 28px : 32px) * Theme.layout-scale;
-                            width: tab-row.width + 20px;
-                            border-radius: 8px;
-                            background: tab.active ? Theme.raised : (tab-ta.has-hover ? Theme.raised.with-alpha(0.45) : transparent);
-                            border-width: 1px;
-                            border-color: tab.active ? Theme.linehi.with-alpha(0.65) : transparent;
+                        tab-strip := HorizontalLayout {
+                            alignment: start;
+                            x: 0;
+                            y: 0;
+                            width: tab-strip.preferred-width;
+                            height: root.tabbar-h;
+                            spacing: 4px;
+                            cross-axis-alignment: center;
 
-                            tab-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                property <length> press-x: 0px;
-                                property <length> press-y: 0px;
-                                property <bool> drag-armed: false;
-                                clicked => { root.tab-selected(tab.id); }
-                                double-clicked => { root.back-home(); }
-                                pointer-event(e) => {
-                                    if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
-                                        root.tab-context(tab.id, (self.absolute-position.x + self.mouse-x) / 1px, (self.absolute-position.y + self.mouse-y) / 1px);
-                                    }
-                                    if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
-                                        self.drag-armed = true;
-                                        self.press-x = self.mouse-x;
-                                        self.press-y = self.mouse-y;
-                                    }
-                                    if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
-                                        if (self.drag-armed && e.kind == PointerEventKind.up) {
-                                            let dx = self.mouse-x - self.press-x;
-                                            let dy = self.mouse-y - self.press-y;
-                                            if (dx > 40px || dx < -40px || dy > 26px || dy < -26px) {
-                                                root.tab-drag-ended(
-                                                    tab.id,
-                                                    dx / 1px,
-                                                    dy / 1px
-                                                );
-                                            }
+                            for tab in root.tabs : Rectangle {
+                                property <int> seen-tick: root.tab-reveal-tick;
+                                property <bool> is-active: tab.active;
+                                changed seen-tick => {
+                                    if (tab.active) { self.ensure-visible(ScrollBehavior.smooth); }
+                                }
+                                changed is-active => {
+                                    if (self.is-active) { self.ensure-visible(ScrollBehavior.smooth); }
+                                }
+                                height: (Theme.compact ? 28px : 32px) * Theme.layout-scale;
+                                width: max(tab-area.min-tab-w, min(tab-area.max-tab-w, tab-row.preferred-width + 20px));
+                                border-radius: 8px;
+                                background: tab.active ? Theme.raised : (tab-ta.has-hover ? Theme.raised.with-alpha(0.45) : transparent);
+                                border-width: 1px;
+                                border-color: tab.active ? Theme.linehi.with-alpha(0.65) : transparent;
+
+                                tab-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    property <length> press-x: 0px;
+                                    property <length> press-y: 0px;
+                                    property <bool> drag-armed: false;
+                                    clicked => { root.tab-selected(tab.id); }
+                                    double-clicked => { root.back-home(); }
+                                    pointer-event(e) => {
+                                        if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                                            root.tab-context(tab.id, (self.absolute-position.x + self.mouse-x) / 1px, (self.absolute-position.y + self.mouse-y) / 1px);
                                         }
-                                        self.drag-armed = false;
+                                        if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                                            self.drag-armed = true;
+                                            self.press-x = self.mouse-x;
+                                            self.press-y = self.mouse-y;
+                                        }
+                                        if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                                            if (self.drag-armed && e.kind == PointerEventKind.up) {
+                                                let dx = self.mouse-x - self.press-x;
+                                                let dy = self.mouse-y - self.press-y;
+                                                if (dx > 40px || dx < -40px || dy > 26px || dy < -26px) {
+                                                    root.tab-drag-ended(
+                                                        tab.id,
+                                                        dx / 1px,
+                                                        dy / 1px
+                                                    );
+                                                }
+                                            }
+                                            self.drag-armed = false;
+                                        }
                                     }
                                 }
-                            }
+                                Tooltip { text: @markdown("\{tab.name}"); }
 
-                            tab-row := HorizontalLayout {
-                                alignment: start;
-                                width: tab-row.preferred-width;
-                                x: 10px;
-                                height: parent.height;
-                                spacing: 6px;
-                                cross-axis-alignment: center;
+                                tab-row := HorizontalLayout {
+                                    alignment: start;
+                                    width: parent.width - 20px;
+                                    x: 10px;
+                                    height: parent.height;
+                                    spacing: 5px;
+                                    cross-axis-alignment: center;
 
-                                Icon {
-                                    name: Theme.proto-icon(tab.protocol);
-                                    size: 13px;
-                                    tint: tab.active ? Theme.proto-color(tab.protocol) : Theme.txt3;
+                                    Icon {
+                                        name: Theme.proto-icon(tab.protocol);
+                                        size: 13px;
+                                        tint: tab.active ? Theme.proto-color(tab.protocol) : Theme.txt3;
+                                    }
+                                    if tab.os == "linux" : Icon {
+                                        name: "os-linux";
+                                        size: 12px;
+                                        tint: tab.active ? Theme.txt2 : Theme.txt3;
+                                    }
+                                    if tab.os == "windows" : Icon {
+                                        name: "os-windows";
+                                        size: 12px;
+                                        tint: tab.active ? Theme.txt2 : Theme.txt3;
+                                    }
+                                    if tab.os == "mac" : Icon {
+                                        name: "os-mac";
+                                        size: 12px;
+                                        tint: tab.active ? Theme.txt2 : Theme.txt3;
+                                    }
+                                    if tab.state != 1 : Rectangle {
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        background: tab.state == 0 ? Theme.warn : (tab.state == 2 ? Theme.danger : Theme.txt3);
+                                    }
+                                    Text {
+                                        text: tab.name;
+                                        font-size: 12px * Theme.text-scale;
+                                        font-weight: tab.active ? 500 : 400;
+                                        color: tab.active ? Theme.txt1 : Theme.txt2;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    if tab.has-output : Rectangle {
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        background: Theme.accent;
+                                    }
+                                    if tab.waiting : Rectangle {
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        background: Theme.warn;
+                                    }
+                                    Rectangle {
+                                        width: 16px;
+                                        height: 16px;
+                                        border-radius: 4px;
+                                        background: tab-close.has-hover ? Theme.raised : transparent;
+
+                                        tab-close := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.tab-closed(tab.id); }
+                                        }
+                                        Icon {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            name: "close";
+                                            size: 10px;
+                                            stroke-w: 1.2px;
+                                            tint: tab-close.has-hover ? Theme.txt1 : Theme.txt3;
+                                        }
+                                    }
                                 }
-                                if tab.os == "linux" : Icon {
-                                    name: "os-linux";
-                                    size: 12px;
-                                    tint: tab.active ? Theme.txt2 : Theme.txt3;
-                                }
-                                if tab.os == "windows" : Icon {
-                                    name: "os-windows";
-                                    size: 12px;
-                                    tint: tab.active ? Theme.txt2 : Theme.txt3;
-                                }
-                                if tab.os == "mac" : Icon {
-                                    name: "os-mac";
-                                    size: 12px;
-                                    tint: tab.active ? Theme.txt2 : Theme.txt3;
-                                }
-                                if tab.state != 1 : Rectangle {
-                                    width: 6px;
-                                    height: 6px;
-                                    border-radius: 3px;
-                                    background: tab.state == 0 ? Theme.warn : (tab.state == 2 ? Theme.danger : Theme.txt3);
-                                }
-                                Text {
-                                    text: tab.name;
-                                    font-size: 12px * Theme.text-scale;
-                                    font-weight: tab.active ? 500 : 400;
-                                    color: tab.active ? Theme.txt1 : Theme.txt2;
-                                }
-                                if tab.has-output : Rectangle {
-                                    width: 6px;
-                                    height: 6px;
-                                    border-radius: 3px;
+
+                                // active underline indicator
+                                if tab.active : Rectangle {
+                                    x: (parent.width - self.width) / 2;
+                                    y: parent.height - 2px;
+                                    width: parent.width - 16px;
+                                    height: 2px;
+                                    border-radius: 1px;
                                     background: Theme.accent;
                                 }
-                                if tab.waiting : Rectangle {
-                                    width: 6px;
-                                    height: 6px;
-                                    border-radius: 3px;
-                                    background: Theme.warn;
-                                }
-                                Rectangle {
-                                    width: 16px;
-                                    height: 16px;
-                                    border-radius: 4px;
-                                    background: tab-close.has-hover ? Theme.raised : transparent;
-
-                                    tab-close := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.tab-closed(tab.id); }
-                                    }
-                                    Icon {
-                                        x: (parent.width - self.width) / 2;
-                                        y: (parent.height - self.height) / 2;
-                                        name: "close";
-                                        size: 10px;
-                                        stroke-w: 1.2px;
-                                        tint: tab-close.has-hover ? Theme.txt1 : Theme.txt3;
-                                    }
-                                }
                             }
+                        }
+                    }
 
-                            // active underline indicator
-                            if tab.active : Rectangle {
+                    if tab-area.overflow : Rectangle {
+                        x: parent.width - 52px;
+                        y: (parent.height - 24px) / 2;
+                        width: 52px;
+                        height: 24px;
+                        background: transparent;
+
+                        Rectangle {
+                            x: 0;
+                            width: 25px;
+                            height: 24px;
+                            border-radius: 6px;
+                            background: tabs-prev.has-hover ? Theme.raised : transparent;
+                            tabs-prev := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { tab-strip-host.scroll-by(220px); }
+                            }
+                            Tooltip { text: @markdown("向左滚动标签"); }
+                            Icon {
                                 x: (parent.width - self.width) / 2;
-                                y: parent.height - 2px;
-                                width: parent.width - 16px;
-                                height: 2px;
-                                border-radius: 1px;
-                                background: Theme.accent;
+                                y: (parent.height - self.height) / 2;
+                                name: "chevron-left";
+                                size: 13px;
+                                tint: tabs-prev.has-hover ? Theme.accent : Theme.txt2;
+                            }
+                        }
+                        Rectangle {
+                            x: 27px;
+                            width: 25px;
+                            height: 24px;
+                            border-radius: 6px;
+                            background: tabs-next.has-hover ? Theme.raised : transparent;
+                            tabs-next := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { tab-strip-host.scroll-by(-220px); }
+                            }
+                            Tooltip { text: @markdown("向右滚动标签"); }
+                            Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: "chevron-right";
+                                size: 13px;
+                                tint: tabs-next.has-hover ? Theme.accent : Theme.txt2;
                             }
                         }
                     }
@@ -1667,7 +1880,7 @@ export component WorkspacePage inherits Rectangle {
                         mouse-cursor: pointer;
                         clicked => { root.new-tab(); }
                     }
-                    Tooltip { text: @markdown("新建同连接标签页"); }
+                    Tooltip { text: @markdown("选择已有连接并在新标签页中连接"); }
                     Icon {
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
@@ -1714,34 +1927,24 @@ export component WorkspacePage inherits Rectangle {
                     }
                 }
 
-                // back to connections
+                // back to connections：无边框返回按钮（与 + 号同样式）+ 新返回图标
                 Rectangle {
-                    height: (Theme.compact ? 28px : 32px) * Theme.layout-scale;
-                    width: back-row.width + 20px;
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: back-ta.has-hover ? Theme.accent.with-alpha(0.5) : Theme.line.with-alpha(0.8);
-                    background: back-ta.has-hover ? Theme.raised : Theme.raised.with-alpha(0.6);
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 7px;
+                    background: back-ta.has-hover ? Theme.raised : transparent;
 
                     back-ta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.back-home(); }
                     }
-
-                    back-row := HorizontalLayout {
-                        alignment: start;
-                        width: back-row.preferred-width;
-                        x: 10px;
-                        height: parent.height;
-                        spacing: 6px;
-                        cross-axis-alignment: center;
-                        Icon { name: "list-tree"; size: 14px; tint: Theme.accent; }
-                        Text {
-                            text: "返回连接管理";
-                            font-size: 11px * Theme.text-scale;
-                            font-weight: 600;
-                            color: back-ta.has-hover ? Theme.accent : Theme.txt1;
-                        }
+                    Tooltip { text: @markdown("返回连接管理"); }
+                    Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: "undo";
+                        size: 14px;
+                        tint: back-ta.has-hover ? Theme.accent : Theme.txt3;
                     }
                 }
             }
@@ -3547,6 +3750,25 @@ export component WorkspacePage inherits Rectangle {
                             color: Theme.txt2;
                             horizontal-stretch: 1;
                         }
+                        if root.right-panel == 5 || root.right-panel == 6 : Rectangle {
+                            width: 20px;
+                            height: 20px;
+                            border-radius: 5px;
+                            background: refresh-ta.has-hover ? Theme.raised : transparent;
+                            refresh-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.refresh-host-targets(); }
+                            }
+                            Tooltip { text: @markdown("立即刷新发现结果"); }
+                            Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: "refresh";
+                                size: 11px;
+                                stroke-w: 1.3px;
+                                tint: refresh-ta.has-hover ? Theme.accent : Theme.txt3;
+                            }
+                        }
                         Rectangle {
                             width: 20px;
                             height: 20px;
@@ -4819,6 +5041,452 @@ export component WorkspacePage inherits Rectangle {
                                     wrap: word-wrap;
                                 }
                             }
+                        }
+                    }
+                }
+
+                // ── 容器管理（Proxmox / Docker / Podman）──────────────────
+                if root.right-panel == 5 : ScrollView {
+                    x: 10px;
+                    y: 38px;
+                    width: parent.width - 20px;
+                    height: parent.height - 46px;
+                    vertical-scrollbar-policy: as-needed;
+                    horizontal-scrollbar-policy: always-off;
+
+                    VerticalLayout {
+                        alignment: start;
+                        width: parent.width;
+                        padding-bottom: 10px;
+                        spacing: 8px;
+
+                        if !root.host-targets-ready : Rectangle {
+                            width: parent.width;
+                            height: cnotice.height + 18px;
+                            border-radius: 11px;
+                            border-width: 1px;
+                            border-color: Theme.warn.with-alpha(0.35);
+                            background: Theme.warn.with-alpha(0.06);
+                            cnotice := VerticalLayout {
+                                x: 10px;
+                                y: 9px;
+                                width: parent.width - 20px;
+                                height: cnotice.preferred-height;
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    width: parent.width;
+                                    spacing: 5px;
+                                    cross-axis-alignment: center;
+                                    Icon { name: "package"; size: 12px; tint: Theme.warn; }
+                                    Text { text: "自动发现当前不可用"; font-size: 11px * Theme.text-scale; font-weight: 600; color: Theme.txt1; horizontal-stretch: 1; }
+                                }
+                                Text {
+                                    text: "仅已连接的 SSH 会话支持自动发现容器与虚拟机。请先建立 SSH 连接；本地终端与 FTP/SMB/RDP/VNC 会话不支持。";
+                                    font-size: 10px * Theme.text-scale;
+                                    color: Theme.txt3;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        if root.host-targets-ready && root.host-targets-system != "" : Rectangle {
+                            width: parent.width;
+                            height: csys.height + 16px;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.line.with-alpha(0.7);
+                            background: Theme.panel.with-alpha(0.75);
+                            csys := VerticalLayout {
+                                x: 10px;
+                                y: 8px;
+                                width: parent.width - 20px;
+                                height: csys.preferred-height;
+                                spacing: 4px;
+                                HorizontalLayout {
+                                    width: parent.width;
+                                    spacing: 6px;
+                                    cross-axis-alignment: center;
+                                    Icon { name: "server"; size: 13px; tint: Theme.accent; }
+                                    Text {
+                                        text: root.host-targets-system;
+                                        font-size: 10.5px * Theme.text-scale;
+                                        color: Theme.txt1;
+                                        horizontal-stretch: 1;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                Text {
+                                    text: root.containers.length + " 个容器 / 虚拟机" + (root.host-targets-loading ? " · 正在刷新…" : "");
+                                    font-size: 9.5px * Theme.text-scale;
+                                    color: Theme.txt3;
+                                }
+                            }
+                        }
+
+                        if root.host-targets-ready && root.host-targets-error != "" : Rectangle {
+                            width: parent.width;
+                            height: cerr.height + 16px;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.danger.with-alpha(0.4);
+                            background: Theme.danger.with-alpha(0.07);
+                            cerr := VerticalLayout {
+                                x: 10px;
+                                y: 8px;
+                                width: parent.width - 20px;
+                                height: cerr.preferred-height;
+                                spacing: 4px;
+                                HorizontalLayout {
+                                    width: parent.width;
+                                    spacing: 5px;
+                                    cross-axis-alignment: center;
+                                    Icon { name: "alert-triangle"; size: 12px; tint: Theme.danger; }
+                                    Text { text: "发现失败"; font-size: 11px * Theme.text-scale; font-weight: 600; color: Theme.txt1; horizontal-stretch: 1; }
+                                }
+                                Text { text: root.host-targets-error; font-size: 10px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
+                            }
+                        }
+
+                        if root.host-targets-ready && root.host-targets-notes != "" : Text {
+                            text: root.host-targets-notes;
+                            font-size: 9.5px * Theme.text-scale;
+                            color: Theme.warn;
+                            wrap: word-wrap;
+                        }
+
+                        if root.host-targets-ready && root.host-targets-loading && root.containers.length == 0 : Rectangle {
+                            width: parent.width;
+                            height: 82px;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.line.with-alpha(0.7);
+                            background: Theme.panel.with-alpha(0.6);
+                            VerticalLayout {
+                                alignment: center;
+                                x: 12px;
+                                y: 8px;
+                                width: parent.width - 24px;
+                                height: parent.height - 16px;
+                                spacing: 4px;
+                                Icon { name: "package"; size: 20px; tint: Theme.txt3; }
+                                Text { text: "正在探测 Proxmox / Docker / Podman…"; font-size: 10.5px * Theme.text-scale; color: Theme.txt2; horizontal-alignment: center; }
+                                Text { text: "只读命令，不会修改目标主机"; font-size: 9.5px * Theme.text-scale; color: Theme.txt3; horizontal-alignment: center; }
+                            }
+                        }
+
+                        if root.host-targets-ready && !root.host-targets-loading && root.host-targets-error == "" && root.containers.length == 0 : Rectangle {
+                            width: parent.width;
+                            height: 84px;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.line.with-alpha(0.7);
+                            background: Theme.panel.with-alpha(0.55);
+                            VerticalLayout {
+                                alignment: center;
+                                x: 12px;
+                                y: 8px;
+                                width: parent.width - 24px;
+                                height: parent.height - 16px;
+                                spacing: 4px;
+                                Text { text: "未发现容器或虚拟机"; font-size: 11px * Theme.text-scale; font-weight: 600; color: Theme.txt1; horizontal-alignment: center; }
+                                Text {
+                                    text: "已自动探测 docker ps / podman ps，以及 Proxmox pct & qm。目标未安装对应工具或当前用户无权限时不会显示。";
+                                    font-size: 9.5px * Theme.text-scale;
+                                    color: Theme.txt3;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        for c[idx] in root.containers : Rectangle {
+                            width: parent.width;
+                            height: crow.height + 16px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: c.enterable
+                                ? (cta.has-hover ? Theme.accent.with-alpha(0.55) : Theme.line.with-alpha(0.7))
+                                : Theme.line.with-alpha(0.5);
+                            background: (c.enterable && cta.has-hover) ? Theme.accent.with-alpha(0.08) : Theme.panel.with-alpha(0.78);
+                            cta := TouchArea {
+                                mouse-cursor: c.enterable ? pointer : default;
+                                clicked => { if (c.enterable) { root.container-activated(idx); } }
+                            }
+                            Tooltip { text: @markdown("\{c.tip}"); }
+                            crow := VerticalLayout {
+                                x: 9px;
+                                y: 8px;
+                                width: parent.width - 18px;
+                                height: crow.preferred-height;
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    width: parent.width;
+                                    spacing: 5px;
+                                    cross-axis-alignment: center;
+                                    Rectangle {
+                                        height: 17px;
+                                        width: ckind.width + 10px;
+                                        border-radius: 5px;
+                                        background: root.container-kind-color(c.kind-code).with-alpha(0.16);
+                                        ckind := Text {
+                                            x: 5px;
+                                            y: (parent.height - self.height) / 2;
+                                            text: c.kind-label;
+                                            font-size: 8.5px * Theme.text-scale;
+                                            font-weight: 600;
+                                            color: root.container-kind-color(c.kind-code);
+                                        }
+                                    }
+                                    Text {
+                                        text: c.name;
+                                        font-size: 11px * Theme.text-scale;
+                                        font-weight: 600;
+                                        color: Theme.txt1;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    Rectangle {
+                                        height: 17px;
+                                        width: cstat.width + 10px;
+                                        border-radius: 5px;
+                                        background: c.running ? Theme.ok.with-alpha(0.16) : Theme.raised;
+                                        cstat := Text {
+                                            x: 5px;
+                                            y: (parent.height - self.height) / 2;
+                                            text: c.status;
+                                            font-size: 8.5px * Theme.text-scale;
+                                            font-weight: 600;
+                                            color: c.running ? Theme.ok : Theme.txt3;
+                                        }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    width: parent.width;
+                                    spacing: 6px;
+                                    cross-axis-alignment: center;
+                                    Text {
+                                        text: "#" + c.id;
+                                        font-family: "Consolas";
+                                        font-size: 9.5px * Theme.text-scale;
+                                        color: Theme.txt3;
+                                    }
+                                    Text {
+                                        text: c.about == "" ? "—" : c.about;
+                                        font-size: 9.5px * Theme.text-scale;
+                                        color: Theme.txt2;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    if c.enterable : Icon {
+                                        name: "chevron-right";
+                                        size: 12px;
+                                        tint: cta.has-hover ? Theme.accent : Theme.txt3;
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.host-targets-ready && root.containers.length > 0 : Text {
+                            text: "单击可进入的容器将在新标签页中连接并自动执行进入命令；探测过程为只读。";
+                            font-size: 9.5px * Theme.text-scale;
+                            color: Theme.txt3;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // ── 隐藏 Shell 会话管理（tmux / screen / herdr）───────────
+                if root.right-panel == 6 : ScrollView {
+                    x: 10px;
+                    y: 38px;
+                    width: parent.width - 20px;
+                    height: parent.height - 46px;
+                    vertical-scrollbar-policy: as-needed;
+                    horizontal-scrollbar-policy: always-off;
+
+                    VerticalLayout {
+                        alignment: start;
+                        width: parent.width;
+                        padding-bottom: 10px;
+                        spacing: 8px;
+
+                        if !root.host-targets-ready : Rectangle {
+                            width: parent.width;
+                            height: hnotice.height + 18px;
+                            border-radius: 11px;
+                            border-width: 1px;
+                            border-color: Theme.warn.with-alpha(0.35);
+                            background: Theme.warn.with-alpha(0.06);
+                            hnotice := VerticalLayout {
+                                x: 10px;
+                                y: 9px;
+                                width: parent.width - 20px;
+                                height: hnotice.preferred-height;
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    width: parent.width;
+                                    spacing: 5px;
+                                    cross-axis-alignment: center;
+                                    Icon { name: "grid"; size: 12px; tint: Theme.warn; }
+                                    Text { text: "自动发现当前不可用"; font-size: 11px * Theme.text-scale; font-weight: 600; color: Theme.txt1; horizontal-stretch: 1; }
+                                }
+                                Text {
+                                    text: "仅已连接的 SSH 会话支持自动发现隐藏 Shell（tmux / screen / herdr）会话。请先建立 SSH 连接。";
+                                    font-size: 10px * Theme.text-scale;
+                                    color: Theme.txt3;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        if root.host-targets-ready : Text {
+                            text: root.hidden-shells.length + " 个隐藏 Shell 会话" + (root.host-targets-loading ? " · 正在刷新…" : "");
+                            font-size: 10.5px * Theme.text-scale;
+                            color: Theme.txt2;
+                        }
+
+                        if root.host-targets-ready && root.host-targets-error != "" : Rectangle {
+                            width: parent.width;
+                            height: herr.height + 16px;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.danger.with-alpha(0.4);
+                            background: Theme.danger.with-alpha(0.07);
+                            herr := VerticalLayout {
+                                x: 10px;
+                                y: 8px;
+                                width: parent.width - 20px;
+                                height: herr.preferred-height;
+                                spacing: 4px;
+                                HorizontalLayout {
+                                    width: parent.width;
+                                    spacing: 5px;
+                                    cross-axis-alignment: center;
+                                    Icon { name: "alert-triangle"; size: 12px; tint: Theme.danger; }
+                                    Text { text: "发现失败"; font-size: 11px * Theme.text-scale; font-weight: 600; color: Theme.txt1; horizontal-stretch: 1; }
+                                }
+                                Text { text: root.host-targets-error; font-size: 10px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
+                            }
+                        }
+
+                        if root.host-targets-ready && root.host-targets-notes != "" : Text {
+                            text: root.host-targets-notes;
+                            font-size: 9.5px * Theme.text-scale;
+                            color: Theme.warn;
+                            wrap: word-wrap;
+                        }
+
+                        if root.host-targets-ready && root.host-targets-loading && root.hidden-shells.length == 0 : Rectangle {
+                            width: parent.width;
+                            height: 76px;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.line.with-alpha(0.7);
+                            background: Theme.panel.with-alpha(0.6);
+                            VerticalLayout {
+                                alignment: center;
+                                x: 12px;
+                                y: 8px;
+                                width: parent.width - 24px;
+                                height: parent.height - 16px;
+                                spacing: 4px;
+                                Icon { name: "grid"; size: 20px; tint: Theme.txt3; }
+                                Text { text: "正在探测 tmux / screen / herdr 会话…"; font-size: 10.5px * Theme.text-scale; color: Theme.txt2; horizontal-alignment: center; }
+                            }
+                        }
+
+                        if root.host-targets-ready && !root.host-targets-loading && root.host-targets-error == "" && root.hidden-shells.length == 0 : Rectangle {
+                            width: parent.width;
+                            height: 84px;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.line.with-alpha(0.7);
+                            background: Theme.panel.with-alpha(0.55);
+                            VerticalLayout {
+                                alignment: center;
+                                x: 12px;
+                                y: 8px;
+                                width: parent.width - 24px;
+                                height: parent.height - 16px;
+                                spacing: 4px;
+                                Text { text: "未发现隐藏 Shell 会话"; font-size: 11px * Theme.text-scale; font-weight: 600; color: Theme.txt1; horizontal-alignment: center; }
+                                Text {
+                                    text: "已自动探测当前用户的 tmux、screen 与 herdr（~/.local/bin）会话。没有运行中的复用器时会话列表为空。";
+                                    font-size: 9.5px * Theme.text-scale;
+                                    color: Theme.txt3;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        for sh[idx] in root.hidden-shells : Rectangle {
+                            width: parent.width;
+                            height: hrow.height + 16px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: sh.attachable
+                                ? (hta.has-hover ? Theme.accent.with-alpha(0.55) : Theme.line.with-alpha(0.7))
+                                : Theme.line.with-alpha(0.5);
+                            background: (sh.attachable && hta.has-hover) ? Theme.accent.with-alpha(0.08) : Theme.panel.with-alpha(0.78);
+                            hta := TouchArea {
+                                mouse-cursor: sh.attachable ? pointer : default;
+                                clicked => { if (sh.attachable) { root.hidden-shell-activated(idx); } }
+                            }
+                            Tooltip { text: @markdown("\{sh.tip}"); }
+                            hrow := VerticalLayout {
+                                x: 9px;
+                                y: 8px;
+                                width: parent.width - 18px;
+                                height: hrow.preferred-height;
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    width: parent.width;
+                                    spacing: 6px;
+                                    cross-axis-alignment: center;
+                                    Rectangle {
+                                        height: 17px;
+                                        width: hmux.width + 10px;
+                                        border-radius: 5px;
+                                        background: root.mux-color(sh.mux-code).with-alpha(0.16);
+                                        hmux := Text {
+                                            x: 5px;
+                                            y: (parent.height - self.height) / 2;
+                                            text: sh.mux-label;
+                                            font-family: "Consolas";
+                                            font-size: 8.5px * Theme.text-scale;
+                                            font-weight: 600;
+                                            color: root.mux-color(sh.mux-code);
+                                        }
+                                    }
+                                    Text {
+                                        text: sh.name;
+                                        font-size: 11px * Theme.text-scale;
+                                        font-weight: 600;
+                                        color: Theme.txt1;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    Icon {
+                                        name: "chevron-right";
+                                        size: 12px;
+                                        tint: hta.has-hover ? Theme.accent : Theme.txt3;
+                                    }
+                                }
+                                Text {
+                                    text: "#" + sh.id + " · " + sh.detail;
+                                    font-size: 9.5px * Theme.text-scale;
+                                    color: Theme.txt2;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        if root.host-targets-ready && root.hidden-shells.length > 0 : Text {
+                            text: "单击会话将在新标签页中附加；在其中分离（如 tmux detach / Ctrl+A D）不会终止服务器上的会话。";
+                            font-size: 9.5px * Theme.text-scale;
+                            color: Theme.txt3;
+                            wrap: word-wrap;
                         }
                     }
                 }

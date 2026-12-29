@@ -321,9 +321,11 @@ stdio 传输**没有 token，也不校验 token**：能启动该进程的本机�
 也可用环境变量 `JSH_MCP_ALLOW=write,dangerous`（与命令行合并）。
 授权决定在启动时打印到 stderr，并写入 MCP 审计文件。
 
-**本机文件路径策略**：默认只允许访问本地工作根目录内的路径——根目录取
-`JSH_MCP_LOCAL_ROOT`，未设置时为 MCP 进程的当前目录（也就是本地 shell 会话的起始目录）。
-访问根目录之外的任意本机路径必须显式加 `--mcp-allow local-fs`。无论授权级别如何，
+**本机文件路径策略**：默认只允许访问“调用 MCP 的目录”内的路径——优先使用
+MCP 客户端通过 `roots/list` 声明的 workspace 根目录；客户端未声明时回退到
+启动服务端时捕获的调用方当前目录（不是程序 exe 所在目录或后续 cwd）；也可用
+`JSH_MCP_LOCAL_ROOT` 显式指定。
+访问默认授权目录之外的任意本机路径必须显式加 `--mcp-allow local-fs`。无论授权级别如何，
 文件工具都不能读取 JokerShell 自身的 `data/`（数据库、`vault.key`、MCP 审计）和
 全局审计日志目录；这些路径会返回明确拒绝错误。
 

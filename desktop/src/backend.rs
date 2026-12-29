@@ -40,7 +40,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::model::{AuthMethod, Connection, OsKind, Protocol};
 use crate::presets::{
     clamp_scrollback, clamp_term_font_size, clamp_term_line_height, clamp_ui_font, clamp_ui_scale,
-    get_background, Settings, ACCENTS, BACKGROUNDS, TERM_THEMES,
+    clamp_window_opacity, get_background, Settings, ACCENTS, BACKGROUNDS, TERM_THEMES,
 };
 
 pub const PREFS_FILE_NAME: &str = "native-preferences.json";
@@ -416,6 +416,12 @@ pub enum UiEvent {
         session_id: String,
         state: String,
         detail: String,
+    },
+    /// Result of auto-discovering containers / hidden shell sessions on an SSH host.
+    HostTargets {
+        token: u64,
+        session_id: String,
+        result: Result<jsh_app_service::HostTargets, String>,
     },
     /// Per-session authentication report published by the service runtime.
     AuthReport {
@@ -824,6 +830,33 @@ impl Backend {
         self.handle.spawn(async move {
             let result = service.connect(&profile_id).await;
             push_ui_event(&events, UiEvent::ConnectDone { token, result });
+        });
+    }
+
+    /// Connect to an SSH profile and run a startup command (enter container / attach mux session).
+    pub fn spawn_connect_command(&self, token: u64, profile_id: String, command: String) {
+        let service = self.service.clone();
+        let events = self.events.clone();
+        self.handle.spawn(async move {
+            let result = service.connect_with_command(&profile_id, &command).await;
+            push_ui_event(&events, UiEvent::ConnectDone { token, result });
+        });
+    }
+
+    /// Auto-discover containers / hidden shell sessions on the given SSH session.
+    pub fn spawn_discover_host_targets(&self, token: u64, session_id: String) {
+        let service = self.service.clone();
+        let events = self.events.clone();
+        self.handle.spawn(async move {
+            let result = service.discover_host_targets(&session_id).await;
+            push_ui_event(
+                &events,
+                UiEvent::HostTargets {
+                    token,
+                    session_id,
+                    result,
+                },
+            );
         });
     }
 
@@ -3826,6 +3859,7 @@ pub fn settings_from_app(a: &AppSettings) -> Settings {
         ui_scale: clamp_ui_scale(a.ui_scale),
         ui_font: clamp_ui_font(a.ui_font_size),
         compact: a.ui_density == "compact",
+        window_opacity: clamp_window_opacity(a.window_opacity),
         term_font_size: clamp_term_font_size(a.terminal.font_size),
         term_line_height: clamp_term_line_height(line_height),
         term_cursor: cursor,
@@ -3848,6 +3882,7 @@ pub fn apply_settings_to_app(base: &AppSettings, s: &Settings) -> AppSettings {
     } else {
         "comfortable".to_string()
     };
+    out.window_opacity = clamp_window_opacity(s.window_opacity);
     out.terminal.font_size = clamp_term_font_size(s.term_font_size);
     out.terminal.scrollback = clamp_scrollback(s.term_scrollback);
     out.terminal.theme = s.term_theme.clone();

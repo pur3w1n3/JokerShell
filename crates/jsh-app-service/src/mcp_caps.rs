@@ -80,8 +80,10 @@ fn validate_param(value: &str, label: &str) -> Result<(), String> {
 // 用户当前的工作目录。策略分三层（从硬到软）：
 // 1. 本应用自身数据目录（数据库、vault.key、MCP 审计）与全局审计日志目录：
 //    任何授权级别都拒绝；
-// 2. 默认只允许本地工作根目录内的路径（JSH_MCP_LOCAL_ROOT，未设置时为进程
-//    当前目录，也就是本地 shell 会话的起始目录）；
+// 2. 默认只允许「调用 MCP 的目录」内的路径：
+//    - MCP 客户端通过 `roots/list` 声明的 workspace 根目录（优先）；
+//    - 未声明时回退到服务端启动/构造时捕获的调用方 cwd（而不是后续进程 cwd）；
+//    - `JSH_MCP_LOCAL_ROOT` 可显式覆盖；
 // 3. `--mcp-allow local-fs` 显式授权后才放开第 2 层，第 1 层仍生效。
 //
 // 说明：基于规范化后的绝对路径做前缀比较（Windows 不区分大小写），可解析
@@ -150,12 +152,34 @@ fn remove_local_path_safe(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 本地工作根目录：`JSH_MCP_LOCAL_ROOT` 或进程当前目录。
-fn local_work_root() -> PathBuf {
-    std::env::var_os("JSH_MCP_LOCAL_ROOT")
+/// 本地默认授权目录（可多个）：
+/// 1. `JSH_MCP_LOCAL_ROOT` 显式指定；
+/// 2. MCP 客户端 `roots/list` 声明的调用方 workspace 目录；
+/// 3. 调用方 cwd 快照（服务端启动/构造时捕获的调用目录）。
+fn local_work_roots(ctx: &CallContext) -> Vec<PathBuf> {
+    if let Some(explicit) = std::env::var_os("JSH_MCP_LOCAL_ROOT")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    {
+        return vec![explicit];
+    }
+    let roots: Vec<PathBuf> = ctx
+        .local_roots
+        .iter()
+        .filter(|p| !p.as_os_str().is_empty())
+        .cloned()
+        .collect();
+    if !roots.is_empty() {
+        return roots;
+    }
+    if let Some(cwd) = ctx
+        .caller_cwd
+        .as_ref()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return vec![cwd.clone()];
+    }
+    vec![std::env::current_dir().unwrap_or_default()]
 }
 
 /// 判断目录是否为 JokerShell 应用数据目录（防止安装版与便携版并存时漏拦工作目录下的 `data/`）。
@@ -165,9 +189,8 @@ fn is_jokershell_data_dir(dir: &Path) -> bool {
         .any(|marker| dir.join(marker).exists())
 }
 
-/// 校验一次本机文件访问（读/写/列目录/传输源目标）。
-fn check_local_path(state: &AppState, ctx: &CallContext, path: &str) -> Result<(), String> {
-    let root = local_work_root();
+/// 收集需要保护的 JokerShell 数据/日志目录（任何授权级别都拒绝）。
+fn local_protected_paths(state: &AppState, roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut protected = vec![state.data_dir.clone(), state.audit.dir().to_path_buf()];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
@@ -175,50 +198,90 @@ fn check_local_path(state: &AppState, ctx: &CallContext, path: &str) -> Result<(
             protected.push(exe_dir.join("logs"));
         }
     }
-    let cwd_data = root.join("data");
-    if is_jokershell_data_dir(&cwd_data) {
-        protected.push(cwd_data);
+    for root in roots {
+        let root_data = root.join("data");
+        if is_jokershell_data_dir(&root_data) {
+            protected.push(root_data);
+        }
     }
+    protected
+}
+
+/// 第一个调用根目录（相对路径基准），已规范化。
+fn primary_local_root(roots: &[PathBuf]) -> PathBuf {
+    let fallback = std::env::current_dir().unwrap_or_default();
+    roots
+        .first()
+        .map(|r| policy_absolute_with_base(r, &fallback))
+        .unwrap_or(fallback)
+}
+
+/// 校验一次本机文件访问（读/写/列目录/传输源目标），返回用于实际文件操作的路径
+/// （相对路径基于调用根目录解析，避免落到程序启动目录）。
+fn check_local_path(state: &AppState, ctx: &CallContext, path: &str) -> Result<PathBuf, String> {
+    let roots = local_work_roots(ctx);
+    let protected = local_protected_paths(state, &roots);
     check_local_path_policy(
         Path::new(path),
         &protected,
-        &root,
+        &roots,
         ctx.local_fs_unrestricted,
-    )
+    )?;
+    let p = Path::new(path);
+    if p.is_absolute() {
+        Ok(p.to_path_buf())
+    } else {
+        Ok(primary_local_root(&roots).join(p))
+    }
 }
 
 /// 纯策略函数（可单测）：`path` 是否允许访问。
 fn check_local_path_policy(
     path: &Path,
     protected: &[PathBuf],
-    root: &Path,
+    roots: &[PathBuf],
     unrestricted: bool,
 ) -> Result<(), String> {
-    let abs = policy_absolute(path);
+    let fallback = std::env::current_dir().unwrap_or_default();
+    let normalized_roots: Vec<PathBuf> = roots
+        .iter()
+        .map(|r| policy_absolute_with_base(r, &fallback))
+        .collect();
+    let base = normalized_roots.first().cloned().unwrap_or(fallback);
+    let abs = policy_absolute_with_base(path, &base);
     for dir in protected {
-        if path_within(&abs, &policy_absolute(dir)) {
+        if path_within(&abs, &policy_absolute_with_base(dir, &base)) {
             return Err(format!(
                 "拒绝访问 JokerShell 自身数据/日志路径: {}（任何 MCP 授权级别都不可通过文件工具读取）",
                 path.display()
             ));
         }
     }
-    if !unrestricted && !path_within(&abs, &policy_absolute(root)) {
+    if !unrestricted && !normalized_roots.iter().any(|r| path_within(&abs, r)) {
+        let roots_text = if normalized_roots.is_empty() {
+            "（未确定调用目录）".to_string()
+        } else {
+            normalized_roots
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect::<Vec<_>>()
+                .join("；")
+        };
         return Err(format!(
-            "路径 {} 不在本地工作根目录 {} 内：默认只读仅限该目录。需要访问任意本机路径时，启动 --mcp-server 加 `--mcp-allow local-fs`（应用自身数据仍不可读），或用 JSH_MCP_LOCAL_ROOT 指定根目录。",
+            "路径 {} 不在默认授权目录内：当前默认仅允许 MCP 调用目录 {}。需要访问其它本机路径时，启动 --mcp-server 加 `--mcp-allow local-fs`（应用自身数据仍不可读），或用 JSH_MCP_LOCAL_ROOT 指定目录。",
             path.display(),
-            root.display()
+            roots_text
         ));
     }
     Ok(())
 }
 
 /// 规范化成绝对路径：已存在则 canonicalize；不存在则规范化最近已存在祖先再拼回。
-fn policy_absolute(path: &Path) -> PathBuf {
+fn policy_absolute_with_base(path: &Path, base: &Path) -> PathBuf {
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().unwrap_or_default().join(path)
+        base.join(path)
     };
     if let Ok(p) = path.canonicalize() {
         return p;
@@ -1231,10 +1294,11 @@ async fn list_directory(
     validate_param(&path, "path")?;
     match file_target(state, args, ctx)? {
         FileTarget::Local => {
-            check_local_path(state, ctx, &path)?;
-            let entries = commands::read_local_dir(path.clone())
+            let local_path = check_local_path(state, ctx, &path)?;
+            let local_str = local_path.to_string_lossy().to_string();
+            let entries = commands::read_local_dir(local_str.clone())
                 .map_err(|e| format!("读取本地目录失败: {e}"))?;
-            Ok(json!({ "path": path, "source": "local", "entries": entries }))
+            Ok(json!({ "path": local_str, "source": "local", "entries": entries }))
         }
         FileTarget::Session(sid) => {
             if state.smb_sessions.contains_key(&sid) {
@@ -1285,10 +1349,12 @@ async fn stat_path(state: &AppState, args: &Value, ctx: &CallContext) -> Result<
     match file_target(state, args, ctx)? {
         FileTarget::Local => {
             commands::validate_local_path(&path)?;
-            check_local_path(state, ctx, &path)?;
-            let meta = std::fs::metadata(&path).map_err(|e| format!("读取文件信息失败: {e}"))?;
+            let local_path = check_local_path(state, ctx, &path)?;
+            let local_str = local_path.to_string_lossy().to_string();
+            let meta = std::fs::metadata(&local_path)
+                .map_err(|e| format!("读取文件信息失败: {e}"))?;
             Ok(json!({
-                "path": path, "source": "local",
+                "path": local_str, "source": "local",
                 "isDir": meta.is_dir(), "size": meta.len(),
                 "modified": meta.modified().ok().map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()),
             }))
@@ -1347,10 +1413,12 @@ async fn read_file(state: &AppState, args: &Value, ctx: &CallContext) -> Result<
     match file_target(state, args, ctx)? {
         FileTarget::Local => {
             commands::validate_local_path(&path)?;
-            check_local_path(state, ctx, &path)?;
-            let meta = std::fs::metadata(&path).map_err(|e| format!("读取文件信息失败: {e}"))?;
+            let local_path = check_local_path(state, ctx, &path)?;
+            let local_str = local_path.to_string_lossy().to_string();
+            let meta = std::fs::metadata(&local_path)
+                .map_err(|e| format!("读取文件信息失败: {e}"))?;
             if meta.is_dir() {
-                return Err(format!("{path} 是目录；请用 list_directory"));
+                return Err(format!("{local_str} 是目录；请用 list_directory"));
             }
             if meta.len() > max {
                 return Err(format!(
@@ -1358,10 +1426,10 @@ async fn read_file(state: &AppState, args: &Value, ctx: &CallContext) -> Result<
                     meta.len()
                 ));
             }
-            let bytes = std::fs::read(&path).map_err(|e| format!("读取文件失败: {e}"))?;
+            let bytes = std::fs::read(&local_path).map_err(|e| format!("读取文件失败: {e}"))?;
             let content = String::from_utf8(bytes)
                 .map_err(|_| "文件不是 UTF-8 文本（二进制文件不支持读取）".to_string())?;
-            Ok(json!({ "path": path, "source": "local", "size": meta.len(), "content": content }))
+            Ok(json!({ "path": local_str, "source": "local", "size": meta.len(), "content": content }))
         }
         FileTarget::Session(sid) => {
             if let Some(session) = ftp_handle(state, sid) {
@@ -1445,9 +1513,11 @@ async fn write_file(state: &AppState, args: &Value, ctx: &CallContext) -> Result
     match file_target(state, args, ctx)? {
         FileTarget::Local => {
             commands::validate_local_path(&path)?;
-            check_local_path(state, ctx, &path)?;
-            std::fs::write(&path, content.as_bytes()).map_err(|e| format!("保存失败: {e}"))?;
-            Ok(json!({ "path": path, "source": "local", "bytes": content.len() }))
+            let local_path = check_local_path(state, ctx, &path)?;
+            let local_str = local_path.to_string_lossy().to_string();
+            std::fs::write(&local_path, content.as_bytes())
+                .map_err(|e| format!("保存失败: {e}"))?;
+            Ok(json!({ "path": local_str, "source": "local", "bytes": content.len() }))
         }
         FileTarget::Session(sid) => {
             if let Some(session) = ftp_handle(state, sid) {
@@ -1476,9 +1546,10 @@ async fn make_directory(
     match file_target(state, args, ctx)? {
         FileTarget::Local => {
             commands::validate_local_path(&path)?;
-            check_local_path(state, ctx, &path)?;
-            std::fs::create_dir(&path).map_err(|e| format!("新建目录失败: {e}"))?;
-            Ok(json!({ "path": path, "source": "local", "created": true }))
+            let local_path = check_local_path(state, ctx, &path)?;
+            let local_str = local_path.to_string_lossy().to_string();
+            std::fs::create_dir(&local_path).map_err(|e| format!("新建目录失败: {e}"))?;
+            Ok(json!({ "path": local_str, "source": "local", "created": true }))
         }
         FileTarget::Session(sid) => {
             if state.smb_sessions.contains_key(&sid) {
@@ -1503,10 +1574,14 @@ async fn rename_path(state: &AppState, args: &Value, ctx: &CallContext) -> Resul
         FileTarget::Local => {
             commands::validate_local_path(&from)?;
             commands::validate_local_path(&to)?;
-            check_local_path(state, ctx, &from)?;
-            check_local_path(state, ctx, &to)?;
-            std::fs::rename(&from, &to).map_err(|e| format!("重命名失败: {e}"))?;
-            Ok(json!({ "from": from, "to": to, "source": "local" }))
+            let from_path = check_local_path(state, ctx, &from)?;
+            let to_path = check_local_path(state, ctx, &to)?;
+            std::fs::rename(&from_path, &to_path).map_err(|e| format!("重命名失败: {e}"))?;
+            Ok(json!({
+                "from": from_path.to_string_lossy(),
+                "to": to_path.to_string_lossy(),
+                "source": "local"
+            }))
         }
         FileTarget::Session(sid) => {
             if state.smb_sessions.contains_key(&sid) {
@@ -1529,9 +1604,13 @@ async fn delete_path(state: &AppState, args: &Value, ctx: &CallContext) -> Resul
     match file_target(state, args, ctx)? {
         FileTarget::Local => {
             commands::validate_local_path(&path)?;
-            check_local_path(state, ctx, &path)?;
-            remove_local_path_safe(Path::new(&path))?;
-            Ok(json!({ "path": path, "source": "local", "deleted": true }))
+            let local_path = check_local_path(state, ctx, &path)?;
+            remove_local_path_safe(&local_path)?;
+            Ok(json!({
+                "path": local_path.to_string_lossy(),
+                "source": "local",
+                "deleted": true
+            }))
         }
         FileTarget::Session(sid) => {
             if state.smb_sessions.contains_key(&sid) {
@@ -1560,10 +1639,11 @@ async fn upload_file(state: &AppState, args: &Value, ctx: &CallContext) -> Resul
     let raw_sid = arg_str(args, "sid")?;
     let sid = parse_sid(&raw_sid)?;
     let local = arg_str(args, "localPath")?;
-    check_local_path(state, ctx, &local)?;
+    let local_path = check_local_path(state, ctx, &local)?;
+    let local = local_path.to_string_lossy().to_string();
     let remote_dir = arg_str(args, "remoteDir")?;
     validate_param(&remote_dir, "remoteDir")?;
-    let name = std::path::Path::new(&local)
+    let name = local_path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("无效的本地文件路径")?
@@ -1639,7 +1719,8 @@ async fn download_file(state: &AppState, args: &Value, ctx: &CallContext) -> Res
     let remote = arg_str(args, "remotePath")?;
     validate_param(&remote, "remotePath")?;
     let local = arg_str(args, "localPath")?;
-    check_local_path(state, ctx, &local)?;
+    let local_path = check_local_path(state, ctx, &local)?;
+    let local = local_path.to_string_lossy().to_string();
     // FTP 会话：流式写盘（同名文件按长度续传，服务器拒绝 REST 时回退全量）。
     if let Some(session) = ftp_handle(state, sid) {
         let mut s = session.lock().await;
@@ -1700,7 +1781,9 @@ async fn upload_compressed(
 ) -> Result<Value, String> {
     let sid = arg_str(args, "sid")?;
     let local = arg_str(args, "localPath")?;
-    check_local_path(state, ctx, &local)?;
+    let local = check_local_path(state, ctx, &local)?
+        .to_string_lossy()
+        .to_string();
     let remote_dir = arg_str(args, "remoteDir")?;
     let detail = commands::upload_compressed_impl(state, &sid, &local, &remote_dir).await?;
     Ok(json!({ "sid": sid, "state": "completed", "detail": detail }))
@@ -1714,7 +1797,9 @@ async fn download_compressed(
     let sid = arg_str(args, "sid")?;
     let remote = arg_str(args, "remotePath")?;
     let local_dir = arg_str(args, "localDir")?;
-    check_local_path(state, ctx, &local_dir)?;
+    let local_dir = check_local_path(state, ctx, &local_dir)?
+        .to_string_lossy()
+        .to_string();
     let detail = commands::download_compressed_impl(state, &sid, &remote, &local_dir).await?;
     Ok(json!({ "sid": sid, "state": "completed", "detail": detail }))
 }
@@ -2027,21 +2112,30 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&root).unwrap();
         let protected = vec![data.clone()];
+        let roots = vec![root.clone()];
 
         // 根目录内：默认允许。
-        assert!(check_local_path_policy(&root.join("a.txt"), &protected, &root, false).is_ok());
+        assert!(check_local_path_policy(&root.join("a.txt"), &protected, &roots, false).is_ok());
         // 根目录外：默认拒绝；显式 local-fs 授权后允许。
         let outside = base.join("outside.txt");
-        assert!(check_local_path_policy(&outside, &protected, &root, false).is_err());
-        assert!(check_local_path_policy(&outside, &protected, &root, true).is_ok());
+        assert!(check_local_path_policy(&outside, &protected, &roots, false).is_err());
+        assert!(check_local_path_policy(&outside, &protected, &roots, true).is_ok());
         // 本应用数据目录：任何授权级别都拒绝（含大小写变体）。
-        assert!(check_local_path_policy(&data.join("vault.key"), &protected, &root, true).is_err());
-        assert!(check_local_path_policy(&data, &protected, &root, true).is_err());
-        assert!(check_local_path_policy(&data.join("VAULT.KEY"), &protected, &root, true).is_err());
+        assert!(check_local_path_policy(&data.join("vault.key"), &protected, &roots, true).is_err());
+        assert!(check_local_path_policy(&data, &protected, &roots, true).is_err());
+        assert!(check_local_path_policy(&data.join("VAULT.KEY"), &protected, &roots, true).is_err());
         // 前缀相似的兄弟路径不算受保护目录。
         assert!(
-            check_local_path_policy(&base.join("database.txt"), &protected, &root, true).is_ok()
+            check_local_path_policy(&base.join("database.txt"), &protected, &roots, true).is_ok()
         );
+        // 多个调用根目录（MCP roots）：任一目录内的路径都允许。
+        let root2 = base.join("work2");
+        std::fs::create_dir_all(&root2).unwrap();
+        let multi = vec![root.clone(), root2.clone()];
+        assert!(check_local_path_policy(&root2.join("b.txt"), &protected, &multi, false).is_ok());
+        assert!(check_local_path_policy(&outside, &protected, &multi, false).is_err());
+        // 相对路径按第一个调用目录解析并放行。
+        assert!(check_local_path_policy(Path::new("a.txt"), &protected, &roots, false).is_ok());
         // 文件系统根作为工作根时不能把所有路径都拒掉。
         assert!(path_within(Path::new("/tmp/x"), Path::new("/")));
         std::fs::remove_dir_all(&base).ok();

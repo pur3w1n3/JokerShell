@@ -678,6 +678,8 @@ pub(crate) fn open_command_palette(ui: &AppWindow, st: &mut Inner) {
         || st.prompt_open
         || st.confirm_open
         || st.file_editor_open
+        || st.picker_open
+        || st.shortcuts_help_open
     {
         return;
     }
@@ -752,6 +754,194 @@ pub(crate) fn set_command_selection(ui: &AppWindow, st: &mut Inner, index: i32) 
     st.command_selected = idx;
     ui.set_command_selected(index);
     update_command_scroll(ui, st);
+}
+
+// ── Connection picker ("+" button) ─────────────────────────────────────────
+
+fn filter_picker_connections(query: &str, connections: &[crate::model::Connection]) -> Vec<i32> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    connections
+        .iter()
+        .filter(|c| {
+            if tokens.is_empty() {
+                return true;
+            }
+            let fav_tag = if c.fav { "收藏 fav favorite" } else { "" };
+            let hay = format!(
+                "{} {} {} {} {} {} {} {} {}",
+                c.name,
+                c.protocol.as_str(),
+                c.protocol.label(),
+                c.address(),
+                c.login(),
+                c.auth_label(),
+                c.group_name(),
+                c.os.as_str(),
+                fav_tag
+            )
+            .to_lowercase();
+            tokens.iter().all(|t| hay.contains(t))
+        })
+        .map(|c| c.id)
+        .collect()
+}
+
+fn build_picker_items(st: &Inner) -> Vec<PickerRow> {
+    let mut out = Vec::with_capacity(st.picker_filtered.len());
+    for id in &st.picker_filtered {
+        let Some(c) = st.model.find(*id) else {
+            continue;
+        };
+        out.push(PickerRow {
+            index: out.len() as i32,
+            id: c.id,
+            name: c.name.clone().into(),
+            protocol: c.protocol.as_str().into(),
+            address: c.address().into(),
+            login: c.login().into(),
+            auth: c.auth_label().into(),
+            group: c.group_name().into(),
+            os: c.os.as_str().into(),
+            fav: c.fav,
+        });
+    }
+    out
+}
+
+fn refresh_picker_filter(st: &mut Inner) {
+    st.picker_filtered = filter_picker_connections(&st.picker_query, &st.model.connections);
+    if st.picker_filtered.is_empty() {
+        st.picker_selected = 0;
+    } else if st.picker_selected >= st.picker_filtered.len() {
+        st.picker_selected = st.picker_filtered.len() - 1;
+    }
+}
+
+fn update_picker_scroll(ui: &AppWindow, st: &mut Inner) {
+    const VIEW_H: f32 = 400.0;
+    let top = 6.0 + st.picker_selected as f32 * 59.0;
+    let cur = st.picker_scroll;
+    let mut next = cur;
+    if top < cur {
+        next = top;
+    } else if top + 56.0 > cur + VIEW_H {
+        next = top + 56.0 - VIEW_H;
+    }
+    st.picker_scroll = next.max(0.0);
+    ui.set_picker_scroll_y(st.picker_scroll);
+}
+
+fn push_connection_picker(ui: &AppWindow, st: &mut Inner) {
+    ui.set_picker_open(st.picker_open);
+    ui.set_picker_query(st.picker_query.clone().into());
+    ui.set_picker_selected(st.picker_selected as i32);
+    ui.set_picker_items(model(build_picker_items(st)));
+    ui.set_picker_focus_request(st.picker_focus_seq);
+    update_picker_scroll(ui, st);
+}
+
+pub(crate) fn open_connection_picker(ui: &AppWindow, st: &mut Inner) {
+    if st.picker_open {
+        return;
+    }
+    if st.command_open
+        || st.settings_open
+        || st.editor_open
+        || st.prompt_open
+        || st.confirm_open
+        || st.file_editor_open
+        || st.shortcuts_help_open
+        || st.vault_mode_is_uninitialized()
+    {
+        return;
+    }
+    close_ctx_menu(ui, st);
+    st.picker_open = true;
+    st.picker_query.clear();
+    st.picker_selected = 0;
+    st.picker_scroll = 0.0;
+    refresh_picker_filter(st);
+    st.picker_focus_seq = st.picker_focus_seq.wrapping_add(1);
+    st.right_panel_input_focused = false;
+    terminal::clear_focus(st);
+    push_connection_picker(ui, st);
+    terminal::tick(ui, st);
+}
+
+pub(crate) fn close_connection_picker(ui: &AppWindow, st: &mut Inner, restore_focus: bool) {
+    if !st.picker_open {
+        return;
+    }
+    st.picker_open = false;
+    st.picker_query.clear();
+    st.picker_filtered.clear();
+    st.picker_selected = 0;
+    st.picker_scroll = 0.0;
+    ui.set_picker_open(false);
+    ui.set_picker_query("".into());
+    ui.set_picker_items(model(Vec::new()));
+    ui.set_picker_selected(0);
+    ui.set_picker_scroll_y(0.0);
+    if restore_focus {
+        restore_focus_if_workspace(st);
+    }
+    terminal::tick(ui, st);
+}
+
+fn connection_picker_query_changed(ui: &AppWindow, st: &mut Inner, text: String) {
+    if !st.picker_open {
+        return;
+    }
+    st.picker_query = text;
+    st.picker_selected = 0;
+    st.picker_scroll = 0.0;
+    refresh_picker_filter(st);
+    ui.set_picker_query(st.picker_query.clone().into());
+    ui.set_picker_selected(0);
+    ui.set_picker_items(model(build_picker_items(st)));
+    update_picker_scroll(ui, st);
+}
+
+fn move_picker_selection(ui: &AppWindow, st: &mut Inner, delta: i32) {
+    if !st.picker_open || st.picker_filtered.is_empty() {
+        return;
+    }
+    let len = st.picker_filtered.len() as i32;
+    let cur = st.picker_selected as i32;
+    let next = (cur + delta).rem_euclid(len);
+    st.picker_selected = next as usize;
+    ui.set_picker_selected(next);
+    update_picker_scroll(ui, st);
+}
+
+fn set_picker_selection(ui: &AppWindow, st: &mut Inner, index: i32) {
+    if !st.picker_open || index < 0 {
+        return;
+    }
+    let idx = index as usize;
+    if idx >= st.picker_filtered.len() || st.picker_selected == idx {
+        return;
+    }
+    st.picker_selected = idx;
+    ui.set_picker_selected(index);
+    update_picker_scroll(ui, st);
+}
+
+fn connect_picker_at(ui: &AppWindow, st: &mut Inner, index: i32) {
+    if !st.picker_open || index < 0 {
+        return;
+    }
+    let Some(&profile_id) = st.picker_filtered.get(index as usize) else {
+        return;
+    };
+    close_connection_picker(ui, st, false);
+    if !open_profile_session(ui, st, profile_id) {
+        notify(ui, &st.toast_gen, "无法打开所选连接，请确认该连接仍然存在");
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

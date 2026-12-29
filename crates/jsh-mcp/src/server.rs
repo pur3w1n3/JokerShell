@@ -15,7 +15,8 @@
 //! 工具目录见 [`tool_catalog`]；完整能力矩阵见 docs/CAPABILITY-MATRIX.md。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -94,6 +95,10 @@ pub struct CallContext {
     pub allowed_tags: Vec<String>,
     /// 允许访问的连接 IP / 主机 / 别名（`--mcp-allow host:<IP或别名>`）；与 `allowed_tags` 取并集，全空表示不限制。
     pub allowed_hosts: Vec<String>,
+    /// MCP 客户端通过 `roots/list` 声明的调用目录（默认本机文件授权根目录）。
+    pub local_roots: Vec<PathBuf>,
+    /// 启动/构造服务端时的调用目录（`current_dir` 快照；无客户端 roots 时的兜底）。
+    pub caller_cwd: Option<PathBuf>,
 }
 
 /// 工具后端：把 MCP 工具调用转成实际命令（由 app 侧接入 EventBus/runtime/store）。
@@ -293,7 +298,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "read_file",
-            description: "读取文本文件（默认上限 256 KB，最大 1 MB）。二进制文件返回明确错误。本机路径默认仅限工作根目录（JSH_MCP_LOCAL_ROOT 或进程当前目录），--mcp-allow local-fs 可放开；JokerShell 自身 data/ 与日志始终拒绝。",
+            description: "读取文本文件（默认上限 256 KB，最大 1 MB）。二进制文件返回明确错误。本机路径默认仅限调用 MCP 的目录（客户端 roots/list 声明的 workspace 根目录；未声明时回退到调用方 cwd；JSH_MCP_LOCAL_ROOT 可显式覆盖），--mcp-allow local-fs 可放开；JokerShell 自身 data/ 与日志始终拒绝。",
             risk: ToolRisk::ReadOnly,
             schema: schema(
                 json!({
@@ -612,6 +617,25 @@ fn session_hint(args: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// 会访问本机文件系统的工具：仅在调用这些工具时向客户端请求 roots/list，
+/// 避免普通连接/会话工具调用被额外的客户端往返拖慢。
+fn tool_uses_local_fs(name: &str) -> bool {
+    matches!(
+        name,
+        "list_directory"
+            | "read_file"
+            | "write_file"
+            | "stat_path"
+            | "make_directory"
+            | "rename_path"
+            | "delete_path"
+            | "upload_file"
+            | "download_file"
+            | "upload_compressed"
+            | "download_compressed"
+    )
+}
+
 /// 未授权时的可行动错误：说明缺哪一级、如何开启。
 fn auth_error(name: &str, risk: ToolRisk) -> DomainError {
     let level = match risk {
@@ -639,6 +663,20 @@ pub struct JshMcpServer {
     inflight: std::sync::Mutex<HashMap<String, CancelToken>>,
     /// 取消通知先于请求登记到达时的暂存（请求登记后立即消费）。
     early_cancelled: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// 服务端主动发往客户端（stdio writer）的消息通道，用于 `roots/list` 等请求。
+    outgoing: std::sync::Mutex<Option<mpsc::Sender<String>>>,
+    /// 服务端发起的请求等待客户端响应：规范化 id → oneshot。
+    pending_server_requests:
+        std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>,
+    next_server_request: AtomicU64,
+    /// 客户端 `initialize` 是否声明 `capabilities.roots`。
+    client_roots_capable: AtomicBool,
+    /// 缓存的客户端 roots 目录（`None` = 尚未获取）。
+    client_roots: std::sync::RwLock<Option<Vec<PathBuf>>>,
+    /// 串行化 roots/list 获取，避免并发工具调用重复请求。
+    roots_fetch_lock: tokio::sync::Mutex<()>,
+    /// 构造服务端时的调用目录快照（调用方 cwd）。
+    caller_cwd: Option<PathBuf>,
 }
 
 impl JshMcpServer {
@@ -651,7 +689,164 @@ impl JshMcpServer {
             allowed_hosts: std::sync::RwLock::new(Vec::new()),
             inflight: std::sync::Mutex::new(HashMap::new()),
             early_cancelled: std::sync::Mutex::new(std::collections::HashSet::new()),
+            outgoing: std::sync::Mutex::new(None),
+            pending_server_requests: std::sync::Mutex::new(HashMap::new()),
+            next_server_request: AtomicU64::new(1),
+            client_roots_capable: AtomicBool::new(false),
+            client_roots: std::sync::RwLock::new(None),
+            roots_fetch_lock: tokio::sync::Mutex::new(()),
+            caller_cwd: std::env::current_dir().ok(),
         }
+    }
+
+    /// 绑定/解绑 stdio writer 通道（`run_transport` 期间有效）。
+    fn set_outgoing(&self, tx: Option<mpsc::Sender<String>>) {
+        *self
+            .outgoing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = tx;
+    }
+
+    /// 记录客户端 roots 能力；`initialize` 时调用并清空旧缓存。
+    fn set_client_roots_capability(&self, capable: bool) {
+        self.client_roots_capable.store(capable, Ordering::SeqCst);
+        *self
+            .client_roots
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// 客户端通知 roots 变化：清空缓存，下次工具调用重新获取。
+    fn invalidate_client_roots(&self) {
+        *self
+            .client_roots
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// 解析服务端发起请求的客户端响应（没有 `method` 的 JSON-RPC 响应消息）。
+    fn resolve_server_request(&self, id: &Value, response: &Value) -> bool {
+        let key = id_key(id);
+        let sender = self
+            .pending_server_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        match sender {
+            Some(tx) => {
+                let _ = tx.send(response.clone());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 向客户端发起 `roots/list` 请求，解析为本地目录列表。
+    async fn fetch_client_roots(&self) -> Option<Vec<PathBuf>> {
+        let tx = self
+            .outgoing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let seq = self.next_server_request.fetch_add(1, Ordering::SeqCst);
+        let id = Value::String(format!("joker-roots-{seq}"));
+        let key = id_key(&id);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.pending_server_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), reply_tx);
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "roots/list",
+        });
+        let Ok(encoded) = serde_json::to_string(&request) else {
+            self.pending_server_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            return None;
+        };
+        if tx.try_send(encoded).is_err() {
+            self.pending_server_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            return None;
+        }
+        let response = match tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            reply_rx,
+        )
+        .await
+        {
+            Ok(Ok(response)) => response,
+            _ => {
+                self.pending_server_requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                return None;
+            }
+        };
+        if response.get("error").is_some() {
+            return Some(Vec::new());
+        }
+        let roots = response
+            .pointer("/result/roots")
+            .and_then(Value::as_array)?;
+        let mut out: Vec<PathBuf> = Vec::new();
+        for root in roots {
+            let Some(uri) = root.get("uri").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(path) = file_uri_to_path(uri) else {
+                continue;
+            };
+            if path.is_dir() && !out.contains(&path) {
+                out.push(path);
+                if out.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// 获取客户端 workspace roots（带缓存）。客户端未声明 roots 时返回空。
+    async fn client_roots_for_call(&self) -> Vec<PathBuf> {
+        if std::env::var_os("JSH_MCP_LOCAL_ROOT")
+            .is_some_and(|v| !v.is_empty())
+        {
+            return Vec::new();
+        }
+        if !self.client_roots_capable.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        if let Some(cached) = self
+            .client_roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return cached;
+        }
+        let _guard = self.roots_fetch_lock.lock().await;
+        if let Some(cached) = self
+            .client_roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return cached;
+        }
+        let roots = self.fetch_client_roots().await.unwrap_or_default();
+        *self
+            .client_roots
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(roots.clone());
+        roots
     }
 
     /// 预先批准某工具（启动参数 `--mcp-allow tool:<名称>`）。
@@ -847,6 +1042,15 @@ impl JshMcpServer {
             // 批量数组里的非对象元素：id 未知，按规范回 null id 的 -32600。
             return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
         }
+        // 服务端主动请求（如 roots/list）的客户端响应：无 method、带 result/error。
+        if req.get("method").is_none()
+            && (req.get("result").is_some() || req.get("error").is_some())
+        {
+            if let Some(id) = req.get("id") {
+                self.resolve_server_request(id, &req);
+            }
+            return None;
+        }
         let id = req.get("id").cloned();
         let method = match req.get("method").and_then(Value::as_str) {
             Some(m) => m.to_string(),
@@ -867,6 +1071,8 @@ impl JshMcpServer {
                 if let Some(rid) = params.get("requestId") {
                     self.cancel_inflight(rid);
                 }
+            } else if method == "notifications/roots/list_changed" {
+                self.invalidate_client_roots();
             }
             return None;
         }
@@ -885,13 +1091,18 @@ impl JshMcpServer {
                         "Invalid params: initialize 需要 protocolVersion",
                     ));
                 };
+                let roots_capable = params
+                    .get("capabilities")
+                    .and_then(|c| c.get("roots"))
+                    .is_some();
+                self.set_client_roots_capability(roots_capable);
                 Some(rpc_result(
                     id,
                     json!({
                         "protocolVersion": negotiate_protocol_version(version),
                         "capabilities": {"tools": {"listChanged": false}},
                         "serverInfo": {"name": "jokershell", "version": env!("CARGO_PKG_VERSION")},
-                        "instructions": "JokerShell MCP 服务端：连接管理、会话/终端、命令执行、文件读写与传输、端口转发、传输队列、设置子集、服务端修改。默认只放行只读工具；写/危险工具需启动时 --mcp-allow 授权。本机文件工具默认仅限工作根目录，且任何授权级别都不能读取 JokerShell 自身 data/ 与审计日志。",
+                        "instructions": "JokerShell MCP 服务端：连接管理、会话/终端、命令执行、文件读写与传输、端口转发、传输队列、设置子集、服务端修改。默认只放行只读工具；写/危险工具需启动时 --mcp-allow 授权。本机文件工具默认仅限当前调用目录（MCP 客户端通过 roots/list 声明的 workspace 根目录；未声明时回退到调用方启动目录），且任何授权级别都不能读取 JokerShell 自身 data/ 与审计日志。",
                     }),
                 ))
             }
@@ -943,11 +1154,18 @@ impl JshMcpServer {
                         token.cancel();
                     }
                 }
+                let local_roots = if tool_uses_local_fs(name) {
+                    self.client_roots_for_call().await
+                } else {
+                    Vec::new()
+                };
                 let ctx = CallContext {
                     cancel: token.clone(),
                     local_fs_unrestricted: self.local_fs_unrestricted(),
                     allowed_tags: self.allowed_tags(),
                     allowed_hosts: self.allowed_hosts(),
+                    local_roots,
+                    caller_cwd: self.caller_cwd.clone(),
                 };
                 let outcome = self.call(name, &arguments, &ctx).await;
                 self.finish_inflight(&key, &token);
@@ -1016,6 +1234,8 @@ impl JshMcpServer {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let (tx, mut rx) = mpsc::channel::<String>(64);
+        // 安装服务端主动请求（roots/list）的写出通道；writer task 负责按行写回客户端。
+        self.set_outgoing(Some(tx.clone()));
         let writer = tokio::spawn(async move {
             let mut out = output;
             while let Some(encoded) = rx.recv().await {
@@ -1060,10 +1280,85 @@ impl JshMcpServer {
         for task in &tasks {
             task.abort();
         }
+        self.set_outgoing(None);
+        self.pending_server_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         drop(tx);
         let _ = writer.await;
         Ok(())
     }
+}
+
+/// 解析 MCP roots 的 `file://` URI 为本地路径（支持百分号编码、Windows 盘符与 UNC）。
+pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let trimmed = uri.split(['?', '#']).next().unwrap_or(uri);
+    let prefix = trimmed.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &trimmed[7..];
+    if rest.is_empty() {
+        return None;
+    }
+    // file:///path 或 file:///C:/path：没有 authority。
+    if rest.starts_with('/') {
+        let decoded = percent_decode(rest)?;
+        let mut path = decoded;
+        #[cfg(windows)]
+        {
+            let bytes = path.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                path = path[1..].to_string();
+            }
+        }
+        return Some(PathBuf::from(path));
+    }
+    // file://host/share/path：UNC 路径（Windows）或 //host/path。
+    let (host, tail) = rest.split_once('/')?;
+    let host = host.trim();
+    let tail = percent_decode(tail)?;
+    if host.is_empty() {
+        return Some(PathBuf::from(format!("/{tail}")));
+    }
+    #[cfg(windows)]
+    {
+        Some(PathBuf::from(format!(
+            r"\\{}\{}",
+            host,
+            tail.replace('/', r"\")
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(PathBuf::from(format!("//{host}/{tail}")))
+    }
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// JSON-RPC 成功响应。
@@ -1500,5 +1795,152 @@ mod tests {
 
         drop(client_in);
         runner.await.unwrap().unwrap();
+    }
+
+    #[derive(Default)]
+    struct RootsRecorder {
+        roots: Mutex<Vec<PathBuf>>,
+        caller_cwd: Mutex<Option<PathBuf>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for RootsRecorder {
+        async fn call_tool(&self, _tool: &str, _args: &Value, ctx: &CallContext) -> Result<Value> {
+            *self.roots.lock().unwrap() = ctx.local_roots.clone();
+            *self.caller_cwd.lock().unwrap() = ctx.caller_cwd.clone();
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    fn path_to_file_uri(path: &std::path::Path) -> String {
+        let text = path.to_string_lossy();
+        #[cfg(windows)]
+        {
+            format!("file:///{}", text.replace('\\', "/"))
+        }
+        #[cfg(not(windows))]
+        {
+            format!("file://{text}")
+        }
+    }
+
+    #[test]
+    fn parses_file_roots_uris() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                file_uri_to_path("file:///D:/work/My%20Project"),
+                Some(PathBuf::from("D:/work/My Project"))
+            );
+            assert_eq!(
+                file_uri_to_path("file://fileserver/share/a%20b"),
+                Some(PathBuf::from(r"\\fileserver\share\a b"))
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                file_uri_to_path("file:///work/My%20Project"),
+                Some(PathBuf::from("/work/My Project"))
+            );
+            assert_eq!(
+                file_uri_to_path("file://fileserver/share/a%20b"),
+                Some(PathBuf::from("//fileserver/share/a b"))
+            );
+        }
+        assert_eq!(file_uri_to_path("https://example.com/x"), None);
+        assert_eq!(file_uri_to_path("file:///bad%2"), None);
+    }
+
+    #[tokio::test]
+    async fn stdio_requests_and_uses_client_roots() {
+        let backend = Arc::new(RootsRecorder::default());
+        let srv = Arc::new(JshMcpServer::new(backend.clone()));
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let runner = tokio::spawn({
+            let srv = srv.clone();
+            async move { srv.run_transport(server_in, server_out).await }
+        });
+        let mut reader = BufReader::new(client_out);
+        async fn read_json(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+            let mut line = String::new();
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("读取服务端消息超时")
+            .unwrap();
+            assert!(n > 0);
+            serde_json::from_str(line.trim()).unwrap()
+        }
+
+        client_in
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"test","version":"1"}}}"#,
+            )
+            .await
+            .unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        let init = read_json(&mut reader).await;
+        assert_eq!(init["id"], 1);
+
+        client_in
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"x.txt"}}}"#,
+            )
+            .await
+            .unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        let roots_req = read_json(&mut reader).await;
+        assert_eq!(roots_req["method"], "roots/list");
+        let request_id = roots_req["id"].clone();
+        let cwd = std::env::current_dir().unwrap();
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {
+                "roots": [{"uri": path_to_file_uri(&cwd), "name": "workspace"}]
+            }
+        });
+        client_in
+            .write_all(reply.to_string().as_bytes())
+            .await
+            .unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        let tool_resp = read_json(&mut reader).await;
+        assert_eq!(tool_resp["id"], 2);
+        assert_eq!(tool_resp["result"]["isError"], false);
+        let recorded = backend.roots.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].canonicalize().ok(),
+            cwd.canonicalize().ok()
+        );
+
+        drop(client_in);
+        runner.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn caller_cwd_is_captured_without_client_roots() {
+        let backend = Arc::new(RootsRecorder::default());
+        let srv = JshMcpServer::new(backend.clone());
+        let _ = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}"#,
+            )
+            .await
+            .unwrap();
+        let resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_profiles","arguments":{}}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+        assert!(backend.roots.lock().unwrap().is_empty());
+        assert!(backend.caller_cwd.lock().unwrap().is_some());
     }
 }

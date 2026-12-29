@@ -66,7 +66,7 @@
 
 传输：stdio。默认策略：**只放行 ReadOnly 工具**；Write / Dangerous 需启动参数授权
 （`--mcp-allow write` / `--mcp-allow dangerous` / `--mcp-allow tool:<名称>`，或 `JSH_MCP_ALLOW`）。
-本机文件工具默认限工作根目录（`JSH_MCP_LOCAL_ROOT` 或进程当前目录），
+本机文件工具默认限调用 MCP 的目录（优先客户端 `roots/list` workspace 根目录，回退到调用方 cwd；`JSH_MCP_LOCAL_ROOT` 可显式覆盖），
 `--mcp-allow local-fs` 才放开；应用自身 data/ 与审计日志在任何授权级别下都拒绝。
 stdio 无 token 鉴权（不校验 token）；完整配置与安全边界见 `docs/USER-GUIDE.md` §5。
 

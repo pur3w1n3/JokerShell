@@ -43,8 +43,9 @@ python tests/docker/run_connection_tests.py   # 预期 SSH_CONNECT_RESULT: PASS
 # MCP 服务端联调（stdio；默认只读，写/危险工具需显式授权）
 cargo run -p app -- --mcp-server
 cargo run -p app -- --mcp-server --mcp-allow write,dangerous
-# 本机文件工具默认只允许工作根目录内（JSH_MCP_LOCAL_ROOT，缺省为进程当前目录，
-# 即本地 shell 会话的起始目录）；需访问其它本机路径时加 --mcp-allow local-fs。
+# 本机文件工具默认只允许调用 MCP 的目录内（优先客户端 roots/list 声明的 workspace，
+# 回退到启动服务端时捕获的调用方 cwd；也可用 JSH_MCP_LOCAL_ROOT 显式指定）；
+# 需访问其它本机路径时加 --mcp-allow local-fs。
 # 无论授权级别，JokerShell 自身 data/（数据库、vault.key、MCP 审计）与审计日志目录都拒绝。
 # --mcp-server 模式不做旧数据迁移（不复制 %LOCALAPPDATA%\JokerShell 旧库/旧密钥）；
 # 需要迁移旧数据时先正常启动一次 GUI。

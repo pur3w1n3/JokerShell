@@ -485,6 +485,14 @@ export component HomePage inherits Rectangle {
         }
         }
 
+        // Top strip of the sidebar: drag the window from the blank header area above the scroll list.
+        WindowMoveArea {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: 36px;
+        }
+
         // bottom brand card
         Rectangle {
             y: parent.height - self.height;
@@ -556,6 +564,14 @@ export component HomePage inherits Rectangle {
             background: Theme.panel.with-alpha(0.8);
             backdrop-blur: Theme.blur-bar;
 
+            // 空白区域可拖动窗口（右上角 138px 留给窗口控制按钮）
+            WindowMoveArea {
+                x: 0;
+                y: 0;
+                width: parent.width - 146px;
+                height: parent.height;
+            }
+
             Rectangle {
                 y: parent.height - 1px;
                 height: 1px;
@@ -565,7 +581,8 @@ export component HomePage inherits Rectangle {
 
             HorizontalLayout {
                 x: 16px;
-                width: parent.width - 32px;
+                // 右上角给窗口控制按钮预留 138px
+                width: parent.width - 16px - 146px;
                 height: parent.height;
                 spacing: 10px;
                 cross-axis-alignment: center;
@@ -605,32 +622,22 @@ export component HomePage inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; }
 
                 if root.session-count > 0 : Rectangle {
+                    width: 28px;
                     height: 28px;
-                    width: ws-btn.width + 20px;
                     border-radius: 8px;
-                    border-width: 1px;
-                    border-color: ws-ta.has-hover ? Theme.accent.with-alpha(0.5) : Theme.line.with-alpha(0.8);
-                    background: ws-ta.has-hover ? Theme.raised : Theme.raised.with-alpha(0.6);
+                    background: ws-ta.has-hover ? Theme.raised : transparent;
 
                     ws-ta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.goto-workspace(); }
                     }
-
-                    ws-btn := HorizontalLayout {
-                        alignment: start;
-                        width: ws-btn.preferred-width;
-                        x: 10px;
-                        height: parent.height;
-                        spacing: 6px;
-                        cross-axis-alignment: center;
-                        Icon { name: "monitor"; size: 13px; tint: Theme.accent; }
-                        Text {
-                            text: "返回工作区 (" + root.session-count + ")";
-                            font-size: 11px * Theme.text-scale;
-                            font-weight: 600;
-                            color: Theme.txt1;
-                        }
+                    Tooltip { text: @markdown("返回工作区"); }
+                    Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: "undo";
+                        size: 15px;
+                        tint: ws-ta.has-hover ? Theme.accent : Theme.txt3;
                     }
                 }
 
@@ -645,6 +652,7 @@ export component HomePage inherits Rectangle {
                         mouse-cursor: pointer;
                         clicked => { root.open-settings(); }
                     }
+                    Tooltip { text: @markdown("设置"); }
                     Icon {
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;

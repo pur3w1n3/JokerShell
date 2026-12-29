@@ -4,8 +4,10 @@
 //! - `--mcp-allow write`       放行 Write 级工具（连接、关闭会话、文件写入…）
 //! - `--mcp-allow dangerous`   放行 Dangerous 级工具（命令执行、删除、服务端修改），隐含 write
 //! - `--mcp-allow tool:<名称>` 只放行某个工具（可与上面组合，逗号分隔可重复传）
-//! - `--mcp-allow local-fs`    允许本机文件工具访问工作根目录之外的路径
-//!   （默认只允许 JSH_MCP_LOCAL_ROOT / 进程当前目录内；应用自身 data/ 与日志始终拒绝）
+//! - `--mcp-allow local-fs`    允许本机文件工具访问默认授权目录之外的路径
+//!   （默认仅允许调用 MCP 的目录：优先客户端 `roots/list` 声明的 workspace 根目录，
+//!   否则回退到启动服务端时捕获的调用方 cwd，或由 `JSH_MCP_LOCAL_ROOT` 显式指定；
+//!   应用自身 data/ 与日志始终拒绝）
 //!
 //! 授权决定会在 `--mcp-server` 启动时写入 stderr 与 MCP 审计文件，便于事后对账。
 
