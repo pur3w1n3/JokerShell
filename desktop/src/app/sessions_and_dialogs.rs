@@ -859,13 +859,15 @@ fn handoff_moved_session(ui: &AppWindow, st: &mut Inner, s: &Session) {
 
 /// 把当前焦点（或指定）的真实终端窗格分离到新的顶层窗口。
 /// Open a dedicated floating window for a container terminal instead of adding
-/// a tab to the current window. Host-only surfaces (SFTP/files, monitor, forward)
-/// are hidden in this window because the session lives inside a container.
+/// a tab to the current window. The session is bound to the container context so
+/// the files panel uses the in-container file channel; host-only surfaces
+/// (monitor, port forwarding) remain hidden.
 fn open_container_window(
     ui: &AppWindow,
     st: &mut Inner,
     title: String,
     command: String,
+    container: jsh_app_service::HostContainer,
 ) -> bool {
     let Some(cur_idx) = st.active_index() else {
         return false;
@@ -938,7 +940,7 @@ fn open_container_window(
         let mut sess = new_session_from_conn(1, token, &conn);
         sess.name = title.clone();
         sess.custom_title = Some(title.clone());
-        sess.files_open = false;
+        sess.files_open = true;
         sess.right_panel = 0;
         st2.sessions.push(sess);
         let idx = st2.sessions.len() - 1;
@@ -962,7 +964,7 @@ fn open_container_window(
         });
     });
     st.backend
-        .spawn_connect_command(token, service_id, command);
+        .spawn_connect_container(token, service_id, command, container);
     true
 }
 

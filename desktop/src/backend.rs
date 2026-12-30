@@ -25,8 +25,9 @@ use jsh_ai::{
 use jsh_app_service::mcp_http::McpHttpStatus;
 use jsh_app_service::{
     AgentIdentityDto, AiSettings, AppService, AppSettings, CleanupSettings, FileInspectDto,
-    GraphicsSettings, LoggingSettings, McpHttpSettings, McpServerConfig, NewConnection,
-    PrivateKeyInput, ProfileDto, ServiceOptions, TestConnectionInput, VaultStatusDto,
+    GraphicsSettings, HostContainer, LoggingSettings, McpHttpSettings, McpServerConfig,
+    NewConnection, PrivateKeyInput, ProfileDto, ServiceOptions, TestConnectionInput,
+    VaultStatusDto,
 };
 use jsh_core::{InputEvent, SessionState};
 use jsh_prefs::{
@@ -847,6 +848,25 @@ impl Backend {
         let events = self.events.clone();
         self.handle.spawn(async move {
             let result = service.connect_with_command(&profile_id, &command).await;
+            push_ui_event(&events, UiEvent::ConnectDone { token, result });
+        });
+    }
+
+    /// Connect to an SSH profile, enter the given container, and bind the
+    /// container file channel (files panel accesses container files, not host).
+    pub fn spawn_connect_container(
+        &self,
+        token: u64,
+        profile_id: String,
+        command: String,
+        container: HostContainer,
+    ) {
+        let service = self.service.clone();
+        let events = self.events.clone();
+        self.handle.spawn(async move {
+            let result = service
+                .connect_with_container(&profile_id, &command, container)
+                .await;
             push_ui_event(&events, UiEvent::ConnectDone { token, result });
         });
     }

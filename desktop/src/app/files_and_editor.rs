@@ -216,6 +216,7 @@ fn build_transfer_rows(transfers: &[TransferRecord]) -> (Vec<TransferRow>, Strin
                 "sftp" => "SFTP",
                 "ftp" => "FTP",
                 "smb" => "SMB",
+                "container" => "容器",
                 other => other,
             };
             let direction_label = match (rec.protocol.as_str(), rec.direction.as_str()) {

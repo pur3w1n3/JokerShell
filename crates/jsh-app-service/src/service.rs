@@ -838,6 +838,22 @@ impl AppService {
             .await
     }
 
+    /// 以容器终端方式连接 SSH，并绑定容器文件通道（独立浮窗使用）。
+    pub async fn connect_with_container(
+        &self,
+        profile_id: &str,
+        command: &str,
+        container: crate::host_targets::HostContainer,
+    ) -> Result<(), String> {
+        commands::connect_with_container(
+            &self.state,
+            profile_id.to_string(),
+            command.to_string(),
+            container,
+        )
+        .await
+    }
+
     /// 自动发现当前 SSH 会话主机上的 Proxmox/Docker/Podman 容器与 tmux/screen/herdr 会话。
     pub async fn discover_host_targets(&self, sid: &str) -> Result<HostTargets, String> {
         let sid_num = sid

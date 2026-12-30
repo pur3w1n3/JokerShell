@@ -31,6 +31,7 @@ use std::collections::HashMap;
 use tokio::sync::{mpsc, Mutex};
 use tracing::{info, warn};
 
+use crate::container_fs::{ContainerBinding, ContainerFs};
 use crate::settings::{AiSettings, McpServerConfig};
 use crate::transfers::{TransferRecord, TransferRegistry};
 use jsh_mcp::{AuditEntry, AuditLog, AuthDecision, ToolDescriptor, ToolPolicy};
@@ -850,6 +851,8 @@ pub struct AppRuntime {
     /// 这类会话供 MCP 工具正常读写操作，但不在 GUI 标签栏弹出显示。
     headless_tabs: dashmap::DashSet<u64>,
     headless_sessions: dashmap::DashSet<SessionId>,
+    /// 容器终端会话：sid → 容器上下文（文件通道与原地重连复用）。
+    container_sessions: DashMap<SessionId, ContainerBinding>,
 }
 
 /// 计算是否需要为 RDP NT hash 预启用受限管理员。
@@ -949,6 +952,7 @@ impl AppRuntime {
             pending_dsr: DashMap::new(),
             headless_tabs: dashmap::DashSet::new(),
             headless_sessions: dashmap::DashSet::new(),
+            container_sessions: DashMap::new(),
         }
     }
 
@@ -1384,9 +1388,8 @@ impl AppRuntime {
                 let _ = std::fs::write(self.layout_path(), self.sessions.layout().serialize());
             }
             Command::ListDir { session_id, path } => {
-                let sftp = self.ensure_sftp(session_id).await;
-                match sftp {
-                    Some(fs) => match fs.readdir(&path).await {
+                if let Some(fs) = self.container_fs(session_id) {
+                    match fs.readdir(&path).await {
                         Ok(entries) => self.bus.publish(Event::DirListing {
                             request_id,
                             entries,
@@ -1396,11 +1399,26 @@ impl AppRuntime {
                             request_id,
                             error: e,
                         }),
-                    },
-                    None => self.bus.publish(Event::Error {
-                        request_id,
-                        error: jsh_core::DomainError::user("该会话不支持 SFTP 列目录"),
-                    }),
+                    }
+                } else {
+                    let sftp = self.ensure_sftp(session_id).await;
+                    match sftp {
+                        Some(fs) => match fs.readdir(&path).await {
+                            Ok(entries) => self.bus.publish(Event::DirListing {
+                                request_id,
+                                entries,
+                                session_id: Some(session_id),
+                            }),
+                            Err(e) => self.bus.publish(Event::Error {
+                                request_id,
+                                error: e,
+                            }),
+                        },
+                        None => self.bus.publish(Event::Error {
+                            request_id,
+                            error: jsh_core::DomainError::user("该会话不支持 SFTP 列目录"),
+                        }),
+                    }
                 }
             }
             Command::StartTransfer { task } => {
@@ -1612,7 +1630,17 @@ impl AppRuntime {
                 }
             }
             Command::FileMkdir { session_id, path } => {
-                if let Some(fs) = self.ensure_sftp(session_id).await {
+                if let Some(fs) = self.container_fs(session_id) {
+                    match fs.mkdir(&path).await {
+                        Ok(()) => self.bus.publish(Event::Info {
+                            message: format!("已创建目录 {path}"),
+                        }),
+                        Err(e) => self.bus.publish(Event::Error {
+                            request_id,
+                            error: e,
+                        }),
+                    }
+                } else if let Some(fs) = self.ensure_sftp(session_id).await {
                     match fs.mkdir(&path).await {
                         Ok(()) => self.bus.publish(Event::Info {
                             message: format!("已创建目录 {path}"),
@@ -1629,7 +1657,17 @@ impl AppRuntime {
                 from,
                 to,
             } => {
-                if let Some(fs) = self.ensure_sftp(session_id).await {
+                if let Some(fs) = self.container_fs(session_id) {
+                    match fs.rename(&from, &to).await {
+                        Ok(()) => self.bus.publish(Event::Info {
+                            message: format!("已重命名 {from} → {to}"),
+                        }),
+                        Err(e) => self.bus.publish(Event::Error {
+                            request_id,
+                            error: e,
+                        }),
+                    }
+                } else if let Some(fs) = self.ensure_sftp(session_id).await {
                     match fs.rename(&from, &to).await {
                         Ok(()) => self.bus.publish(Event::Info {
                             message: format!("已重命名 {from} → {to}"),
@@ -1642,7 +1680,17 @@ impl AppRuntime {
                 }
             }
             Command::FileRemove { session_id, path } => {
-                if let Some(fs) = self.ensure_sftp(session_id).await {
+                if let Some(fs) = self.container_fs(session_id) {
+                    match fs.remove(&path).await {
+                        Ok(()) => self.bus.publish(Event::Info {
+                            message: format!("已删除 {path}"),
+                        }),
+                        Err(e) => self.bus.publish(Event::Error {
+                            request_id,
+                            error: e,
+                        }),
+                    }
+                } else if let Some(fs) = self.ensure_sftp(session_id).await {
                     match fs.remove(&path).await {
                         Ok(()) => self.bus.publish(Event::Info {
                             message: format!("已删除 {path}"),
@@ -1918,7 +1966,7 @@ impl AppRuntime {
         profile_id: ProfileId,
         tab_id: jsh_core::TabId,
     ) -> jsh_core::Result<SessionId> {
-        self.open_session_with_id(profile_id, tab_id, None, Vec::new())
+        self.open_session_with_id(profile_id, tab_id, None, Vec::new(), None)
             .await
     }
 
@@ -1929,8 +1977,30 @@ impl AppRuntime {
         tab_id: jsh_core::TabId,
         command: String,
     ) -> jsh_core::Result<SessionId> {
-        self.open_session_with_id(profile_id, tab_id, None, vec![command])
+        self.open_session_with_id(profile_id, tab_id, None, vec![command], None)
             .await
+    }
+
+    /// 建立进入容器的 SSH 会话，并登记容器上下文供文件通道 / 原地重连复用。
+    pub(crate) async fn open_session_with_container(
+        &self,
+        profile_id: ProfileId,
+        tab_id: jsh_core::TabId,
+        command: String,
+        container: crate::host_targets::HostContainer,
+    ) -> jsh_core::Result<SessionId> {
+        let binding = ContainerBinding {
+            container,
+            command: command.clone(),
+        };
+        self.open_session_with_id(
+            profile_id,
+            tab_id,
+            None,
+            vec![command],
+            Some(binding),
+        )
+        .await
     }
 
     /// `reuse` 为原地重连时复用的会话 id（见 [`AppRuntime::reconnect_in_place`]）。
@@ -1940,6 +2010,7 @@ impl AppRuntime {
         tab_id: jsh_core::TabId,
         reuse: Option<SessionId>,
         extra_init_commands: Vec<String>,
+        container: Option<ContainerBinding>,
     ) -> jsh_core::Result<SessionId> {
         // 解析 profile 与凭证（标题用于自动补建标签）。
         // 不存在的 profile 必须明确报错，不能把 None 当作本地 shell 静默降级。
@@ -1965,6 +2036,9 @@ impl AppRuntime {
         let sid = self
             .sessions
             .begin_connect_with_tab_and_session(profile_id, tab_id, reuse, title, kind)?;
+        if let Some(binding) = container {
+            self.container_sessions.insert(sid, binding);
+        }
         // 提前注册审计会话：RDP 受限管理员修改 / SSH 登录自动清理等服务端副作用
         // 在 SessionReady 之前就会写 commands.log，必须已有正确的主机与 IP 归属。
         let audit_addr = if profile.host.is_empty() {
@@ -2085,7 +2159,15 @@ impl AppRuntime {
             tracing::warn!("OpenSession 失败，清理会话骨架 sid={sid:?}: {e}");
             // close_session 会停止 pump、取消传输、移除 runtimes、推进状态机并
             // 发布 Disconnected；一步到位，避免半成品会话污染后续快照。
+            // 容器上下文在失败后保留，供同一 sid 的重连重试继续进入容器。
+            let container_binding = self
+                .container_sessions
+                .get(&sid)
+                .map(|b| b.clone());
             self.close_session(sid).await;
+            if let Some(binding) = container_binding {
+                self.container_sessions.insert(sid, binding);
+            }
             self.audit.finish_session(sid);
             return Err(e);
         }
@@ -2190,7 +2272,7 @@ impl AppRuntime {
         // SFTP 子系统改为后台并行初始化：不阻塞 SessionReady 与终端首屏。
         // 文件面板等首次操作通过 ensure_sftp 等待初始化完成；失败只记 warn。
         let sftp_slot = SftpSlot::lazy();
-        {
+        if !self.container_sessions.contains_key(&sid) {
             let slot = sftp_slot.clone();
             let handle = ssh_handle.clone();
             tokio::spawn(async move {
@@ -3342,6 +3424,7 @@ impl AppRuntime {
             q.cancel_all();
         }
         let _ = self.sessions.close(session_id);
+        self.container_sessions.remove(&session_id);
         // 结束录像并释放文件句柄（重连复用同一 sid 时不能续写旧文件）。
         self.recorder.finish(session_id);
         // 单次持锁判断并清理，避免两次加锁之间新会话被激活后又被误清空。
@@ -3382,6 +3465,10 @@ impl AppRuntime {
             .sessions()
             .into_iter()
             .find(|s| s.id == session_id);
+        let container_binding = self
+            .container_sessions
+            .get(&session_id)
+            .map(|b| b.clone());
         let (profile_id, tab_id) = match existing {
             Some(s) => {
                 // profile 已被删除时不能关闭旧会话再静默降级成本地 shell。
@@ -3410,9 +3497,19 @@ impl AppRuntime {
             }
             None => (profile_id, tab_id),
         };
-        self.open_session_with_id(profile_id, tab_id, Some(session_id), Vec::new())
-            .await
-            .map(|_| ())
+        let extra_init_commands = container_binding
+            .as_ref()
+            .map(|b| vec![b.command.clone()])
+            .unwrap_or_default();
+        self.open_session_with_id(
+            profile_id,
+            tab_id,
+            Some(session_id),
+            extra_init_commands,
+            container_binding,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// 收尾后台任务已结束的会话。
@@ -3575,18 +3672,40 @@ impl AppRuntime {
         self.exec_remote(sid, &command).await
     }
 
-    /// 会话是否支持 SFTP（SSH 会话在懒初始化完成前也视为支持，供能力判断）。
+    /// 容器会话的文件通道（复用同一 SSH 连接的独立 exec 通道）。
+    pub(crate) fn container_fs(&self, sid: SessionId) -> Option<ContainerFs> {
+        let binding = self.container_sessions.get(&sid)?.clone();
+        let handle = self.runtimes.get(&sid).and_then(|rt| match &rt.write {
+            SessionWriter::Ssh(_) => rt.ssh_handle.clone(),
+            _ => None,
+        })?;
+        Some(ContainerFs::new(handle, binding.container))
+    }
+
+    /// 该会话是否是通过容器管理打开的容器终端。
+    pub(crate) fn is_container_session(&self, sid: SessionId) -> bool {
+        self.container_sessions.contains_key(&sid)
+    }
+
+    /// 会话是否支持宿主 SFTP（容器会话使用容器文件通道，禁止误走宿主 SFTP）。
     pub fn has_sftp(&self, sid: SessionId) -> bool {
+        if self.container_sessions.contains_key(&sid) {
+            return false;
+        }
         self.runtimes
             .get(&sid)
             .is_some_and(|rt| rt.sftp.is_capable())
     }
 
-    /// 确保会话 SFTP 子系统初始化完成并返回句柄；非 SSH/初始化失败返回 None。
+    /// 确保会话宿主 SFTP 子系统初始化完成并返回句柄；容器会话 / 非 SSH /
+    /// 初始化失败返回 None（容器文件操作走 [`ContainerFs`]）。
     pub async fn ensure_sftp(
         &self,
         sid: SessionId,
     ) -> Option<std::sync::Arc<jsh_sftp::SftpFileSystem>> {
+        if self.container_sessions.contains_key(&sid) {
+            return None;
+        }
         let (slot, handle) = {
             let rt = self.runtimes.get(&sid)?;
             (rt.sftp.clone(), rt.ssh_handle.clone())

@@ -139,6 +139,10 @@ async fn open_range_source(
             if state.smb_sessions.contains_key(&sid_num) {
                 return Ok(None);
             }
+            // 容器会话使用容器文件通道（整文件读取有上限），不走 Range/SFTP。
+            if state.runtime.is_container_session(sid_num) {
+                return Ok(None);
+            }
             Ok(state
                 .runtime
                 .ensure_sftp(sid_num)
@@ -444,6 +448,17 @@ async fn load_raw_bytes(
                     max_bytes,
                 )
                 .await;
+            }
+            if let Some(cfs) = state.runtime.container_fs(sid_num) {
+                let meta = cfs.stat(path).await.map_err(|e| e.to_string())?;
+                if meta.size > max_bytes {
+                    return Err(too_large_message(meta.size, max_bytes));
+                }
+                let bytes = cfs.read_file(path).await.map_err(|e| e.to_string())?;
+                if bytes.len() as u64 > max_bytes {
+                    return Err(too_large_message(bytes.len() as u64, max_bytes));
+                }
+                return Ok(bytes);
             }
             let fs = state
                 .runtime

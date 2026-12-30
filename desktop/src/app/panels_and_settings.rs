@@ -2983,16 +2983,21 @@ fn push_workspace(ui: &AppWindow, st: &mut Inner) {
     let backend_sid_for_active = st.sessions[idx].service_sid.clone();
     ensure_primary_pane_tree(st, idx);
 
-    // Capability flags + panel constraints. Container floating windows only
-    // expose the terminal (no host SFTP/monitor/forward panels).
+    // Capability flags + panel constraints. Container floating windows expose
+    // the terminal plus the container-backed files panel (and transfer/AI
+    // panels); host-only monitor/forward/container-discovery panels stay hidden.
     let container_window = st.container_window;
     let (can_files, can_monitor, can_forward) = {
         let s = &mut st.sessions[idx];
-        let cf = s.can_files() && !container_window;
+        let cf = s.can_files();
         let cm = s.can_monitor() && !container_window;
         let cw = s.can_forward() && !container_window;
         let rp = if container_window {
-            0
+            match s.right_panel {
+                2 => 2,
+                4 => 4,
+                _ => 0,
+            }
         } else {
             match s.right_panel {
                 1 if cm => 1,
@@ -3026,7 +3031,11 @@ fn push_workspace(ui: &AppWindow, st: &mut Inner) {
 
     {
         let s = &st.sessions[idx];
-        let (mode, badge) = s.file_mode();
+        let (mode, badge) = if container_window {
+            ("container", "容器")
+        } else {
+            s.file_mode()
+        };
         ui.set_active_tab(s.id);
         ui.set_ws_name(s.name.clone().into());
         ui.set_ws_protocol(
@@ -3055,7 +3064,7 @@ fn push_workspace(ui: &AppWindow, st: &mut Inner) {
             }
             .into(),
         );
-        ui.set_ws_files_open(!container_window && s.files_open && can_files);
+        ui.set_ws_files_open(s.files_open && can_files);
         ui.set_ws_can_files(can_files);
         ui.set_ws_can_monitor(can_monitor);
         ui.set_ws_can_forward(can_forward);

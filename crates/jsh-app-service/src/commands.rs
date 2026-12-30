@@ -62,6 +62,10 @@ fn join_remote_child(dir: &str, name: &str) -> String {
     }
 }
 
+fn sh_quote_posix(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 /// 连接条目 DTO（前端渲染用）。
 #[derive(serde::Serialize, Clone)]
 pub struct ProfileDto {
@@ -1425,6 +1429,38 @@ pub async fn connect_with_command(
     state
         .runtime
         .open_session_with_command(pid, jsh_core::TabId::next(), command)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// 以独立容器浮窗的方式连接 SSH：登录后进入指定容器，并把容器上下文登记到
+/// 会话上，让文件面板走容器内文件通道而不是宿主 SFTP。
+pub async fn connect_with_container(
+    state: &AppState,
+    id: String,
+    command: String,
+    container: crate::host_targets::HostContainer,
+) -> Result<(), String> {
+    let pid = id
+        .parse::<u64>()
+        .map(ProfileId)
+        .map_err(|_| format!("无效的连接 id: {id}"))?;
+    let command = command.trim().to_string();
+    if command.is_empty() {
+        return Err("启动命令不能为空".into());
+    }
+    let profile = state
+        .store
+        .as_ref()
+        .and_then(|s| s.profile(pid))
+        .ok_or_else(|| format!("连接不存在: {id}"))?;
+    if profile.protocol != Protocol::Ssh {
+        return Err("仅 SSH 连接支持进入容器".into());
+    }
+    state
+        .runtime
+        .open_session_with_container(pid, jsh_core::TabId::next(), command, container)
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -3826,6 +3862,15 @@ pub async fn read_remote_file_impl(
         return crate::smb::smb_read_file_inner(state, sid.get().to_string(), path.to_string())
             .await;
     }
+    if let Some(cfs) = state.runtime.container_fs(sid) {
+        let meta = cfs.stat(path).await.map_err(|e| e.to_string())?;
+        if meta.is_dir {
+            return Err("目标是目录，无法作为文件打开".into());
+        }
+        check_edit_size(meta.size)?;
+        let bytes = cfs.read_file(path).await.map_err(|e| e.to_string())?;
+        return Ok(decode_file_content(&bytes));
+    }
     let fs = state
         .runtime
         .ensure_sftp(sid)
@@ -3881,6 +3926,12 @@ pub async fn write_remote_file_impl(
         )
         .await;
     }
+    if let Some(cfs) = state.runtime.container_fs(sid) {
+        return cfs
+            .write_file(path, content.as_bytes())
+            .await
+            .map_err(|e| e.to_string());
+    }
     let fs = state
         .runtime
         .ensure_sftp(sid)
@@ -3910,6 +3961,36 @@ pub async fn start_upload(
         .ok_or("无效的本地文件路径")?
         .to_string();
     let remote = join_remote_child(&remote_dir, &file_name);
+    if state.runtime.container_fs(sid).is_some() {
+        let local = std::path::PathBuf::from(&local_path);
+        let total = tokio::fs::metadata(&local)
+            .await
+            .map_err(|e| format!("读取本地文件信息失败: {e}"))?
+            .len();
+        let local_display = local.to_string_lossy().to_string();
+        state.audit.log_transfer(sid, "UPLOAD", &local_display, &remote);
+        let registry = state.runtime.transfers();
+        let id = registry.begin_new(
+            crate::transfers::TransferOp::ContainerUpload {
+                sid,
+                local: local.clone(),
+                remote: remote.clone(),
+            },
+            sid,
+            "container",
+            jsh_core::TransferDirection::Upload,
+            file_name,
+            local_display,
+            remote.clone(),
+            total,
+            false,
+        );
+        let st = (*state).clone();
+        tokio::spawn(async move {
+            let _ = container_upload_transfer(&st, id, sid, &local, &remote).await;
+        });
+        return Ok(id.get().to_string());
+    }
     let (id, _rx) = enqueue_transfer(
         &state,
         sid,
@@ -3931,6 +4012,45 @@ pub async fn start_download(
         .parse::<u64>()
         .map(jsh_core::SessionId)
         .map_err(|_| format!("无效会话: {sid}"))?;
+    if let Some(cfs) = state.runtime.container_fs(sid) {
+        let meta = cfs.stat(&remote_path).await.map_err(|e| e.to_string())?;
+        if meta.is_dir {
+            return Err("该路径是目录，请使用“下载目录”".into());
+        }
+        let name = remote_path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download")
+            .to_string();
+        let local = std::path::PathBuf::from(&local_path);
+        let local_display = local.to_string_lossy().to_string();
+        state
+            .audit
+            .log_transfer(sid, "DOWNLOAD", &local_display, &remote_path);
+        let registry = state.runtime.transfers();
+        let id = registry.begin_new(
+            crate::transfers::TransferOp::ContainerDownload {
+                sid,
+                remote: remote_path.clone(),
+                local: local.clone(),
+            },
+            sid,
+            "container",
+            jsh_core::TransferDirection::Download,
+            name,
+            local_display,
+            remote_path.clone(),
+            meta.size,
+            false,
+        );
+        let st = (*state).clone();
+        tokio::spawn(async move {
+            let _ = container_download_transfer(&st, id, sid, &remote_path, &local).await;
+        });
+        return Ok(id.get().to_string());
+    }
     let (id, _rx) = enqueue_transfer(
         &state,
         sid,
@@ -4230,6 +4350,12 @@ pub(crate) async fn dispatch_transfer_op(
                 Some(id),
             )
             .await
+        }
+        Op::ContainerUpload { sid, local, remote } => {
+            container_upload_transfer(state, id, sid, &local, &remote).await
+        }
+        Op::ContainerDownload { sid, remote, local } => {
+            container_download_transfer(state, id, sid, &remote, &local).await
         }
     }
 }
@@ -4539,6 +4665,9 @@ pub async fn file_mkdir_impl(state: &AppState, sid: &str, path: &str) -> Result<
         .parse::<u64>()
         .map(jsh_core::SessionId)
         .map_err(|_| "无效会话")?;
+    if let Some(cfs) = state.runtime.container_fs(sid) {
+        return cfs.mkdir(path).await.map_err(|e| e.to_string());
+    }
     let fs = state
         .runtime
         .ensure_sftp(sid)
@@ -4567,6 +4696,9 @@ pub async fn file_rename_impl(
         .parse::<u64>()
         .map(jsh_core::SessionId)
         .map_err(|_| "无效会话")?;
+    if let Some(cfs) = state.runtime.container_fs(sid) {
+        return cfs.rename(from, to).await.map_err(|e| e.to_string());
+    }
     let fs = state
         .runtime
         .ensure_sftp(sid)
@@ -4585,6 +4717,9 @@ pub async fn file_remove_impl(state: &AppState, sid: &str, path: &str) -> Result
         .parse::<u64>()
         .map(jsh_core::SessionId)
         .map_err(|_| "无效会话")?;
+    if let Some(cfs) = state.runtime.container_fs(sid) {
+        return cfs.remove(path).await.map_err(|e| e.to_string());
+    }
     let fs = state
         .runtime
         .ensure_sftp(sid)
@@ -4605,6 +4740,9 @@ pub async fn file_chmod_impl(
         .parse::<u64>()
         .map(jsh_core::SessionId)
         .map_err(|_| "无效会话")?;
+    if let Some(cfs) = state.runtime.container_fs(sid) {
+        return cfs.chmod(path, mode).await.map_err(|e| e.to_string());
+    }
     let fs = state
         .runtime
         .ensure_sftp(sid)
@@ -4626,6 +4764,9 @@ pub async fn sftp_upload_dir_impl(
         .parse::<u64>()
         .map(jsh_core::SessionId)
         .map_err(|_| "无效会话")?;
+    if let Some(cfs) = state.runtime.container_fs(sid_num) {
+        return container_upload_dir_impl(&cfs, local_dir, remote_parent).await;
+    }
     let fs = state
         .runtime
         .ensure_sftp(sid_num)
@@ -4725,6 +4866,9 @@ pub async fn sftp_download_dir_impl(
         .parse::<u64>()
         .map(jsh_core::SessionId)
         .map_err(|_| "无效会话")?;
+    if let Some(cfs) = state.runtime.container_fs(sid_num) {
+        return container_download_dir_impl(&cfs, remote_dir, local_parent).await;
+    }
     let fs = state
         .runtime
         .ensure_sftp(sid_num)
@@ -4800,6 +4944,394 @@ pub async fn sftp_download_dir_impl(
     Ok((files, dirs))
 }
 
+// ─── 容器文件通道：目录上传/下载与单文件传输任务 ──────────────────────────
+
+async fn container_upload_dir_impl(
+    cfs: &crate::container_fs::ContainerFs,
+    local_dir: &str,
+    remote_parent: &str,
+) -> Result<(usize, usize), String> {
+    let src_root = std::path::PathBuf::from(local_dir);
+    if !src_root.is_dir() {
+        return Err("所选本地路径不是目录".into());
+    }
+    let root_name = src_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or("无效的本地目录名")?;
+    let remote_root = if remote_parent.is_empty() || remote_parent == "/" {
+        format!("/{root_name}")
+    } else {
+        format!("{}/{root_name}", remote_parent.trim_end_matches('/'))
+    };
+    cfs.mkdir(&remote_root).await.map_err(|e| e.to_string())?;
+
+    let mut stack: Vec<(std::path::PathBuf, String, usize)> =
+        vec![(src_root, remote_root, 0)];
+    let mut files = 0usize;
+    let mut dirs = 1usize;
+    const MAX_DEPTH: usize = 64;
+
+    while let Some((cur_local, cur_remote, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            return Err(format!("目录层级超过 {MAX_DEPTH} 层，已中止"));
+        }
+        let mut rd = tokio::fs::read_dir(&cur_local)
+            .await
+            .map_err(|e| format!("读取本地目录失败: {e}"))?;
+        while let Some(entry) = rd
+            .next_entry()
+            .await
+            .map_err(|e| format!("遍历本地目录失败: {e}"))?
+        {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let ft = entry
+                .file_type()
+                .await
+                .map_err(|e| format!("读取文件类型失败: {e}"))?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let child_remote = format!("{}/{}", cur_remote.trim_end_matches('/'), name);
+            if ft.is_dir() {
+                cfs.mkdir(&child_remote)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                dirs += 1;
+                stack.push((entry.path(), child_remote, depth + 1));
+            } else if ft.is_file() {
+                cfs.upload_local_file(&entry.path(), &child_remote, None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                files += 1;
+            }
+        }
+    }
+    Ok((files, dirs))
+}
+
+async fn container_download_dir_impl(
+    cfs: &crate::container_fs::ContainerFs,
+    remote_dir: &str,
+    local_parent: &str,
+) -> Result<(usize, usize), String> {
+    let base = remote_dir
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .unwrap_or("download");
+    let local_root = std::path::PathBuf::from(local_parent).join(base);
+    tokio::fs::create_dir_all(&local_root)
+        .await
+        .map_err(|e| format!("创建本地目录失败: {e}"))?;
+
+    let mut stack: Vec<(String, std::path::PathBuf, usize)> =
+        vec![(remote_dir.to_string(), local_root, 0)];
+    let mut files = 0usize;
+    let mut dirs = 1usize;
+    const MAX_DEPTH: usize = 64;
+
+    while let Some((cur_remote, cur_local, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            return Err(format!("远端目录层级超过 {MAX_DEPTH} 层，已中止"));
+        }
+        let entries = cfs
+            .readdir(&cur_remote)
+            .await
+            .map_err(|e| e.to_string())?;
+        for entry in entries {
+            if entry.name.is_empty()
+                || entry.name == "."
+                || entry.name == ".."
+                || entry.name.contains('/')
+                || entry.name.contains('\\')
+            {
+                continue;
+            }
+            let child_remote = if cur_remote.ends_with('/') {
+                format!("{}{}", cur_remote, entry.name)
+            } else {
+                format!("{}/{}", cur_remote, entry.name)
+            };
+            let child_local = cur_local.join(&entry.name);
+            if entry.is_dir {
+                tokio::fs::create_dir_all(&child_local)
+                    .await
+                    .map_err(|e| format!("创建本地子目录失败: {e}"))?;
+                dirs += 1;
+                stack.push((child_remote, child_local, depth + 1));
+            } else {
+                cfs.download_remote_file(&child_remote, &child_local, None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                files += 1;
+            }
+        }
+    }
+    Ok((files, dirs))
+}
+
+async fn container_upload_transfer(
+    state: &AppState,
+    id: jsh_core::TransferId,
+    sid: jsh_core::SessionId,
+    local: &std::path::Path,
+    remote: &str,
+) -> Result<(), String> {
+    let registry = state.runtime.transfers();
+    registry.begin_existing(id);
+    let Some(cfs) = state.runtime.container_fs(sid) else {
+        let msg = "容器文件通道不可用（会话已关闭或容器不支持）".to_string();
+        registry.fail(id, msg.clone());
+        return Err(msg);
+    };
+    let total = tokio::fs::metadata(local)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let abort = registry.abort_handle(id);
+    if abort.as_ref().is_some_and(|a| a.is_aborted()) {
+        registry.finish_aborted(id);
+        return Err("传输已暂停或取消".into());
+    }
+    let mut hook = |done: u64| -> bool {
+        if abort.as_ref().is_some_and(|a| a.is_aborted()) {
+            return false;
+        }
+        registry.progress(id, done, total);
+        true
+    };
+    let result = cfs
+        .upload_local_file(local, remote, Some(&mut hook))
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    match result {
+        Ok(()) => {
+            registry.complete(id);
+            Ok(())
+        }
+        Err(e) => {
+            if abort.as_ref().is_some_and(|a| a.is_aborted()) {
+                registry.finish_aborted(id);
+                return Err(e);
+            }
+            let still_active = registry
+                .get(id)
+                .map(|r| matches!(r.state.as_str(), "running" | "queued"))
+                .unwrap_or(false);
+            if still_active {
+                registry.fail(id, e.clone());
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn container_download_transfer(
+    state: &AppState,
+    id: jsh_core::TransferId,
+    sid: jsh_core::SessionId,
+    remote: &str,
+    local: &std::path::Path,
+) -> Result<(), String> {
+    let registry = state.runtime.transfers();
+    registry.begin_existing(id);
+    let Some(cfs) = state.runtime.container_fs(sid) else {
+        let msg = "容器文件通道不可用（会话已关闭或容器不支持）".to_string();
+        registry.fail(id, msg.clone());
+        return Err(msg);
+    };
+    let meta = match cfs.stat(remote).await {
+        Ok(m) => m,
+        Err(e) => {
+            let msg = e.to_string();
+            registry.fail(id, msg.clone());
+            return Err(msg);
+        }
+    };
+    if meta.is_dir {
+        let msg = "该路径是目录，请使用“下载目录”".to_string();
+        registry.fail(id, msg.clone());
+        return Err(msg);
+    }
+    let total = meta.size;
+    let abort = registry.abort_handle(id);
+    if abort.as_ref().is_some_and(|a| a.is_aborted()) {
+        registry.finish_aborted(id);
+        return Err("传输已暂停或取消".into());
+    }
+    let mut hook = |done: u64| -> bool {
+        if abort.as_ref().is_some_and(|a| a.is_aborted()) {
+            return false;
+        }
+        registry.progress(id, done, total);
+        true
+    };
+    let result = cfs
+        .download_remote_file(remote, local, Some(&mut hook))
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    match result {
+        Ok(()) => {
+            registry.complete(id);
+            Ok(())
+        }
+        Err(e) => {
+            if abort.as_ref().is_some_and(|a| a.is_aborted()) {
+                registry.finish_aborted(id);
+                return Err(e);
+            }
+            let still_active = registry
+                .get(id)
+                .map(|r| matches!(r.state.as_str(), "running" | "queued"))
+                .unwrap_or(false);
+            if still_active {
+                registry.fail(id, e.clone());
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn container_upload_compressed(
+    state: &AppState,
+    cfs: &crate::container_fs::ContainerFs,
+    sid: jsh_core::SessionId,
+    local_path: &str,
+    remote_dir: &str,
+) -> Result<String, String> {
+    let name = std::path::Path::new(local_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("upload")
+        .to_string();
+    let suffix = unique_transfer_suffix();
+    let archive_path =
+        std::env::temp_dir().join(format!("jsh_up_{}_{}.tar.gz", name, suffix));
+    let archive = archive_path.to_string_lossy().to_string();
+    let size = jsh_sftp::pack_targz(local_path, &archive).map_err(|e| e.to_string())?;
+
+    let trimmed_target = remote_dir.trim_end_matches('/');
+    let target = if trimmed_target.is_empty() {
+        "/"
+    } else {
+        trimmed_target
+    };
+    if target != "/" {
+        if let Err(e) = cfs.mkdir(target).await {
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(format!("创建容器目标目录 {target} 失败: {e}"));
+        }
+    }
+    let remote_archive = join_remote_child(
+        target,
+        &format!(".jsh_up_{}_{}.tar.gz", name, suffix),
+    );
+    state
+        .audit
+        .log_transfer(sid, "UPLOAD(tar.gz)", local_path, &remote_archive);
+    if let Err(e) = cfs
+        .upload_local_file(&archive_path, &remote_archive, None)
+        .await
+    {
+        let _ = std::fs::remove_file(&archive_path);
+        return Err(format!("上传容器归档失败: {e}"));
+    }
+    let extract = format!(
+        "tar -xzf {} -C {}",
+        sh_quote_posix(&remote_archive),
+        sh_quote_posix(target)
+    );
+    let extract_res = cfs
+        .exec_script(&extract, std::time::Duration::from_secs(300))
+        .await;
+    let _ = cfs
+        .exec_script(
+            &format!("rm -f {}", sh_quote_posix(&remote_archive)),
+            std::time::Duration::from_secs(30),
+        )
+        .await;
+    let _ = std::fs::remove_file(&archive_path);
+    extract_res.map_err(|e| format!("容器内解压失败: {e}"))?;
+    Ok(format!(
+        "压缩上传完成：{name} → {target}（{size} 字节归档）"
+    ))
+}
+
+async fn container_download_compressed(
+    state: &AppState,
+    cfs: &crate::container_fs::ContainerFs,
+    sid: jsh_core::SessionId,
+    remote_path: &str,
+    local_dir: &str,
+) -> Result<String, String> {
+    let parent = match remote_path.rsplit_once('/') {
+        Some(("", _)) => "/",
+        Some((p, _)) => p,
+        None => ".",
+    };
+    let base = remote_path.rsplit('/').next().unwrap_or("data");
+    let suffix = unique_transfer_suffix();
+    let remote_archive =
+        join_remote_child(parent, &format!(".jsh_dl_{}_{}.tar.gz", base, suffix));
+    let pack = format!(
+        "tar -czf {} -C {} {}",
+        sh_quote_posix(&remote_archive),
+        sh_quote_posix(parent),
+        sh_quote_posix(base)
+    );
+    cfs.exec_script(&pack, std::time::Duration::from_secs(300))
+        .await
+        .map_err(|e| format!("容器内打包失败: {e}"))?;
+    let meta = match cfs.stat(&remote_archive).await {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = cfs
+                .exec_script(
+                    &format!("rm -f {}", sh_quote_posix(&remote_archive)),
+                    std::time::Duration::from_secs(30),
+                )
+                .await;
+            return Err(e.to_string());
+        }
+    };
+    let archive_path =
+        std::env::temp_dir().join(format!("jsh_dl_{}_{}.tar.gz", base, suffix));
+    let archive = archive_path.to_string_lossy().to_string();
+    state
+        .audit
+        .log_transfer(sid, "DOWNLOAD(tar.gz)", &archive, remote_path);
+    let downloaded = cfs
+        .download_remote_file(&remote_archive, &archive_path, None)
+        .await;
+    let _ = cfs
+        .exec_script(
+            &format!("rm -f {}", sh_quote_posix(&remote_archive)),
+            std::time::Duration::from_secs(30),
+        )
+        .await;
+    if let Err(e) = downloaded {
+        let _ = std::fs::remove_file(&archive_path);
+        return Err(format!("从容器下载归档失败: {e}"));
+    }
+    let count = match jsh_sftp::unpack_targz(&archive, local_dir) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(e.to_string());
+        }
+    };
+    let _ = std::fs::remove_file(&archive_path);
+    Ok(format!(
+        "压缩下载完成：{base} → {local_dir}（{count} 个条目，归档 {size} 字节）",
+        size = meta.size
+    ))
+}
+
 // ─── 压缩传输（tar.gz）───────────────────────────────────────────────────
 
 /// 等待传输任务进入终态。调用方必须在发送 StartTransfer **之前**订阅总线，
@@ -4855,6 +5387,9 @@ pub async fn upload_compressed_impl(
         .parse::<u64>()
         .map(jsh_core::SessionId)
         .map_err(|_| "无效会话")?;
+    if let Some(cfs) = state.runtime.container_fs(sid_num) {
+        return container_upload_compressed(state, &cfs, sid_num, local_path, remote_dir).await;
+    }
     let name = std::path::Path::new(&local_path)
         .file_name()
         .and_then(|n| n.to_str())
@@ -4985,6 +5520,9 @@ pub async fn download_compressed_impl(
         .parse::<u64>()
         .map(jsh_core::SessionId)
         .map_err(|_| "无效会话")?;
+    if let Some(cfs) = state.runtime.container_fs(sid_num) {
+        return container_download_compressed(state, &cfs, sid_num, remote_path, local_dir).await;
+    }
     // 绝对顶层路径（/foo）的父目录是空串，但 tar -C "" 会失败：还原为根目录。
     let parent = match remote_path.rsplit_once('/') {
         Some(("", _)) => "/",

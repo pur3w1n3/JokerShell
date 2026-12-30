@@ -138,6 +138,18 @@ pub enum TransferOp {
         from: std::path::PathBuf,
         to: std::path::PathBuf,
     },
+    /// 容器文件通道上传（exec 通道 stdin 流式写入容器内文件）。
+    ContainerUpload {
+        sid: SessionId,
+        local: std::path::PathBuf,
+        remote: String,
+    },
+    /// 容器文件通道下载（exec 通道 stdout 流式读取容器内文件）。
+    ContainerDownload {
+        sid: SessionId,
+        remote: String,
+        local: std::path::PathBuf,
+    },
 }
 
 /// 目录递归传输中的一个跳过/失败条目（路径 + 原因，供桌面展示完整统计）。

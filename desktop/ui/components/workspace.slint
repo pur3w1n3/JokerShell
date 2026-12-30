@@ -1649,13 +1649,13 @@ export component WorkspacePage inherits Rectangle {
                 active: root.right-panel == 4;
                 clicked => { root.toggle-panel(4); }
             }
-            SideBtn {
+            if !root.container-window : SideBtn {
                 icon-name: "package";
                 tip: "容器管理：自动发现并进入 Docker / Podman / Kubernetes 容器与 Proxmox 虚拟机";
                 active: root.right-panel == 5;
                 clicked => { root.toggle-panel(5); }
             }
-            SideBtn {
+            if !root.container-window : SideBtn {
                 icon-name: "grid";
                 tip: "隐藏 Shell：自动发现并附加 tmux / screen / herdr 会话";
                 active: root.right-panel == 6;
@@ -2317,7 +2317,7 @@ export component WorkspacePage inherits Rectangle {
                         MiniBtn { icon-name: "pencil"; tip: "重命名"; btn-size: 24px; icon-size: 13px; tint: Theme.txt2; clicked => { root.file-rename(); } }
                         MiniBtn { icon-name: "upload"; tip: "上传 / 本地复制"; btn-size: 24px; icon-size: 13px; tint: Theme.txt2; clicked => { root.file-upload(); } }
                         if root.file-mode == "ftp" || root.file-mode == "smb" : MiniBtn { icon-name: "folder"; tip: "上传本地文件夹到此处（递归）"; btn-size: 24px; icon-size: 13px; tint: Theme.txt2; clicked => { root.file-upload-dir(); } }
-                        if root.file-mode == "sftp" : MiniBtn { icon-name: "folder"; tip: "压缩上传本地文件夹（tar.gz）"; btn-size: 24px; icon-size: 13px; tint: Theme.txt2; clicked => { root.file-compress-upload(); } }
+                        if root.file-mode == "sftp" || root.file-mode == "container" : MiniBtn { icon-name: "folder"; tip: "压缩上传本地文件夹（tar.gz）"; btn-size: 24px; icon-size: 13px; tint: Theme.txt2; clicked => { root.file-compress-upload(); } }
                         MiniBtn { icon-name: "download"; tip: "下载 / 本地复制"; btn-size: 24px; icon-size: 13px; tint: Theme.txt2; clicked => { root.file-download(); } }
                         MiniBtn { icon-name: "trash"; tip: "删除所选"; btn-size: 24px; icon-size: 13px; tint: Theme.txt2; hover-tint: Theme.danger; clicked => { root.file-delete(); } }
                         Rectangle { width: 1px; height: 14px; background: Theme.line.with-alpha(0.7); }

@@ -2324,7 +2324,7 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
             Ok(command) => {
                 let title = format!("{} [{}]", container.name, container.kind.tag());
                 let name = container.name.clone();
-                if open_container_window(ui, st, title, command) {
+                if open_container_window(ui, st, title, command, container.clone()) {
                     notify(
                         ui,
                         &st.toast_gen,

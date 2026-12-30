@@ -529,8 +529,8 @@ fn handle_ui_event(
                             st.backend.spawn_set_active(Some(sid));
                         }
                     }
+                    init_session_files(st, idx);
                     if !st.container_window {
-                        init_session_files(st, idx);
                         let _ = request_host_targets(st, idx, false);
                     }
                     *need_home = true;
@@ -646,8 +646,8 @@ fn handle_ui_event(
                             st.backend.spawn_set_active(Some(sid));
                         }
                     }
+                    init_session_files(st, idx);
                     if !st.container_window {
-                        init_session_files(st, idx);
                         let _ = request_host_targets(st, idx, false);
                     }
                     *need_home = true;
@@ -706,8 +706,8 @@ fn handle_ui_event(
                         let idx = st.sessions.len() - 1;
                         terminal::ensure_terminal(st, idx, Some(orphan));
                         crate::graphics::on_session_ready(st, idx);
+                        init_session_files(st, idx);
                         if !st.container_window {
-                            init_session_files(st, idx);
                             let _ = request_host_targets(st, idx, false);
                         }
                         st.active_sid = tab_id;

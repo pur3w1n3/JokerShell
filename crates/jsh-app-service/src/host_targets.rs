@@ -199,6 +199,64 @@ impl HostContainer {
         }
     }
 
+    /// 构造在容器内执行一段 POSIX sh 脚本的远端命令（独立 exec 通道，无 TTY）。
+    ///
+    /// 供容器文件通道（列目录 / 读写 / 上传下载）复用当前 SSH 连接，而不是走宿主
+    /// 的 SFTP 子系统。Proxmox 虚拟机的串口控制台无法非交互执行命令，因此不支持。
+    pub fn file_channel_command(&self, script: &str) -> Result<String, String> {
+        let name = if self.name.is_empty() {
+            &self.id
+        } else {
+            &self.name
+        };
+        if self.kind.is_proxmox() && !self.node.is_empty() {
+            return Err(format!(
+                "{name} 运行在节点 {}，请先连接到该节点再访问容器文件",
+                self.node
+            ));
+        }
+        if self.kind == HostContainerKind::ProxmoxVm {
+            return Err(format!(
+                "{name} 是虚拟机串口控制台，不支持容器文件通道；请将其作为 SSH 主机连接后使用文件面板"
+            ));
+        }
+        if !is_container_id(self.kind, &self.id) {
+            return Err(format!("{name} 的 ID 格式无效"));
+        }
+        let quoted_script = shell_quote(script);
+        match self.kind {
+            HostContainerKind::Docker => Ok(format!(
+                "docker exec -i {} /bin/sh -c {}",
+                self.id, quoted_script
+            )),
+            HostContainerKind::Podman => Ok(format!(
+                "podman exec -i {} /bin/sh -c {}",
+                self.id, quoted_script
+            )),
+            HostContainerKind::ProxmoxLxc => Ok(format!(
+                "/usr/sbin/pct exec {} -- /bin/sh -c {}",
+                self.id, quoted_script
+            )),
+            HostContainerKind::Kubernetes => {
+                if !is_kube_namespace(&self.namespace)
+                    || !is_kube_pod(&self.pod)
+                    || !is_kube_container(&self.container)
+                {
+                    return Err(format!("{name} 的 Kubernetes 定位信息无效"));
+                }
+                let args = format!(
+                    "exec -i -n {} {} -c {} -- /bin/sh -c {}",
+                    shell_quote(&self.namespace),
+                    shell_quote(&self.pod),
+                    shell_quote(&self.container),
+                    quoted_script
+                );
+                Ok(kube_shell_command(&args))
+            }
+            HostContainerKind::ProxmoxVm => unreachable!("handled above"),
+        }
+    }
+
     /// 构造启动 / 停止 / 重启该容器或虚拟机的远端命令。
     pub fn action_command(&self, action: HostContainerAction) -> Result<String, String> {
         let name = if self.name.is_empty() {
@@ -1452,6 +1510,78 @@ There is a screen on:
             }
         };
         assert!(bad_tmux.attach_command().is_err());
+    }
+
+    #[test]
+    fn container_file_channel_commands_are_built_safely() {
+        let docker = HostContainer {
+            kind: HostContainerKind::Docker,
+            id: "abcdef012345".into(),
+            name: "nginx".into(),
+            about: String::new(),
+            status: "Up".into(),
+            running: true,
+            node: String::new(),
+            has_serial: false,
+            namespace: String::new(),
+            pod: String::new(),
+            container: String::new(),
+        };
+        let cmd = docker.file_channel_command("echo 'hi'").unwrap();
+        assert_eq!(
+            cmd,
+            "docker exec -i abcdef012345 /bin/sh -c 'echo '\\''hi'\\'''"
+        );
+
+        let podman = HostContainer {
+            kind: HostContainerKind::Podman,
+            ..docker.clone()
+        };
+        assert!(podman
+            .file_channel_command("true")
+            .unwrap()
+            .starts_with("podman exec -i abcdef012345 /bin/sh -c "));
+
+        let lxc = HostContainer {
+            kind: HostContainerKind::ProxmoxLxc,
+            id: "100".into(),
+            name: "web".into(),
+            ..docker.clone()
+        };
+        assert!(lxc
+            .file_channel_command("true")
+            .unwrap()
+            .starts_with("/usr/sbin/pct exec 100 -- /bin/sh -c "));
+
+        let k8s = HostContainer {
+            kind: HostContainerKind::Kubernetes,
+            id: "prod/web-7d9f".into(),
+            name: "web-7d9f".into(),
+            namespace: "prod".into(),
+            pod: "web-7d9f".into(),
+            container: "nginx".into(),
+            ..docker.clone()
+        };
+        let kcmd = k8s.file_channel_command("true").unwrap();
+        assert!(kcmd.contains("kubectl exec -i -n"));
+        assert!(kcmd.contains("'prod'"));
+        assert!(kcmd.contains("'web-7d9f'"));
+        assert!(kcmd.contains("'nginx'"));
+        assert!(kcmd.contains("/bin/sh -c"));
+
+        let vm = HostContainer {
+            kind: HostContainerKind::ProxmoxVm,
+            id: "200".into(),
+            name: "win".into(),
+            ..docker.clone()
+        };
+        assert!(vm.file_channel_command("true").unwrap_err().contains("不支持"));
+
+        let bad = HostContainer {
+            id: "abc; rm -rf /".into(),
+            ..docker
+        };
+        assert!(bad.file_channel_command("true").is_err());
     }
 
     #[test]

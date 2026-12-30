@@ -15,6 +15,7 @@ pub mod ai_agent;
 pub mod audit;
 pub mod clipboard_files;
 pub mod commands;
+mod container_fs;
 pub mod data_migration;
 pub mod ftp;
 pub mod gfx_hub;
