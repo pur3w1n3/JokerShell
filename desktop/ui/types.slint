@@ -236,9 +236,9 @@ export struct ForwardRow {
     desc: string,
 }
 
-/// Auto-discovered container / VM row (Proxmox LXC/VM, Docker, Podman).
+/// Auto-discovered container / VM row (Proxmox LXC/VM, Docker, Podman, Kubernetes).
 export struct ContainerRow {
-    /// 0 Proxmox LXC / 1 Proxmox VM / 2 Docker / 3 Podman.
+    /// 0 Proxmox LXC / 1 Proxmox VM / 2 Docker / 3 Podman / 4 Kubernetes.
     kind-code: int,
     kind-label: string,
     id: string,

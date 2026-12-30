@@ -33,6 +33,7 @@ pub enum HostContainerKind {
     ProxmoxVm,
     Docker,
     Podman,
+    Kubernetes,
 }
 
 impl HostContainerKind {
@@ -43,6 +44,7 @@ impl HostContainerKind {
             HostContainerKind::ProxmoxVm => "Proxmox VM",
             HostContainerKind::Docker => "Docker",
             HostContainerKind::Podman => "Podman",
+            HostContainerKind::Kubernetes => "Kubernetes",
         }
     }
 
@@ -53,16 +55,18 @@ impl HostContainerKind {
             HostContainerKind::ProxmoxVm => "VM",
             HostContainerKind::Docker => "Docker",
             HostContainerKind::Podman => "Podman",
+            HostContainerKind::Kubernetes => "K8S",
         }
     }
 
-    /// Slint 列表行里的颜色/图标编号：0 LXC / 1 VM / 2 Docker / 3 Podman。
+    /// Slint 列表行里的颜色/图标编号：0 LXC / 1 VM / 2 Docker / 3 Podman / 4 Kubernetes。
     pub fn code(self) -> i32 {
         match self {
             HostContainerKind::ProxmoxLxc => 0,
             HostContainerKind::ProxmoxVm => 1,
             HostContainerKind::Docker => 2,
             HostContainerKind::Podman => 3,
+            HostContainerKind::Kubernetes => 4,
         }
     }
 
@@ -86,6 +90,13 @@ pub struct HostContainer {
     pub node: String,
     /// 虚拟机是否配置了串口控制台（`qm terminal` 需要）。
     pub has_serial: bool,
+    /// Kubernetes 命名空间 / Pod / 容器名（仅 Kubernetes 类型使用）。
+    #[serde(default)]
+    pub namespace: String,
+    #[serde(default)]
+    pub pod: String,
+    #[serde(default)]
+    pub container: String,
 }
 
 impl HostContainer {
@@ -96,7 +107,7 @@ impl HostContainer {
         } else {
             &self.name
         };
-        if !self.node.is_empty() {
+        if self.kind.is_proxmox() && !self.node.is_empty() {
             return Err(format!(
                 "{name} 运行在节点 {}，请先连接到该节点再进入",
                 self.node
@@ -105,7 +116,7 @@ impl HostContainer {
         if !self.running {
             return Err(format!("{name} 未在运行，无法进入"));
         }
-        if !is_container_id(self.kind, &self.id) {
+        if self.kind != HostContainerKind::Kubernetes && !is_container_id(self.kind, &self.id) {
             return Err(format!("{name} 的 ID 格式无效"));
         }
         match self.kind {
@@ -130,17 +141,32 @@ impl HostContainer {
                 "podman exec -it -e TERM=xterm-256color {} /bin/sh -c 'command -v bash >/dev/null 2>&1 && exec bash; exec sh'",
                 self.id
             )),
+            HostContainerKind::Kubernetes => {
+                if !is_kube_namespace(&self.namespace)
+                    || !is_kube_pod(&self.pod)
+                    || !is_kube_container(&self.container)
+                {
+                    return Err(format!("{name} 的 Kubernetes 定位信息无效"));
+                }
+                Ok(kube_exec_command(
+                    &self.namespace,
+                    &self.pod,
+                    &self.container,
+                ))
+            }
         }
     }
 
     /// 列表里的状态标签。
-    pub fn status_label(&self) -> &'static str {
+    pub fn status_label(&self) -> String {
         if self.running {
-            "运行中"
+            "运行中".to_string()
+        } else if self.kind == HostContainerKind::Kubernetes && !self.status.trim().is_empty() {
+            self.status.clone()
         } else if self.status.to_ascii_lowercase().contains("paused") {
-            "已暂停"
+            "已暂停".to_string()
         } else {
-            "已停止"
+            "已停止".to_string()
         }
     }
 }
@@ -210,18 +236,20 @@ impl HostShell {
 /// 输出以 `==look 1` 开始、`==done` 结束，各段以 `==<name>` /
 /// `==end <exit-code>` 包裹，供 [`parse_look_output`] 解析。
 pub const LOOK_SCRIPT: &str = r#"
-PATH="$PATH:/usr/sbin:/sbin"
+PATH="$PATH:/usr/local/bin:/usr/sbin:/sbin:/snap/bin"
 LC_ALL=C
 export PATH LC_ALL
 have() { command -v "$1" >/dev/null 2>&1; }
-run() { if have timeout; then timeout 10 "$@"; else "$@"; fi; }
-part() { name="$1"; shift; echo; echo "==$name"; run "$@"; code=$?; echo; echo "==end $code"; }
+run_for() { secs="$1"; shift; if have timeout; then timeout "$secs" "$@"; else "$@"; fi; }
+run() { run_for 10 "$@"; }
+part_for() { secs="$1"; name="$2"; shift 2; echo; echo "==$name"; run_for "$secs" "$@"; code=$?; echo; echo "==end $code"; }
+part() { part_for 10 "$@"; }
 echo "==look 1"
 part system cat /etc/os-release
 if have pvesh && have pct; then
   part node hostname
   part proxmox pveversion
-  part guests run pvesh get /cluster/resources --type vm --output-format json
+  part guests pvesh get /cluster/resources --type vm --output-format json
   for f in /etc/pve/lxc/*.conf /etc/pve/qemu-server/*.conf; do
     if [ -r "$f" ]; then
       part "config $f" sed -n '/^\[/q;/^ostype:/p;/^serial[0-9]:/p' "$f"
@@ -232,20 +260,29 @@ store="${XDG_DATA_HOME:-$HOME/.local/share}/containers/storage"
 [ "$(id -u)" = 0 ] && store=/var/lib/containers
 list='{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}'
 if have podman && [ -d "$store" ]; then
-  part podman run podman ps -a --format "$list"
+  part podman podman ps -a --format "$list"
 fi
 if have docker && ! run docker --version 2>/dev/null | grep -qi podman; then
-  part docker run docker ps -a --format "$list"
+  part docker docker ps -a --format "$list"
+fi
+if have kubectl; then
+  part_for 6 k8s kubectl get pods -A -o json --field-selector=status.phase!=Succeeded,status.phase!=Failed
+elif have k3s; then
+  part_for 6 k8s k3s kubectl get pods -A -o json --field-selector=status.phase!=Succeeded,status.phase!=Failed
+elif have microk8s; then
+  part_for 6 k8s microk8s kubectl get pods -A -o json --field-selector=status.phase!=Succeeded,status.phase!=Failed
+elif have k0s; then
+  part_for 6 k8s k0s kubectl get pods -A -o json --field-selector=status.phase!=Succeeded,status.phase!=Failed
 fi
 if have tmux; then
-  part tmux run tmux -u list-sessions -F '#{session_id} #{session_name}'
+  part tmux tmux -u list-sessions -F '#{session_id} #{session_name}'
 fi
 if have screen; then
-  part screen run screen -ls
+  part screen screen -ls
 fi
 PATH="$PATH:$HOME/.local/bin"
 if have herdr; then
-  part herdr run herdr session list --json
+  part herdr herdr session list --json
 fi
 echo "==done"
 "#;
@@ -275,7 +312,57 @@ fn is_container_id(kind: HostContainerKind, id: &str) -> bool {
         HostContainerKind::Docker | HostContainerKind::Podman => {
             (12..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
         }
+        HostContainerKind::Kubernetes => {
+            let Some((ns, pod)) = id.split_once('/') else {
+                return false;
+            };
+            !pod.contains('/') && is_kube_namespace(ns) && is_kube_pod(pod)
+        }
     }
+}
+
+fn is_dns_label(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    if !bytes[bytes.len() - 1].is_ascii_lowercase() && !bytes[bytes.len() - 1].is_ascii_digit() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn is_kube_namespace(text: &str) -> bool {
+    is_dns_label(text)
+}
+
+fn is_kube_container(text: &str) -> bool {
+    is_dns_label(text)
+}
+
+fn is_kube_pod(text: &str) -> bool {
+    if text.is_empty() || text.len() > 253 {
+        return false;
+    }
+    text.split('.').all(is_dns_label)
+}
+
+fn kube_exec_command(namespace: &str, pod: &str, container: &str) -> String {
+    let args = format!(
+        "exec -it -n {} {} -c {} -- /bin/sh -c 'command -v bash >/dev/null 2>&1 && exec bash; exec sh'",
+        shell_quote(namespace),
+        shell_quote(pod),
+        shell_quote(container)
+    );
+    let script = format!(
+        "PATH=\"$PATH:/usr/local/bin:/usr/sbin:/sbin:/snap/bin\"; export PATH; if command -v kubectl >/dev/null 2>&1; then kubectl {args}; elif command -v k3s >/dev/null 2>&1; then k3s kubectl {args}; elif command -v microk8s >/dev/null 2>&1; then microk8s kubectl {args}; elif command -v k0s >/dev/null 2>&1; then k0s kubectl {args}; else echo '未找到 kubectl / k3s / microk8s / k0s，无法进入 Kubernetes 容器' >&2; fi"
+    );
+    format!("/bin/sh -c {}", shell_quote(&script))
 }
 
 fn is_shell_id(mux: HostMux, id: &str) -> bool {
@@ -419,6 +506,9 @@ fn parse_containers(kind: HostContainerKind, lines: &[String]) -> Vec<HostContai
             running,
             node: String::new(),
             has_serial: false,
+            namespace: String::new(),
+            pod: String::new(),
+            container: String::new(),
         });
     }
     out
@@ -459,7 +549,138 @@ fn parse_proxmox_guests(json: &str, current_node: &str) -> Vec<HostContainer> {
             node: if node == current_node { String::new() } else { node },
             has_serial: false,
             id,
+            namespace: String::new(),
+            pod: String::new(),
+            container: String::new(),
         });
+    }
+    out
+}
+
+fn parse_kubernetes_pods(json: &str) -> Vec<HostContainer> {
+    let Some(start) = json.find('{') else {
+        return Vec::new();
+    };
+    let Some(end) = json.rfind('}') else {
+        return Vec::new();
+    };
+    if end <= start {
+        return Vec::new();
+    }
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&json[start..=end]) else {
+        return Vec::new();
+    };
+    let Some(items) = root.get("items").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for pod in items {
+        let meta = pod.get("metadata");
+        let namespace = meta
+            .and_then(|m| m.get("namespace"))
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        let pod_name = meta
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !is_kube_namespace(namespace) || !is_kube_pod(pod_name) {
+            continue;
+        }
+        if meta
+            .and_then(|m| m.get("deletionTimestamp"))
+            .and_then(Value::as_str)
+            .is_some()
+        {
+            continue;
+        }
+        let status_obj = pod.get("status");
+        let phase = status_obj
+            .and_then(|s| s.get("phase"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(phase, "Succeeded" | "Failed") {
+            continue;
+        }
+        let statuses = status_obj
+            .and_then(|s| s.get("containerStatuses"))
+            .and_then(Value::as_array);
+        let Some(containers) = pod
+            .get("spec")
+            .and_then(|s| s.get("containers"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let multiple = containers.len() > 1;
+        for container in containers {
+            let cname = container
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !is_kube_container(cname) {
+                continue;
+            }
+            let image = container.get("image").and_then(Value::as_str).unwrap_or("");
+            let status_entry = statuses.and_then(|list| {
+                list.iter().find(|item| {
+                    item.get("name").and_then(Value::as_str) == Some(cname)
+                })
+            });
+            let mut running = false;
+            let mut status = if phase.is_empty() {
+                "Unknown".to_string()
+            } else {
+                phase.to_string()
+            };
+            if let Some(entry) = status_entry {
+                let state = entry.get("state");
+                if let Some(reason) = state
+                    .and_then(|s| s.get("waiting"))
+                    .and_then(|w| w.get("reason"))
+                    .and_then(Value::as_str)
+                {
+                    status = reason.to_string();
+                } else if let Some(reason) = state
+                    .and_then(|s| s.get("terminated"))
+                    .and_then(|t| t.get("reason"))
+                    .and_then(Value::as_str)
+                {
+                    status = reason.to_string();
+                } else if state.and_then(|s| s.get("running")).is_some() {
+                    running = phase.is_empty() || phase == "Running";
+                    if running {
+                        status = "Running".to_string();
+                    }
+                }
+            } else if phase == "Running" {
+                running = true;
+                status = "Running".to_string();
+            }
+            let display = if multiple {
+                format!("{pod_name}/{cname}")
+            } else {
+                pod_name.to_string()
+            };
+            let name = clean_text(&display);
+            out.push(HostContainer {
+                kind: HostContainerKind::Kubernetes,
+                id: format!("{namespace}/{pod_name}"),
+                name: if name.is_empty() {
+                    pod_name.to_string()
+                } else {
+                    name
+                },
+                about: clean_text(image),
+                status: clean_text(&status),
+                running,
+                node: String::new(),
+                has_serial: false,
+                namespace: namespace.to_string(),
+                pod: pod_name.to_string(),
+                container: cname.to_string(),
+            });
+        }
     }
     out
 }
@@ -572,7 +793,25 @@ fn looks_like_no_server(kind: &str, lines: &[String]) -> bool {
                 || joined.contains("no sessions")
         }
         "screen" => joined.contains("no sockets found"),
+        "k8s" => {
+            joined.contains("localhost:8080")
+                || joined.contains("no configuration has been provided")
+                || joined.contains("kubeconfig")
+                    && (joined.contains("no such file") || joined.contains("not found"))
+        }
         _ => false,
+    }
+}
+
+fn same_container(a: &HostContainer, b: &HostContainer) -> bool {
+    if a.kind != b.kind {
+        return false;
+    }
+    match a.kind {
+        HostContainerKind::Kubernetes => {
+            a.namespace == b.namespace && a.pod == b.pod && a.container == b.container
+        }
+        _ => a.id == b.id,
     }
 }
 
@@ -626,6 +865,19 @@ pub fn parse_look_output(output: &str) -> Option<HostTargets> {
                     found.containers.extend(parse_containers(kind, &part.body));
                 } else if !silent_code(&part.code) {
                     notes.push(format!("{} 无权限或未运行，无法列出容器", kind.label()));
+                }
+            }
+            "k8s" => {
+                if part.code == "0" {
+                    found
+                        .containers
+                        .extend(parse_kubernetes_pods(&part.body.join("\n")));
+                } else if part.code == "124" {
+                    notes.push("Kubernetes 列表获取超时（集群响应慢或 Pod 数量较多）".to_string());
+                } else if !silent_code(&part.code)
+                    && !looks_like_no_server("k8s", &part.body)
+                {
+                    notes.push("Kubernetes 无权限或未配置 kubeconfig，无法列出 Pod".to_string());
                 }
             }
             "tmux" | "screen" | "herdr" => {
@@ -729,9 +981,7 @@ pub fn parse_look_output(output: &str) -> Option<HostTargets> {
         ((!a.kind.is_proxmox()), a_num, a.kind.code(), a_name)
             .cmp(&((!b.kind.is_proxmox()), b_num, b.kind.code(), b_name))
     });
-    found
-        .containers
-        .dedup_by(|a, b| a.kind == b.kind && a.id == b.id);
+    found.containers.dedup_by(|a, b| same_container(a, b));
     found.containers.truncate(MOST);
 
     found.shells.sort_by(|a, b| {
@@ -809,6 +1059,103 @@ There is a screen on:
 "#;
 
     #[test]
+    fn look_script_wraps_commands_only_once() {
+        for line in [
+            "part guests pvesh get",
+            "part podman podman ps",
+            "part docker docker ps",
+            "part tmux tmux -u list-sessions",
+            "part screen screen -ls",
+            "part herdr herdr session list",
+        ] {
+            assert!(LOOK_SCRIPT.lines().any(|l| l.trim_start().starts_with(line)), "missing: {line}");
+        }
+        assert!(!LOOK_SCRIPT.contains("part guests run "));
+        assert!(!LOOK_SCRIPT.contains("part podman run "));
+        assert!(!LOOK_SCRIPT.contains("part docker run "));
+        assert!(!LOOK_SCRIPT.contains("part tmux run "));
+        assert!(!LOOK_SCRIPT.contains("part screen run "));
+        assert!(!LOOK_SCRIPT.contains("part herdr run "));
+        assert!(LOOK_SCRIPT.contains("part_for 6 k8s kubectl get pods -A -o json"));
+        assert!(LOOK_SCRIPT.contains("part_for 6 k8s k3s kubectl get pods -A -o json"));
+        assert!(LOOK_SCRIPT.contains("part_for 6 k8s microk8s kubectl get pods -A -o json"));
+    }
+
+    #[test]
+    fn parses_kubernetes_pods_and_builds_exec() {
+        let json = r#"{
+          "items": [
+            {
+              "metadata": {"name": "web-7d9f", "namespace": "prod"},
+              "spec": {"containers": [{"name": "nginx", "image": "nginx:1.27"}]},
+              "status": {"phase": "Running", "containerStatuses": [{"name": "nginx", "state": {"running": {}}}]}
+            },
+            {
+              "metadata": {"name": "api-1", "namespace": "default"},
+              "spec": {"containers": [
+                {"name": "app", "image": "app:1"},
+                {"name": "sidecar", "image": "envoy:1"}
+              ]},
+              "status": {"phase": "Running", "containerStatuses": [
+                {"name": "app", "state": {"running": {}}},
+                {"name": "sidecar", "state": {"waiting": {"reason": "CrashLoopBackOff"}}}
+              ]}
+            },
+            {
+              "metadata": {"name": "job-done", "namespace": "default"},
+              "spec": {"containers": [{"name": "job", "image": "busybox"}]},
+              "status": {"phase": "Succeeded"}
+            },
+            {
+              "metadata": {"name": "bad;name", "namespace": "default"},
+              "spec": {"containers": [{"name": "x", "image": "x"}]},
+              "status": {"phase": "Running"}
+            }
+          ]
+        }"#;
+        let pods = parse_kubernetes_pods(json);
+        assert_eq!(pods.len(), 3);
+        assert_eq!(pods[0].kind, HostContainerKind::Kubernetes);
+        assert_eq!(pods[0].name, "web-7d9f");
+        assert_eq!(pods[0].id, "prod/web-7d9f");
+        assert!(pods[0].running);
+        let web_cmd = pods[0].enter_command().unwrap();
+        assert!(web_cmd.starts_with("/bin/sh -c '"));
+        assert!(web_cmd.contains("kubectl exec -it -n"));
+        assert!(web_cmd.contains("'prod'") || web_cmd.contains("prod"));
+        assert!(web_cmd.contains("web-7d9f"));
+        assert!(web_cmd.contains("nginx"));
+        assert_eq!(pods[1].name, "api-1/app");
+        assert!(pods[1].running);
+        assert_eq!(pods[2].name, "api-1/sidecar");
+        assert!(!pods[2].running);
+        assert_eq!(pods[2].status, "CrashLoopBackOff");
+        assert_eq!(pods[2].status_label(), "CrashLoopBackOff");
+
+        // kubectl/plugin warnings on stderr are merged into part.body before JSON.
+        let warned = format!(
+            "WARNING: Kubernetes configuration file is group-readable. This is insecure.\n{json}\n"
+        );
+        assert_eq!(parse_kubernetes_pods(&warned).len(), 3);
+
+        let out = format!(
+            "==look 1\n\n==system\nNAME=\"Ubuntu\"\n==end 0\n\n==k8s\n{}\n==end 0\n\n==done\n",
+            warned
+        );
+        let parsed = parse_look_output(&out).unwrap();
+        assert_eq!(parsed.containers.len(), 3);
+        assert!(parsed.notes.is_empty());
+    }
+
+    #[test]
+    fn kubernetes_timeout_produces_note() {
+        let out = "==look 1\n\n==system\nNAME=\"Ubuntu\"\n==end 0\n\n==k8s\n\n==end 124\n\n==done\n";
+        let parsed = parse_look_output(out).unwrap();
+        assert!(parsed.containers.is_empty());
+        assert!(parsed.notes.iter().any(|n| n.contains("超时")));
+    }
+
+    #[test]
     fn parses_full_look_output() {
         let found = parse_look_output(SAMPLE).expect("sample must parse");
         assert!(found.system.contains("Proxmox VE 9.1.6"));
@@ -876,6 +1223,9 @@ There is a screen on:
             running: true,
             node: String::new(),
             has_serial: false,
+            namespace: String::new(),
+            pod: String::new(),
+            container: String::new(),
         };
         assert_eq!(
             lxc.enter_command().unwrap(),
@@ -896,6 +1246,9 @@ There is a screen on:
             running: true,
             node: String::new(),
             has_serial: false,
+            namespace: String::new(),
+            pod: String::new(),
+            container: String::new(),
         };
         assert!(vm.enter_command().unwrap_err().contains("串口"));
         let vm_serial = HostContainer {
@@ -913,15 +1266,49 @@ There is a screen on:
             running: true,
             node: String::new(),
             has_serial: false,
+            namespace: String::new(),
+            pod: String::new(),
+            container: String::new(),
         };
         let cmd = docker.enter_command().unwrap();
         assert!(cmd.starts_with("docker exec -it -e TERM=xterm-256color abcdef012345 "));
 
         let bad = HostContainer {
             id: "abc; rm -rf /".into(),
-            ..docker
+            ..docker.clone()
         };
         assert!(bad.enter_command().unwrap_err().contains("ID"));
+
+        let k8s = HostContainer {
+            kind: HostContainerKind::Kubernetes,
+            id: "prod/web-7d9f".into(),
+            name: "web-7d9f".into(),
+            about: "nginx:1.27".into(),
+            status: "Running".into(),
+            running: true,
+            node: String::new(),
+            has_serial: false,
+            namespace: "prod".into(),
+            pod: "web-7d9f".into(),
+            container: "nginx".into(),
+        };
+        let kcmd = k8s.enter_command().unwrap();
+        assert!(kcmd.starts_with("/bin/sh -c '"));
+        assert!(kcmd.contains("kubectl exec -it -n"));
+        assert!(kcmd.contains("web-7d9f"));
+        assert!(kcmd.contains("nginx"));
+        assert!(kcmd.contains("k3s kubectl exec"));
+        assert!(kcmd.contains("PATH="));
+        let bad_k8s = HostContainer {
+            container: "nginx; rm -rf /".into(),
+            ..k8s.clone()
+        };
+        assert!(bad_k8s.enter_command().is_err());
+        let stopped_k8s = HostContainer {
+            running: false,
+            ..k8s
+        };
+        assert!(stopped_k8s.enter_command().is_err());
 
         let tmux = HostShell {
             mux: HostMux::Tmux,

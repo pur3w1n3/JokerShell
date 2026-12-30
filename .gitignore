@@ -13,6 +13,12 @@ target/*.ppm
 target/*_ui.png
 _smoke_out.txt
 _smoke_err.txt
+shot-*.png
+shot-data/
+shot.out
+shot.err
+views.txt
+views.err
 
 # 本地 smoke / 测试遗留（scripts/smoke.ps1 使用下划线前缀）
 smoke_out.txt
