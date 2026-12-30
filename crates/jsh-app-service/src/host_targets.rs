@@ -75,6 +75,49 @@ impl HostContainerKind {
     }
 }
 
+/// 对已发现的容器 / 虚拟机执行的生命周期操作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostContainerAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl HostContainerAction {
+    pub fn from_code(code: i32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Start),
+            1 => Some(Self::Stop),
+            2 => Some(Self::Restart),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Start => "启动",
+            Self::Stop => "停止",
+            Self::Restart => "重启",
+        }
+    }
+
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+        }
+    }
+
+    fn proxmox_verb(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "reboot",
+        }
+    }
+}
+
 /// 一个可展示的容器 / 虚拟机。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostContainer {
@@ -153,6 +196,69 @@ impl HostContainer {
                     &self.pod,
                     &self.container,
                 ))
+            }
+        }
+    }
+
+    /// 构造启动 / 停止 / 重启该容器或虚拟机的远端命令。
+    pub fn action_command(&self, action: HostContainerAction) -> Result<String, String> {
+        let name = if self.name.is_empty() {
+            &self.id
+        } else {
+            &self.name
+        };
+        match self.kind {
+            HostContainerKind::Kubernetes => {
+                if action != HostContainerAction::Restart {
+                    return Err(format!(
+                        "{name}：Kubernetes 不支持直接{}容器，请通过工作负载扩缩容或删除 Pod 处理",
+                        action.label()
+                    ));
+                }
+                if !is_kube_namespace(&self.namespace)
+                    || !is_kube_pod(&self.pod)
+                    || !is_kube_container(&self.container)
+                {
+                    return Err(format!("{name} 的 Kubernetes 定位信息无效"));
+                }
+                let args = format!(
+                    "delete pod -n {} {} --wait=false",
+                    shell_quote(&self.namespace),
+                    shell_quote(&self.pod)
+                );
+                Ok(kube_shell_command(&args))
+            }
+            HostContainerKind::ProxmoxLxc | HostContainerKind::ProxmoxVm => {
+                if !self.node.is_empty() {
+                    return Err(format!(
+                        "{name} 运行在节点 {}，请先连接到该节点再操作",
+                        self.node
+                    ));
+                }
+                if !is_container_id(self.kind, &self.id) {
+                    return Err(format!("{name} 的 ID 格式无效"));
+                }
+                let bin = if self.kind == HostContainerKind::ProxmoxLxc {
+                    "/usr/sbin/pct"
+                } else {
+                    "/usr/sbin/qm"
+                };
+                Ok(format!(
+                    "{bin} {} {}",
+                    action.proxmox_verb(),
+                    self.id
+                ))
+            }
+            HostContainerKind::Docker | HostContainerKind::Podman => {
+                if !is_container_id(self.kind, &self.id) {
+                    return Err(format!("{name} 的 ID 格式无效"));
+                }
+                let bin = if self.kind == HostContainerKind::Docker {
+                    "docker"
+                } else {
+                    "podman"
+                };
+                Ok(format!("{bin} {} {}", action.verb(), self.id))
             }
         }
     }
@@ -359,8 +465,12 @@ fn kube_exec_command(namespace: &str, pod: &str, container: &str) -> String {
         shell_quote(pod),
         shell_quote(container)
     );
+    kube_shell_command(&args)
+}
+
+fn kube_shell_command(args: &str) -> String {
     let script = format!(
-        "PATH=\"$PATH:/usr/local/bin:/usr/sbin:/sbin:/snap/bin\"; export PATH; if command -v kubectl >/dev/null 2>&1; then kubectl {args}; elif command -v k3s >/dev/null 2>&1; then k3s kubectl {args}; elif command -v microk8s >/dev/null 2>&1; then microk8s kubectl {args}; elif command -v k0s >/dev/null 2>&1; then k0s kubectl {args}; else echo '未找到 kubectl / k3s / microk8s / k0s，无法进入 Kubernetes 容器' >&2; fi"
+        "PATH=\"$PATH:/usr/local/bin:/usr/sbin:/sbin:/snap/bin\"; export PATH; if command -v kubectl >/dev/null 2>&1; then kubectl {args}; elif command -v k3s >/dev/null 2>&1; then k3s kubectl {args}; elif command -v microk8s >/dev/null 2>&1; then microk8s kubectl {args}; elif command -v k0s >/dev/null 2>&1; then k0s kubectl {args}; else echo '未找到 kubectl / k3s / microk8s / k0s，无法执行 Kubernetes 操作' >&2; exit 127; fi"
     );
     format!("/bin/sh -c {}", shell_quote(&script))
 }
@@ -1337,6 +1447,85 @@ There is a screen on:
             }
         };
         assert!(bad_tmux.attach_command().is_err());
+    }
+
+    #[test]
+    fn container_actions_are_validated() {
+        let base = HostContainer {
+            kind: HostContainerKind::Docker,
+            id: "abcdef012345".into(),
+            name: "nginx".into(),
+            about: String::new(),
+            status: "Up 1 minute".into(),
+            running: true,
+            node: String::new(),
+            has_serial: false,
+            namespace: String::new(),
+            pod: String::new(),
+            container: String::new(),
+        };
+        assert_eq!(
+            base.action_command(HostContainerAction::Start).unwrap(),
+            "docker start abcdef012345"
+        );
+        assert_eq!(
+            base.action_command(HostContainerAction::Stop).unwrap(),
+            "docker stop abcdef012345"
+        );
+        assert_eq!(
+            base.action_command(HostContainerAction::Restart).unwrap(),
+            "docker restart abcdef012345"
+        );
+        let podman = HostContainer {
+            kind: HostContainerKind::Podman,
+            ..base.clone()
+        };
+        assert_eq!(
+            podman.action_command(HostContainerAction::Stop).unwrap(),
+            "podman stop abcdef012345"
+        );
+        let bad = HostContainer {
+            id: "abc; reboot".into(),
+            ..base.clone()
+        };
+        assert!(bad.action_command(HostContainerAction::Stop).is_err());
+
+        let lxc = HostContainer {
+            kind: HostContainerKind::ProxmoxLxc,
+            id: "100".into(),
+            name: "web".into(),
+            ..base.clone()
+        };
+        assert_eq!(
+            lxc.action_command(HostContainerAction::Start).unwrap(),
+            "/usr/sbin/pct start 100"
+        );
+        let vm = HostContainer {
+            kind: HostContainerKind::ProxmoxVm,
+            id: "200".into(),
+            name: "win".into(),
+            ..lxc.clone()
+        };
+        assert_eq!(
+            vm.action_command(HostContainerAction::Restart).unwrap(),
+            "/usr/sbin/qm reboot 200"
+        );
+
+        let k8s = HostContainer {
+            kind: HostContainerKind::Kubernetes,
+            id: "prod/web-7d9f".into(),
+            name: "web-7d9f".into(),
+            namespace: "prod".into(),
+            pod: "web-7d9f".into(),
+            container: "nginx".into(),
+            ..base
+        };
+        assert!(k8s.action_command(HostContainerAction::Start).is_err());
+        assert!(k8s.action_command(HostContainerAction::Stop).is_err());
+        let restart = k8s.action_command(HostContainerAction::Restart).unwrap();
+        assert!(restart.starts_with("/bin/sh -c '"));
+        assert!(restart.contains("delete pod"));
+        assert!(restart.contains("web-7d9f"));
     }
 
     #[test]

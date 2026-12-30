@@ -230,6 +230,7 @@ export component AppWindow inherits Window {
     in-out property <bool> ws-agent-forwarding: false;
     // right narrow panel: auto-discovered containers / hidden shell sessions
     in-out property <[ContainerRow]> ws-containers;
+    in-out property <string> ws-container-query: "";
     in-out property <[HiddenShellRow]> ws-hidden-shells;
     in-out property <bool> ws-host-targets-loading: false;
     in-out property <string> ws-host-targets-error: "";
@@ -891,6 +892,10 @@ export component AppWindow inherits Window {
     callback toggle-agent-forwarding();
     callback refresh-host-targets();
     callback container-activated(int);
+    callback container-query-edited(string);
+    callback container-start(int);
+    callback container-stop(int);
+    callback container-restart(int);
     callback hidden-shell-activated(int);
     callback ws-toggle-recording();
     callback ws-pick-term-theme(string);
@@ -1297,6 +1302,7 @@ export component AppWindow inherits Window {
                 forward-session-ready: root.ws-forward-session-ready;
                 agent-forwarding: root.ws-agent-forwarding;
                 containers: root.ws-containers;
+                container-query <=> root.ws-container-query;
                 hidden-shells: root.ws-hidden-shells;
                 host-targets-loading: root.ws-host-targets-loading;
                 host-targets-error: root.ws-host-targets-error;
@@ -1513,6 +1519,10 @@ export component AppWindow inherits Window {
                 toggle-agent-forwarding => { root.toggle-agent-forwarding(); }
                 refresh-host-targets => { root.refresh-host-targets(); }
                 container-activated(i) => { root.container-activated(i); }
+                container-query-edited(t) => { root.container-query-edited(t); }
+                container-start(i) => { root.container-start(i); }
+                container-stop(i) => { root.container-stop(i); }
+                container-restart(i) => { root.container-restart(i); }
                 hidden-shell-activated(i) => { root.hidden-shell-activated(i); }
                 toggle-recording => { root.ws-toggle-recording(); }
                 pick-term-theme(id) => { root.ws-pick-term-theme(id); }

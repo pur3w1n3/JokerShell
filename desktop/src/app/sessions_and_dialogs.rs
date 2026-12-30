@@ -1389,6 +1389,7 @@ fn event_primary_sid(ev: &UiEvent) -> Option<String> {
         | UiEvent::DirListFailed { session_id, .. }
         | UiEvent::SudoState { session_id, .. }
         | UiEvent::HostTargets { session_id, .. }
+        | UiEvent::HostTargetsAction { session_id, .. }
         | UiEvent::RdpClipboard { session_id, .. }
         | UiEvent::RdpFiles { session_id, .. } => Some(session_id.clone()),
         UiEvent::DirListing { session_id, .. } => session_id.clone(),

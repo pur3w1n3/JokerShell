@@ -248,6 +248,11 @@ export struct ContainerRow {
     running: bool,
     enterable: bool,
     tip: string,
+    /// Index into the unfiltered HostTargets.containers list (stable under search).
+    source-index: int,
+    can-start: bool,
+    can-stop: bool,
+    can-restart: bool,
 }
 
 /// Auto-discovered hidden shell session row (tmux / screen / herdr).

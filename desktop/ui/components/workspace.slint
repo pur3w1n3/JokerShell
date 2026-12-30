@@ -719,6 +719,64 @@ component PaneLeafHost inherits Rectangle {
 }
 
 // 首页紧凑标签条（存在后台会话时显示，对应现版 ConnectionsPage 顶部的 compact TabBar）。
+component ContainerActionBtn inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-name;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    in property <string> tip;
+    callback clicked();
+
+    height: 22px;
+    horizontal-stretch: 1;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.enabled && ta.has-hover
+        ? (root.danger ? Theme.danger.with-alpha(0.55) : Theme.accent.with-alpha(0.5))
+        : Theme.line.with-alpha(0.65);
+    background: !root.enabled
+        ? transparent
+        : (ta.has-hover
+            ? (root.danger ? Theme.danger.with-alpha(0.12) : Theme.accent-dim)
+            : Theme.panel.with-alpha(0.5));
+    opacity: root.enabled ? 1.0 : 0.42;
+
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+    Tooltip { text: @markdown("\{root.tip}"); }
+    HorizontalLayout {
+        alignment: center;
+        x: 4px;
+        y: 0;
+        width: parent.width - 8px;
+        height: parent.height;
+        spacing: 4px;
+        cross-axis-alignment: center;
+        Icon {
+            name: root.icon-name;
+            size: 11px;
+            stroke-w: 1.3px;
+            tint: !root.enabled
+                ? Theme.txt3
+                : (root.danger && ta.has-hover
+                    ? Theme.danger
+                    : (ta.has-hover ? Theme.accent : Theme.txt2));
+        }
+        Text {
+            text: root.label;
+            font-size: 9.5px * Theme.text-scale;
+            font-weight: 600;
+            color: !root.enabled
+                ? Theme.txt3
+                : (root.danger && ta.has-hover
+                    ? Theme.danger
+                    : (ta.has-hover ? Theme.accent : Theme.txt2));
+        }
+    }
+}
+
 export component CompactTabBar inherits Rectangle {
     in property <[TabItem]> tabs;
     in property <int> session-count: 0;
@@ -1104,6 +1162,7 @@ export component WorkspacePage inherits Rectangle {
     in property <bool> agent-forwarding: false;
     // right narrow panel: auto-discovered containers / hidden shell sessions
     in property <[ContainerRow]> containers;
+    in-out property <string> container-query: "";
     in property <[HiddenShellRow]> hidden-shells;
     in property <bool> host-targets-loading: false;
     in property <string> host-targets-error: "";
@@ -1318,6 +1377,10 @@ export component WorkspacePage inherits Rectangle {
     callback toggle-agent-forwarding();
     callback refresh-host-targets();
     callback container-activated(int);
+    callback container-query-edited(string);
+    callback container-start(int);
+    callback container-stop(int);
+    callback container-restart(int);
     callback hidden-shell-activated(int);
 
     callback term-pointer(float, float, PointerEvent);
@@ -5047,11 +5110,61 @@ export component WorkspacePage inherits Rectangle {
                 }
 
                 // ── 容器管理（Proxmox / Docker / Podman）──────────────────
-                if root.right-panel == 5 : ScrollView {
+                // Container search bar (fixed above the scrollable container list).
+                if root.right-panel == 5 : Rectangle {
                     x: 10px;
                     y: 38px;
                     width: parent.width - 20px;
-                    height: parent.height - 46px;
+                    height: 32px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: cquery.has-focus ? Theme.accent.with-alpha(0.6) : Theme.line.with-alpha(0.8);
+                    background: Theme.input.with-alpha(0.8);
+                    opacity: root.host-targets-ready ? 1.0 : 0.55;
+
+                    HorizontalLayout {
+                        x: 8px;
+                        y: 0;
+                        width: parent.width - 16px;
+                        height: parent.height;
+                        spacing: 6px;
+                        cross-axis-alignment: center;
+                        Icon { name: "search"; size: 12px; tint: Theme.txt3; }
+                        cquery := TextField {
+                            text <=> root.container-query;
+                            placeholder: "搜索容器 / 镜像 / ID / 状态";
+                            framed: false;
+                            font-size: 11;
+                            horizontal-stretch: 1;
+                            enabled: root.host-targets-ready;
+                            edited(t) => { root.container-query-edited(t); }
+                        }
+                        if root.container-query != "" : Rectangle {
+                            width: 20px;
+                            height: 20px;
+                            border-radius: 5px;
+                            background: cq-clear.has-hover ? Theme.raised : transparent;
+                            cq-clear := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.container-query = ""; root.container-query-edited(""); }
+                            }
+                            Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: "close";
+                                size: 10px;
+                                stroke-w: 1.25px;
+                                tint: cq-clear.has-hover ? Theme.txt1 : Theme.txt3;
+                            }
+                        }
+                    }
+                }
+
+                if root.right-panel == 5 : ScrollView {
+                    x: 10px;
+                    y: 76px;
+                    width: parent.width - 20px;
+                    height: parent.height - 84px;
                     vertical-scrollbar-policy: as-needed;
                     horizontal-scrollbar-policy: always-off;
 
@@ -5189,9 +5302,17 @@ export component WorkspacePage inherits Rectangle {
                                 width: parent.width - 24px;
                                 height: parent.height - 16px;
                                 spacing: 4px;
-                                Text { text: "未发现容器或虚拟机"; font-size: 11px * Theme.text-scale; font-weight: 600; color: Theme.txt1; horizontal-alignment: center; }
                                 Text {
-                                    text: "已自动探测 docker / podman / kubectl（Kubernetes）及 Proxmox pct & qm。目标未安装对应工具或当前用户无权限时不会显示。";
+                                    text: root.container-query == "" ? "未发现容器或虚拟机" : "没有匹配的容器";
+                                    font-size: 11px * Theme.text-scale;
+                                    font-weight: 600;
+                                    color: Theme.txt1;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: root.container-query == ""
+                                        ? "已自动探测 docker / podman / kubectl（Kubernetes）及 Proxmox pct & qm。目标未安装对应工具或当前用户无权限时不会显示。"
+                                        : "试试更换搜索关键词，或点击搜索框右侧的 × 清空筛选条件。";
                                     font-size: 9.5px * Theme.text-scale;
                                     color: Theme.txt3;
                                     horizontal-alignment: center;
@@ -5211,7 +5332,7 @@ export component WorkspacePage inherits Rectangle {
                             background: (c.enterable && cta.has-hover) ? Theme.accent.with-alpha(0.08) : Theme.panel.with-alpha(0.78);
                             cta := TouchArea {
                                 mouse-cursor: c.enterable ? pointer : default;
-                                clicked => { if (c.enterable) { root.container-activated(idx); } }
+                                clicked => { if (c.enterable) { root.container-activated(c.source-index); } }
                             }
                             Tooltip { text: @markdown("\{c.tip}"); }
                             crow := VerticalLayout {
@@ -5282,6 +5403,38 @@ export component WorkspacePage inherits Rectangle {
                                         name: "chevron-right";
                                         size: 12px;
                                         tint: cta.has-hover ? Theme.accent : Theme.txt3;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    width: parent.width;
+                                    spacing: 4px;
+                                    ContainerActionBtn {
+                                        label: "启动";
+                                        icon-name: "play";
+                                        enabled: c.can-start;
+                                        tip: c.kind-code == 4
+                                            ? "Kubernetes 不支持直接启动容器，请通过工作负载扩缩容"
+                                            : "启动容器";
+                                        clicked => { root.container-start(c.source-index); }
+                                    }
+                                    ContainerActionBtn {
+                                        label: "停止";
+                                        icon-name: "square";
+                                        enabled: c.can-stop;
+                                        danger: true;
+                                        tip: c.kind-code == 4
+                                            ? "Kubernetes 不支持直接停止容器，请通过工作负载扩缩容"
+                                            : "停止容器";
+                                        clicked => { root.container-stop(c.source-index); }
+                                    }
+                                    ContainerActionBtn {
+                                        label: "重启";
+                                        icon-name: "refresh";
+                                        enabled: c.can-restart;
+                                        tip: c.kind-code == 4
+                                            ? "重启 Pod（删除 Pod 触发控制器重新创建）"
+                                            : "重启容器";
+                                        clicked => { root.container-restart(c.source-index); }
                                     }
                                 }
                             }

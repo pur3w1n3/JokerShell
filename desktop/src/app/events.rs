@@ -435,6 +435,22 @@ fn handle_ui_event(
                 }
             }
         }
+        UiEvent::HostTargetsAction {
+            token: _,
+            session_id,
+            action_label,
+            container_name,
+            result,
+        } => {
+            if let Some(idx) = session_index_by_sid(st, &session_id) {
+                match result {
+                    Ok(()) => toasts.push(format!("已{action_label} {container_name}")),
+                    Err(e) => toasts.push(format!("{action_label} {container_name} 失败：{e}")),
+                }
+                let _ = request_host_targets(st, idx, true);
+                *need_ws = true;
+            }
+        }
         UiEvent::SessionReady {
             session_id,
             profile_id,

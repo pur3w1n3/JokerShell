@@ -423,6 +423,14 @@ pub enum UiEvent {
         session_id: String,
         result: Result<jsh_app_service::HostTargets, String>,
     },
+    /// Result of a start / stop / restart action on an auto-discovered container.
+    HostTargetsAction {
+        token: u64,
+        session_id: String,
+        action_label: String,
+        container_name: String,
+        result: Result<(), String>,
+    },
     /// Per-session authentication report published by the service runtime.
     AuthReport {
         session_id: String,
@@ -854,6 +862,32 @@ impl Backend {
                 UiEvent::HostTargets {
                     token,
                     session_id,
+                    result,
+                },
+            );
+        });
+    }
+
+    /// Execute a validated container lifecycle command on an SSH session.
+    pub fn spawn_host_container_action(
+        &self,
+        token: u64,
+        session_id: String,
+        action_label: String,
+        container_name: String,
+        command: String,
+    ) {
+        let service = self.service.clone();
+        let events = self.events.clone();
+        self.handle.spawn(async move {
+            let result = service.run_host_container_action(&session_id, &command).await;
+            push_ui_event(
+                &events,
+                UiEvent::HostTargetsAction {
+                    token,
+                    session_id,
+                    action_label,
+                    container_name,
                     result,
                 },
             );

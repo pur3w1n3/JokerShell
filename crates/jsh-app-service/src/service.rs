@@ -858,6 +858,38 @@ impl AppService {
         })
     }
 
+    /// 在指定 SSH 会话上执行容器生命周期命令（命令由 host_targets 严格校验后构造）。
+    pub async fn run_host_container_action(
+        &self,
+        sid: &str,
+        command: &str,
+    ) -> Result<(), String> {
+        let sid_num = sid
+            .parse::<u64>()
+            .map(jsh_core::SessionId)
+            .map_err(|_| format!("无效会话: {sid}"))?;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            self.state.runtime.exec_ssh_command(sid_num, command),
+        )
+        .await
+        .map_err(|_| "容器操作超时，请稍后刷新查看状态".to_string())?
+        .map_err(|e| format!("容器操作失败：{e}"))?;
+        let (code, output) = result;
+        if code == 0 {
+            return Ok(());
+        }
+        let mut detail = output.trim().to_string();
+        if detail.chars().count() > 400 {
+            detail = detail.chars().take(400).collect::<String>() + "…";
+        }
+        if detail.is_empty() {
+            Err(format!("命令退出码 {code}"))
+        } else {
+            Err(detail)
+        }
+    }
+
     /// 新建本地 shell 标签页（复用/自动补建 Local Shell 连接）。
     pub fn new_local_session(&self) -> Result<(), String> {
         commands::new_local_session(&self.state)

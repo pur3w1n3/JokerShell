@@ -60,7 +60,7 @@ pub use commands::{
 };
 pub use gfx_hub::{encode_frame_packet, FrameSink, GfxHub, GfxSubscription, MpscFrameSink};
 pub use host_targets::{
-    HostContainer, HostContainerKind, HostMux, HostShell, HostTargets,
+    HostContainer, HostContainerAction, HostContainerKind, HostMux, HostShell, HostTargets,
 };
 pub use jsh_mcp::{access::McpResourceScope, ToolRisk};
 pub use mcp_grants::McpGrants;

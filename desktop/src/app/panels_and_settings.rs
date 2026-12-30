@@ -646,16 +646,46 @@ fn push_host_targets_ui(ui: &AppWindow, st: &Inner) {
     let mut shell_rows: Vec<HiddenShellRow> = Vec::new();
     let mut system = String::new();
     let mut notes = String::new();
+    let raw_query = s.container_query.clone();
+    let query = raw_query.trim().to_lowercase();
+    let tokens: Vec<&str> = query.split_whitespace().collect();
     if let Some(targets) = &s.host_targets {
         system = targets.system.clone();
         notes = targets.notes.join("；");
-        for c in &targets.containers {
+        for (source_index, c) in targets.containers.iter().enumerate() {
+            if !tokens.is_empty() {
+                let hay = format!(
+                    "{} {} {} {} {}",
+                    c.name.to_lowercase(),
+                    c.kind.label().to_lowercase(),
+                    c.id.to_lowercase(),
+                    c.about.to_lowercase(),
+                    c.status.to_lowercase()
+                );
+                if !tokens.iter().all(|t| hay.contains(t)) {
+                    continue;
+                }
+            }
             let enter = c.enter_command();
             let enterable = enter.is_ok();
             let tip = match enter {
                 Ok(_) => format!("单击在新标签页中进入 {}（{}）", c.name, c.kind.label()),
                 Err(e) => e,
             };
+            let can_start = !c.running
+                && c.action_command(jsh_app_service::HostContainerAction::Start)
+                    .is_ok();
+            let can_stop = c.running
+                && c.action_command(jsh_app_service::HostContainerAction::Stop)
+                    .is_ok();
+            let can_restart = c
+                .action_command(jsh_app_service::HostContainerAction::Restart)
+                .is_ok()
+                && (!matches!(
+                    c.kind,
+                    jsh_app_service::HostContainerKind::ProxmoxLxc
+                        | jsh_app_service::HostContainerKind::ProxmoxVm
+                ) || c.running);
             container_rows.push(ContainerRow {
                 kind_code: c.kind.code(),
                 kind_label: c.kind.label().into(),
@@ -666,6 +696,10 @@ fn push_host_targets_ui(ui: &AppWindow, st: &Inner) {
                 running: c.running,
                 enterable,
                 tip: tip.into(),
+                source_index: source_index as i32,
+                can_start,
+                can_stop,
+                can_restart,
             });
         }
         for sh in &targets.shells {
@@ -686,6 +720,7 @@ fn push_host_targets_ui(ui: &AppWindow, st: &Inner) {
             });
         }
     }
+    ui.set_ws_container_query(raw_query.into());
     ui.set_ws_containers(model(container_rows));
     ui.set_ws_hidden_shells(model(shell_rows));
     ui.set_ws_host_targets_loading(s.host_targets_loading);

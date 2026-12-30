@@ -392,6 +392,8 @@ pub(crate) struct Session {
     pub(crate) host_targets_token: u64,
     /// Last discovery launch time (throttles automatic refresh).
     pub(crate) host_targets_last: Option<Instant>,
+    /// Search filter for the container management panel.
+    pub(crate) container_query: String,
     /// Custom tab title for sessions launched with a container/shell enter command.
     custom_title: Option<String>,
 }
@@ -551,6 +553,7 @@ fn new_session_from_conn(tab_id: i32, token: u64, c: &Connection) -> Session {
         host_targets_error: None,
         host_targets_token: 0,
         host_targets_last: None,
+        container_query: String::new(),
         custom_title: None,
     }
 }
@@ -635,6 +638,7 @@ fn new_local_pending(tab_id: i32, token: u64, local: Option<&Connection>) -> Ses
         host_targets_error: None,
         host_targets_token: 0,
         host_targets_last: None,
+        container_query: String::new(),
         custom_title: None,
     }
 }

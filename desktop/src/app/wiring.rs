@@ -16,6 +16,44 @@ macro_rules! on {
     }};
 }
 
+fn start_container_action(
+    ui: &AppWindow,
+    st: &mut Inner,
+    index: i32,
+    action: jsh_app_service::HostContainerAction,
+) {
+    let Some(idx) = st.active_index() else {
+        return;
+    };
+    if st.sessions[idx].protocol != Protocol::Ssh || st.sessions[idx].phase != Phase::Ready {
+        notify(ui, &st.toast_gen, "仅已连接的 SSH 会话支持容器操作");
+        return;
+    }
+    let Some(sid) = st.sessions[idx].service_sid.clone() else {
+        return;
+    };
+    let Some(container) = st.sessions[idx]
+        .host_targets
+        .as_ref()
+        .and_then(|t| t.containers.get(index.max(0) as usize))
+        .cloned()
+    else {
+        notify(ui, &st.toast_gen, "容器信息已变化，请刷新后重试");
+        return;
+    };
+    match container.action_command(action) {
+        Ok(command) => {
+            let token = st.backend.next_token();
+            let label = action.label().to_string();
+            let name = container.name.clone();
+            notify(ui, &st.toast_gen, format!("正在{label} {name}…"));
+            st.backend
+                .spawn_host_container_action(token, sid, label, name, command);
+        }
+        Err(e) => notify(ui, &st.toast_gen, e),
+    }
+}
+
 fn apply_prefs_to_ui(ui: &AppWindow, st: &mut Inner) {
     let prefs = st.prefs.clone();
     st.model
@@ -2291,6 +2329,22 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
             }
             Err(e) => notify(ui, &st.toast_gen, e),
         }
+    });
+    on!(ui, inner, on_container_query_edited, |ui, st, text: SharedString| {
+        let Some(idx) = st.active_index() else {
+            return;
+        };
+        st.sessions[idx].container_query = text.to_string();
+        push_host_targets_ui(ui, st);
+    });
+    on!(ui, inner, on_container_start, |ui, st, index: i32| {
+        start_container_action(ui, st, index, jsh_app_service::HostContainerAction::Start);
+    });
+    on!(ui, inner, on_container_stop, |ui, st, index: i32| {
+        start_container_action(ui, st, index, jsh_app_service::HostContainerAction::Stop);
+    });
+    on!(ui, inner, on_container_restart, |ui, st, index: i32| {
+        start_container_action(ui, st, index, jsh_app_service::HostContainerAction::Restart);
     });
     on!(ui, inner, on_hidden_shell_activated, |ui, st, index: i32| {
         let Some(idx) = st.active_index() else {
@@ -5558,6 +5612,7 @@ pub(crate) fn add_graphics_test_session(
         host_targets_error: None,
         host_targets_token: 0,
         host_targets_last: None,
+        container_query: String::new(),
         custom_title: None,
     };
     st.sessions.push(s);
