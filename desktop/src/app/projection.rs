@@ -4,7 +4,7 @@
 /// top-level window with uniform alpha so text, terminal and panels fade
 /// together. No-op on other platforms / before the native window exists.
 #[cfg(target_os = "windows")]
-pub(crate) fn apply_window_opacity(ui: &AppWindow, opacity: u32) {
+pub(crate) fn apply_window_opacity(ui: &AppWindow, opacity: u32) -> bool {
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use slint::winit_030::WinitWindowAccessor;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -23,9 +23,9 @@ pub(crate) fn apply_window_opacity(ui: &AppWindow, opacity: u32) {
             }
         })
         .flatten();
-    let Some(hwnd) = hwnd else { return };
+    let Some(hwnd) = hwnd else { return false };
     if hwnd.is_null() {
-        return;
+        return false;
     }
     let alpha = ((percent * 255 + 50) / 100).clamp(0, 255) as u8;
     unsafe {
@@ -40,10 +40,13 @@ pub(crate) fn apply_window_opacity(ui: &AppWindow, opacity: u32) {
             SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         }
     }
+    true
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn apply_window_opacity(_ui: &AppWindow, _opacity: u32) {}
+pub(crate) fn apply_window_opacity(_ui: &AppWindow, _opacity: u32) -> bool {
+    true
+}
 
 fn apply_theme(ui: &AppWindow, settings: &Settings) {
     let bg = get_background(&settings.background);

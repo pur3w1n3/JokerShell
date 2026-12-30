@@ -2979,11 +2979,11 @@ pub fn process_backend_events(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> boo
     processed
 }
 
-/// Re-apply the persisted window opacity after the native window has been shown
-/// (Win32 HWND is only available once `show()` succeeded).
-pub fn apply_saved_window_opacity(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) {
+/// Re-apply the persisted window opacity once the native window exists.
+/// Returns `false` when the platform window is not created yet (retry later).
+pub fn apply_saved_window_opacity(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> bool {
     let opacity = inner.borrow().settings_saved.window_opacity;
-    apply_window_opacity(ui, opacity);
+    apply_window_opacity(ui, opacity)
 }
 
 /// Start the 20 ms UI pump timer (returns the timer; keep it alive in `main`).
@@ -2991,8 +2991,14 @@ pub fn start_ui_pump(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Timer {
     let timer = Timer::default();
     let weak = ui.as_weak();
     let inner = inner.clone();
+    // On Windows the native HWND / layered style is only reliably ready once
+    // the event loop is running; retry on early ticks until opacity is applied.
+    let opacity_synced = Rc::new(Cell::new(false));
     timer.start(TimerMode::Repeated, Duration::from_millis(20), move || {
         if let Some(ui) = weak.upgrade() {
+            if !opacity_synced.get() && apply_saved_window_opacity(&ui, &inner) {
+                opacity_synced.set(true);
+            }
             process_backend_events(&ui, &inner);
         }
     });

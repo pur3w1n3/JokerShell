@@ -923,7 +923,16 @@ fn detach_leaf_to_window(ui: &AppWindow, st: &mut Inner, leaf_id: Option<i32>) -
     }
 
     let opacity = inner2.borrow().settings_saved.window_opacity;
-    apply_window_opacity(&ui2, opacity);
+    if !apply_window_opacity(&ui2, opacity) {
+        let weak = ui2.as_weak();
+        let inner_op = inner2.clone();
+        slint::Timer::single_shot(Duration::from_millis(0), move || {
+            if let Some(ui) = weak.upgrade() {
+                let opacity = inner_op.borrow().settings_saved.window_opacity;
+                apply_window_opacity(&ui, opacity);
+            }
+        });
+    }
 
     let Some(moved) = extract_leaf_session_for_detach(ui, st, top_idx, target_leaf) else {
         let _ = ui2.hide();
