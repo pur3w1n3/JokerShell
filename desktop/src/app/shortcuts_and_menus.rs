@@ -484,6 +484,8 @@ pub(crate) fn handle_global_host_key(
                 );
                 ui.set_confirm_label("放弃修改并关闭".into());
                 ui.set_confirm_open(true);
+            } else if st.container_window {
+                close_detached_window(ui, st, window_id);
             } else {
                 merge_detached_to_main(ui, st);
             }

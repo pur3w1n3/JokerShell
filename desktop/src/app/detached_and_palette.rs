@@ -1603,6 +1603,10 @@ pub(crate) fn handle_window_close_requested(
             ui.set_confirm_open(true);
             return slint::CloseRequestResponse::KeepWindowShown;
         }
+        if st.container_window {
+            close_detached_window(ui, st, window_id);
+            return slint::CloseRequestResponse::HideWindow;
+        }
         if !merge_detached_to_main(ui, st) {
             // 主窗口不可用时才退回关闭该窗口自己的会话。
             close_detached_window(ui, st, window_id);

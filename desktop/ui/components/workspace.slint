@@ -1161,6 +1161,7 @@ export component WorkspacePage inherits Rectangle {
     in property <bool> forward-session-ready: false;
     in property <bool> agent-forwarding: false;
     // right narrow panel: auto-discovered containers / hidden shell sessions
+    in property <bool> container-window: false;
     in property <[ContainerRow]> containers;
     in-out property <string> container-query: "";
     in property <[HiddenShellRow]> hidden-shells;
@@ -1961,7 +1962,7 @@ export component WorkspacePage inherits Rectangle {
                 }
 
                 // merge a detached window back into the main workspace
-                if root.detached-window : Rectangle {
+                if root.detached-window && !root.container-window : Rectangle {
                     height: (Theme.compact ? 28px : 32px) * Theme.layout-scale;
                     width: merge-row.width + 20px;
                     border-radius: 8px;

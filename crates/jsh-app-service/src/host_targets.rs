@@ -164,12 +164,12 @@ impl HostContainer {
         }
         match self.kind {
             HostContainerKind::ProxmoxLxc => Ok(format!(
-                "/usr/sbin/pct exec {} -- env TERM=xterm-256color su -l root",
+                "printf '\\033[2J\\033[H'; /usr/sbin/pct exec {} -- env TERM=xterm-256color su -l root",
                 self.id
             )),
             HostContainerKind::ProxmoxVm => {
                 if self.has_serial {
-                    Ok(format!("/usr/sbin/qm terminal {}", self.id))
+                    Ok(format!("printf '\\033[2J\\033[H'; /usr/sbin/qm terminal {}", self.id))
                 } else {
                     Err(format!(
                         "{name} 未配置串口控制台，无法直接打开终端；可将其作为 SSH 主机添加"
@@ -177,11 +177,11 @@ impl HostContainer {
                 }
             }
             HostContainerKind::Docker => Ok(format!(
-                "docker exec -it -e TERM=xterm-256color {} /bin/sh -c 'command -v bash >/dev/null 2>&1 && exec bash; exec sh'",
+                "printf '\\033[2J\\033[H'; docker exec -it -e TERM=xterm-256color {} /bin/sh -c 'command -v bash >/dev/null 2>&1 && exec bash; exec sh'",
                 self.id
             )),
             HostContainerKind::Podman => Ok(format!(
-                "podman exec -it -e TERM=xterm-256color {} /bin/sh -c 'command -v bash >/dev/null 2>&1 && exec bash; exec sh'",
+                "printf '\\033[2J\\033[H'; podman exec -it -e TERM=xterm-256color {} /bin/sh -c 'command -v bash >/dev/null 2>&1 && exec bash; exec sh'",
                 self.id
             )),
             HostContainerKind::Kubernetes => {
@@ -191,10 +191,9 @@ impl HostContainer {
                 {
                     return Err(format!("{name} 的 Kubernetes 定位信息无效"));
                 }
-                Ok(kube_exec_command(
-                    &self.namespace,
-                    &self.pod,
-                    &self.container,
+                Ok(format!(
+                    "printf '\\033[2J\\033[H'; {}",
+                    kube_exec_command(&self.namespace, &self.pod, &self.container)
                 ))
             }
         }
@@ -1230,7 +1229,8 @@ There is a screen on:
         assert_eq!(pods[0].id, "prod/web-7d9f");
         assert!(pods[0].running);
         let web_cmd = pods[0].enter_command().unwrap();
-        assert!(web_cmd.starts_with("/bin/sh -c '"));
+        assert!(web_cmd.starts_with("printf "));
+        assert!(web_cmd.contains("/bin/sh -c '"));
         assert!(web_cmd.contains("kubectl exec -it -n"));
         assert!(web_cmd.contains("'prod'") || web_cmd.contains("prod"));
         assert!(web_cmd.contains("web-7d9f"));
@@ -1337,10 +1337,10 @@ There is a screen on:
             pod: String::new(),
             container: String::new(),
         };
-        assert_eq!(
-            lxc.enter_command().unwrap(),
-            "/usr/sbin/pct exec 100 -- env TERM=xterm-256color su -l root"
-        );
+        assert!(lxc
+            .enter_command()
+            .unwrap()
+            .ends_with("/usr/sbin/pct exec 100 -- env TERM=xterm-256color su -l root"));
         let stopped = HostContainer {
             running: false,
             ..lxc.clone()
@@ -1365,7 +1365,10 @@ There is a screen on:
             has_serial: true,
             ..vm
         };
-        assert_eq!(vm_serial.enter_command().unwrap(), "/usr/sbin/qm terminal 200");
+        assert!(vm_serial
+            .enter_command()
+            .unwrap()
+            .ends_with("/usr/sbin/qm terminal 200"));
 
         let docker = HostContainer {
             kind: HostContainerKind::Docker,
@@ -1381,7 +1384,8 @@ There is a screen on:
             container: String::new(),
         };
         let cmd = docker.enter_command().unwrap();
-        assert!(cmd.starts_with("docker exec -it -e TERM=xterm-256color abcdef012345 "));
+        assert!(cmd.starts_with("printf "));
+        assert!(cmd.contains("docker exec -it -e TERM=xterm-256color abcdef012345 "));
 
         let bad = HostContainer {
             id: "abc; rm -rf /".into(),
@@ -1403,7 +1407,8 @@ There is a screen on:
             container: "nginx".into(),
         };
         let kcmd = k8s.enter_command().unwrap();
-        assert!(kcmd.starts_with("/bin/sh -c '"));
+        assert!(kcmd.starts_with("printf "));
+        assert!(kcmd.contains("/bin/sh -c '"));
         assert!(kcmd.contains("kubectl exec -it -n"));
         assert!(kcmd.contains("web-7d9f"));
         assert!(kcmd.contains("nginx"));

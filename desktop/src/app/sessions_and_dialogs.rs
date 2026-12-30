@@ -858,6 +858,114 @@ fn handoff_moved_session(ui: &AppWindow, st: &mut Inner, s: &Session) {
 }
 
 /// 把当前焦点（或指定）的真实终端窗格分离到新的顶层窗口。
+/// Open a dedicated floating window for a container terminal instead of adding
+/// a tab to the current window. Host-only surfaces (SFTP/files, monitor, forward)
+/// are hidden in this window because the session lives inside a container.
+fn open_container_window(
+    ui: &AppWindow,
+    st: &mut Inner,
+    title: String,
+    command: String,
+) -> bool {
+    let Some(cur_idx) = st.active_index() else {
+        return false;
+    };
+    let service_profile_id = st.sessions[cur_idx].service_profile_id.clone();
+    let Some(conn) = st
+        .model
+        .connections
+        .iter()
+        .find(|c| c.service_id == service_profile_id)
+        .cloned()
+    else {
+        notify(ui, &st.toast_gen, "当前会话缺少连接配置，无法打开容器窗口");
+        return false;
+    };
+    if conn.protocol != Protocol::Ssh {
+        notify(ui, &st.toast_gen, "仅 SSH 会话支持打开容器终端窗口");
+        return false;
+    }
+
+    let ui2 = match AppWindow::new() {
+        Ok(w) => w,
+        Err(e) => {
+            notify(ui, &st.toast_gen, format!("创建容器窗口失败：{e}"));
+            return false;
+        }
+    };
+    let inner2 = wire_ui(&ui2, st.backend.clone());
+    let window_id = next_detached_window_id();
+    ui2.window()
+        .set_size(slint::LogicalSize::new(1120.0, 760.0));
+    {
+        let weak_close = ui2.as_weak();
+        let inner_close = inner2.clone();
+        ui2.window().on_close_requested(move || {
+            if let Some(ui_close) = weak_close.upgrade() {
+                if let Ok(mut st_close) = inner_close.try_borrow_mut() {
+                    return handle_window_close_requested(&ui_close, &mut st_close);
+                }
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+    if !HEADLESS_TEST.with(|h| h.get()) {
+        if let Err(e) = ui2.show() {
+            let _ = ui2.hide();
+            notify(ui, &st.toast_gen, format!("显示容器窗口失败：{e}"));
+            return false;
+        }
+    }
+    let opacity = inner2.borrow().settings_saved.window_opacity;
+    if !apply_window_opacity(&ui2, opacity) {
+        let weak = ui2.as_weak();
+        let inner_op = inner2.clone();
+        slint::Timer::single_shot(Duration::from_millis(0), move || {
+            if let Some(ui) = weak.upgrade() {
+                let opacity = inner_op.borrow().settings_saved.window_opacity;
+                apply_window_opacity(&ui, opacity);
+            }
+        });
+    }
+
+    let token = st.backend.next_token();
+    let service_id = conn.service_id.clone();
+    {
+        let mut st2 = inner2.borrow_mut();
+        st2.detached_window_id = Some(window_id);
+        st2.container_window = true;
+        st2.next_tab_id = 1;
+        let mut sess = new_session_from_conn(1, token, &conn);
+        sess.name = title.clone();
+        sess.custom_title = Some(title.clone());
+        sess.files_open = false;
+        sess.right_panel = 0;
+        st2.sessions.push(sess);
+        let idx = st2.sessions.len() - 1;
+        apply_pane_template_for_new_session(&mut st2, idx);
+        st2.active_sid = 1;
+        st2.page = 1;
+        st2.right_panel_input_focused = false;
+        push_home(&ui2, &st2);
+        push_workspace(&ui2, &mut st2);
+    }
+
+    let weak = ui2.as_weak();
+    DETACHED_WINDOWS.with(|reg| {
+        reg.borrow_mut().push(DetachedWindowEntry {
+            id: window_id,
+            ui: ui2,
+            weak,
+            inner: inner2,
+            events: VecDeque::new(),
+            closing: false,
+        });
+    });
+    st.backend
+        .spawn_connect_command(token, service_id, command);
+    true
+}
+
 fn detach_leaf_to_window(ui: &AppWindow, st: &mut Inner, leaf_id: Option<i32>) -> bool {
     let Some(top_idx) = st.active_index() else {
         notify(ui, &st.toast_gen, "请先进入工作区标签再分离窗口");
@@ -1772,6 +1880,7 @@ fn push_pane_tree_data(
         .position(|l| l.leaf_id == panes.active_leaf)
         .unwrap_or(0) as i32;
 
+    let container_window = st.container_window;
     let mut slot_data: Vec<PaneSlotData> = Vec::new();
     for slot in 0..4usize {
         let sess_idx = leaves.get(slot).and_then(|l| {
@@ -1788,8 +1897,16 @@ fn push_pane_tree_data(
             PaneSlotData {
                 empty: false,
                 name: s.name.clone(),
-                protocol: s.protocol.as_str().to_string(),
-                user_host: s.user_host(),
+                protocol: if container_window {
+                    "CONTAINER".to_string()
+                } else {
+                    s.protocol.as_str().to_string()
+                },
+                user_host: if container_window {
+                    String::new()
+                } else {
+                    s.user_host()
+                },
                 state: s.phase.code(),
                 cursor,
                 lines,

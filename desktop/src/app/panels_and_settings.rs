@@ -2983,20 +2983,26 @@ fn push_workspace(ui: &AppWindow, st: &mut Inner) {
     let backend_sid_for_active = st.sessions[idx].service_sid.clone();
     ensure_primary_pane_tree(st, idx);
 
-    // Capability flags + panel constraints.
+    // Capability flags + panel constraints. Container floating windows only
+    // expose the terminal (no host SFTP/monitor/forward panels).
+    let container_window = st.container_window;
     let (can_files, can_monitor, can_forward) = {
         let s = &mut st.sessions[idx];
-        let cf = s.can_files();
-        let cm = s.can_monitor();
-        let cw = s.can_forward();
-        let rp = match s.right_panel {
-            1 if cm => 1,
-            3 if cw => 3,
-            2 => 2,
-            4 => 4,
-            5 => 5,
-            6 => 6,
-            _ => 0,
+        let cf = s.can_files() && !container_window;
+        let cm = s.can_monitor() && !container_window;
+        let cw = s.can_forward() && !container_window;
+        let rp = if container_window {
+            0
+        } else {
+            match s.right_panel {
+                1 if cm => 1,
+                3 if cw => 3,
+                2 => 2,
+                4 => 4,
+                5 => 5,
+                6 => 6,
+                _ => 0,
+            }
         };
         s.right_panel = rp;
         (cf, cm, cw)
@@ -3023,11 +3029,33 @@ fn push_workspace(ui: &AppWindow, st: &mut Inner) {
         let (mode, badge) = s.file_mode();
         ui.set_active_tab(s.id);
         ui.set_ws_name(s.name.clone().into());
-        ui.set_ws_protocol(s.protocol.as_str().into());
-        ui.set_ws_user_host(s.user_host().into());
-        ui.set_ws_file_only(s.file_only());
-        ui.set_ws_auth_report(s.auth_report.clone().into());
-        ui.set_ws_files_open(s.files_open && can_files);
+        ui.set_ws_protocol(
+            if container_window {
+                "CONTAINER"
+            } else {
+                s.protocol.as_str()
+            }
+            .into(),
+        );
+        ui.set_ws_user_host(
+            if container_window {
+                String::new()
+            } else {
+                s.user_host()
+            }
+            .into(),
+        );
+        ui.set_ws_container_window(container_window);
+        ui.set_ws_file_only(s.file_only() && !container_window);
+        ui.set_ws_auth_report(
+            if container_window {
+                String::new()
+            } else {
+                s.auth_report.clone()
+            }
+            .into(),
+        );
+        ui.set_ws_files_open(!container_window && s.files_open && can_files);
         ui.set_ws_can_files(can_files);
         ui.set_ws_can_monitor(can_monitor);
         ui.set_ws_can_forward(can_forward);

@@ -230,6 +230,7 @@ export component AppWindow inherits Window {
     in-out property <bool> ws-agent-forwarding: false;
     // right narrow panel: auto-discovered containers / hidden shell sessions
     in-out property <[ContainerRow]> ws-containers;
+    in-out property <bool> ws-container-window: false;
     in-out property <string> ws-container-query: "";
     in-out property <[HiddenShellRow]> ws-hidden-shells;
     in-out property <bool> ws-host-targets-loading: false;
@@ -1302,6 +1303,7 @@ export component AppWindow inherits Window {
                 forward-session-ready: root.ws-forward-session-ready;
                 agent-forwarding: root.ws-agent-forwarding;
                 containers: root.ws-containers;
+                container-window: root.ws-container-window;
                 container-query <=> root.ws-container-query;
                 hidden-shells: root.ws-hidden-shells;
                 host-targets-loading: root.ws-host-targets-loading;

@@ -235,6 +235,7 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
             format!("原生偏好文件读取失败，已保护原文件不被覆盖（{e}）；本次使用默认偏好，修复或移走原文件后可重新保存。")
         }),
         detached_window_id: None,
+        container_window: false,
         settings_sync_rev: 0,
     }));
 
@@ -719,6 +720,10 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
         push_workspace(ui, st);
     });
     on!(ui, inner, on_merge_to_main, |ui, st| {
+        if st.container_window {
+            notify(ui, &st.toast_gen, "容器浮窗不支持合并回主窗口");
+            return;
+        }
         if let Some(window_id) = st.detached_window_id {
             if st.file_editor.as_ref().is_some_and(file_editor_dirty) {
                 let name = st
@@ -2319,11 +2324,11 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
             Ok(command) => {
                 let title = format!("{} [{}]", container.name, container.kind.tag());
                 let name = container.name.clone();
-                if open_target_session(ui, st, title, command) {
+                if open_container_window(ui, st, title, command) {
                     notify(
                         ui,
                         &st.toast_gen,
-                        format!("正在新标签页中进入容器：{name}"),
+                        format!("已在新窗口打开容器终端：{name}"),
                     );
                 }
             }

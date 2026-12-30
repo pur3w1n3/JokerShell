@@ -1404,6 +1404,9 @@ pub struct Inner {
     startup_notice: Option<String>,
     /// Non-zero when this controller belongs to a detached top-level window.
     pub(crate) detached_window_id: Option<i32>,
+    /// True for a dedicated floating window opened from container management.
+    /// Hides host-only surfaces (SFTP/files, monitor/forward) and closes without merging.
+    pub(crate) container_window: bool,
     /// 最近一次应用的跨窗口设置广播版本号。
     settings_sync_rev: u64,
 }
