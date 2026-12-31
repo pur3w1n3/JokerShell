@@ -12,6 +12,8 @@ const COEF_G_V: i32 = 479;
 const COEF_B_U: i32 = 1900;
 const FIX_SHIFT: i32 = 10;
 const FIX_HALF: i32 = 1 << (FIX_SHIFT - 1);
+/// 单帧最大像素数硬上限（16M 像素），防止畸形尺寸触发超大分配。
+pub const MAX_CONVERT_PIXELS: usize = 16 * 1024 * 1024;
 
 #[inline]
 fn clamp_u8(v: i32) -> u8 {
@@ -47,6 +49,10 @@ pub fn yuv420_to_rgba_bt709_full(
     if w == 0 || h == 0 {
         return None;
     }
+    let pixels = w.checked_mul(h)?;
+    if pixels > MAX_CONVERT_PIXELS {
+        return None;
+    }
     let cw = width.div_ceil(2) as usize;
     let ch = height.div_ceil(2) as usize;
     let y_needed = y_stride.checked_mul(h - 1)?.checked_add(w)?;
@@ -54,7 +60,8 @@ pub fn yuv420_to_rgba_bt709_full(
     if y.len() < y_needed || u.len() < uv_needed || v.len() < uv_needed {
         return None;
     }
-    let mut out = vec![0u8; w * h * 4];
+    let out_len = pixels.checked_mul(4)?;
+    let mut out = vec![0u8; out_len];
     for row in 0..h {
         let y_row = &y[row * y_stride..row * y_stride + w];
         let c_row = row / 2;
@@ -82,20 +89,26 @@ pub fn nv12_to_rgba_bt709_full(
     if w == 0 || h == 0 {
         return None;
     }
+    let pixels = w.checked_mul(h)?;
+    if pixels > MAX_CONVERT_PIXELS {
+        return None;
+    }
     let cw = width.div_ceil(2) as usize;
     let ch = height.div_ceil(2) as usize;
     // 每行至少能放下有效像素：Y 行需要 stride >= w，UV 行需要 stride >= cw*2。
     // 否则下面的行切片会越过缓冲区（来自解码器的畸形 stride 不能 panic）。
-    if stride < w || stride < cw * 2 {
+    let uv_row = cw.checked_mul(2)?;
+    if stride < w || stride < uv_row {
         return None;
     }
     let y_len = stride.checked_mul(h)?;
-    let uv_len = stride.checked_mul(ch - 1)?.checked_add(cw * 2)?;
+    let uv_len = stride.checked_mul(ch - 1)?.checked_add(uv_row)?;
     if data.len() < y_len.checked_add(uv_len)? {
         return None;
     }
     let uv_base = y_len;
-    let mut out = vec![0u8; w * h * 4];
+    let out_len = pixels.checked_mul(4)?;
+    let mut out = vec![0u8; out_len];
     for row in 0..h {
         let y_row = &data[row * stride..row * stride + w];
         let c_row = row / 2;
@@ -121,16 +134,25 @@ pub fn split_nv12(width: u16, height: u16, data: &[u8], stride: usize) -> Option
     if w == 0 || h == 0 {
         return None;
     }
+    let pixels = w.checked_mul(h)?;
+    if pixels > MAX_CONVERT_PIXELS {
+        return None;
+    }
     let cw = width.div_ceil(2) as usize;
     let ch = height.div_ceil(2) as usize;
+    let uv_row = cw.checked_mul(2)?;
+    if stride < w || stride < uv_row {
+        return None;
+    }
     let y_len = stride.checked_mul(h)?;
-    let uv_len = stride.checked_mul(ch - 1)?.checked_add(cw * 2)?;
+    let uv_len = stride.checked_mul(ch - 1)?.checked_add(uv_row)?;
     if data.len() < y_len.checked_add(uv_len)? {
         return None;
     }
     let y = data[..y_len].to_vec();
-    let mut u = vec![0u8; cw * ch];
-    let mut v = vec![0u8; cw * ch];
+    let chroma_len = cw.checked_mul(ch)?;
+    let mut u = vec![0u8; chroma_len];
+    let mut v = vec![0u8; chroma_len];
     for row in 0..ch {
         for col in 0..cw {
             let src = y_len + row * stride + col * 2;
@@ -173,6 +195,15 @@ mod tests {
         // 平面过短必须安全返回 None。
         assert!(yuv420_to_rgba_bt709_full(3, 3, &y[..5], 4, &u, &v, 2).is_none());
         assert!(yuv420_to_rgba_bt709_full(0, 3, &y, 4, &u, &v, 2).is_none());
+    }
+
+    #[test]
+    fn conversions_reject_oversized_dimensions() {
+        let empty: &[u8] = &[];
+        assert!(yuv420_to_rgba_bt709_full(4096, 4097, empty, 0, empty, empty, 0).is_none());
+        assert!(nv12_to_rgba_bt709_full(4096, 4097, empty, 0).is_none());
+        assert!(split_nv12(4096, 4097, empty, 0).is_none());
+        assert!(split_nv12(u16::MAX, u16::MAX, empty, 0).is_none());
     }
 
     #[test]

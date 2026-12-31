@@ -26,7 +26,9 @@ pub use client::{
     CancelCheck, DownloadFileOutcome, DownloadOutcome, FtpSession, ProgressCb, TreeDeleteReport,
     TreeProgressCb, TreeTransferReport, UploadOutcome, UploadResumeMode,
 };
-pub use config::FtpConfig;
+pub use config::{
+    FtpConfig, DEFAULT_MAX_INMEMORY_TRANSFER_BYTES, DEFAULT_MAX_LISTING_BYTES,
+};
 pub use parse::{
     parse_dos_list_line, parse_epsv, parse_mlsd_line, parse_pasv, parse_pwd, parse_unix_list_line,
     FtpEntry, FtpEntryType,

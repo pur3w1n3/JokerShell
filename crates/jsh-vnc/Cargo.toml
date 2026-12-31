@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 jsh-core = { path = "../jsh-core" }
 tokio.workspace = true
+tokio-util.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std"] }
 # 证书策略 SystemRoots 用系统根（失败回退 webpki 内置根）；两者已在 workspace lockfile 中，

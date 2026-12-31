@@ -85,9 +85,12 @@ export component CommandPalette inherits Rectangle {
                     border-radius: 9px;
                     border-width: 1px;
                     border-color: command-input.has-focus
-                        ? Theme.accent.with-alpha(0.6)
+                        ? Theme.accent.with-alpha(0.75)
                         : Theme.line.with-alpha(0.8);
                     background: Theme.input.with-alpha(0.85);
+                    drop-shadow-blur: command-input.has-focus ? 10px : 0px;
+                    drop-shadow-color: command-input.has-focus ? Theme.accent.with-alpha(0.18) : transparent;
+                    animate border-color, drop-shadow-color { duration: 130ms; easing: ease-out; }
 
                     HorizontalLayout {
                         x: 10px;
@@ -98,48 +101,59 @@ export component CommandPalette inherits Rectangle {
                         cross-axis-alignment: center;
 
                         Icon { name: "search"; size: 14px; stroke-w: 1.4px; tint: Theme.accent; }
-                        if root.query == "" : Text {
-                            text: "输入命令名称或关键词，例如：分屏 / 设置 / 主题 / 退出…";
-                            font-size: 12px * Theme.text-scale;
-                            color: Theme.txt3;
+                        Rectangle {
                             horizontal-stretch: 1;
-                            overflow: elide;
-                            vertical-alignment: center;
-                        }
-                        command-input := TextInput {
-                            text <=> root.query;
-                            font-family: Theme.ui-font-family;
-                            font-size: 13px * Theme.text-scale;
-                            color: Theme.txt1;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                            single-line: true;
-                            selection-background-color: Theme.accent.with-alpha(0.32);
-                            edited => { root.query-edited(command-input.text); }
-                            key-pressed(event) => {
-                                if (event.text == Key.Escape) {
-                                    root.close();
-                                    return accept;
-                                }
-                                if (event.text == Key.DownArrow) {
-                                    root.selection-moved(1);
-                                    return accept;
-                                }
-                                if (event.text == Key.UpArrow) {
-                                    root.selection-moved(-1);
-                                    return accept;
-                                }
-                                if (event.text == Key.Return) {
-                                    if (root.items.length > 0) {
-                                        root.execute(root.selected);
+                            height: parent.height;
+                            clip: true;
+                            if root.query == "" : Text {
+                                x: 0;
+                                y: 0;
+                                width: parent.width;
+                                height: parent.height;
+                                text: "输入命令名称或关键词，例如：分屏 / 设置 / 主题 / 退出…";
+                                font-size: 12px * Theme.text-scale;
+                                color: Theme.txt3;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            command-input := TextInput {
+                                x: 0;
+                                y: 0;
+                                width: parent.width;
+                                height: parent.height;
+                                text <=> root.query;
+                                font-family: Theme.ui-font-family;
+                                font-size: 13px * Theme.text-scale;
+                                color: Theme.txt1;
+                                vertical-alignment: center;
+                                single-line: true;
+                                selection-background-color: Theme.accent.with-alpha(0.32);
+                                edited => { root.query-edited(command-input.text); }
+                                key-pressed(event) => {
+                                    if (event.text == Key.Escape) {
+                                        root.close();
+                                        return accept;
                                     }
-                                    return accept;
+                                    if (event.text == Key.DownArrow) {
+                                        root.selection-moved(1);
+                                        return accept;
+                                    }
+                                    if (event.text == Key.UpArrow) {
+                                        root.selection-moved(-1);
+                                        return accept;
+                                    }
+                                    if (event.text == Key.Return) {
+                                        if (root.items.length > 0) {
+                                            root.execute(root.selected);
+                                        }
+                                        return accept;
+                                    }
+                                    // Tab 焦点陷阱：命令面板内仅输入框可获得焦点。
+                                    if (event.text == Key.Tab) {
+                                        return accept;
+                                    }
+                                    return reject;
                                 }
-                                // Tab 焦点陷阱：命令面板内仅输入框可获得焦点。
-                                if (event.text == Key.Tab) {
-                                    return accept;
-                                }
-                                return reject;
                             }
                         }
                         if root.query != "" : Rectangle {
@@ -193,7 +207,8 @@ export component CommandPalette inherits Rectangle {
             }
 
             if root.items.length > 0 : palette-scroll := ScrollView {
-                content-y: -root.scroll-y * 1px;
+                property <float> synced-scroll-y: root.scroll-y;
+                changed synced-scroll-y => { self.content-y = -root.scroll-y * 1px; }
                 width: parent.width;
                 height: parent.height - 54px - 28px;
                 vertical-scrollbar-policy: as-needed;
@@ -234,6 +249,7 @@ export component CommandPalette inherits Rectangle {
                             background: item.index == root.selected
                                 ? Theme.accent-dim
                                 : (row-ta.has-hover ? Theme.raised.with-alpha(0.75) : transparent);
+                            animate background, border-color { duration: 90ms; easing: ease-out; }
 
                             row-ta := TouchArea {
                                 mouse-cursor: pointer;
@@ -271,7 +287,8 @@ export component CommandPalette inherits Rectangle {
                                 VerticalLayout {
                                     alignment: center;
                                     vertical-stretch: 1;
-                                    width: parent.width - (item.shortcut != "" ? 118px : 56px);
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
                                     spacing: 2px;
                                     Text {
                                         text: item.title;

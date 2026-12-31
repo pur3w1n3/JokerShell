@@ -18,14 +18,23 @@ use wl_clipboard_rs::paste::{
 use crate::{build_uri_list, normalize_paths, parse_uri_list, PathFlavor};
 
 const URI_LIST: &str = "text/uri-list";
+/// 单次剪贴板读取上限，防止异常剪贴板所有者无限输出导致 OOM。
+const MAX_CLIPBOARD_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 读取指定 MIME；剪贴板为空或没有该类型时视为“没有内容”，不算错误。
 fn read_mime(mime: PasteMimeType<'_>) -> Result<Option<String>, String> {
     match get_contents(ClipboardType::Regular, Seat::Unspecified, mime) {
-        Ok((mut pipe, _mime)) => {
+        Ok((pipe, _mime)) => {
             let mut bytes = Vec::new();
-            pipe.read_to_end(&mut bytes)
+            pipe.take(MAX_CLIPBOARD_BYTES + 1)
+                .read_to_end(&mut bytes)
                 .map_err(|e| format!("读取 Wayland 剪贴板数据失败: {e}"))?;
+            if bytes.len() as u64 > MAX_CLIPBOARD_BYTES {
+                return Err(format!(
+                    "Wayland 剪贴板内容超过上限（{} MB），已拒绝读取",
+                    MAX_CLIPBOARD_BYTES / (1024 * 1024)
+                ));
+            }
             Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
         }
         Err(PasteError::ClipboardEmpty | PasteError::NoMimeType) => Ok(None),

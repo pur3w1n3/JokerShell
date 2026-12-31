@@ -6,11 +6,21 @@ pub mod client;
 pub(crate) mod clipboard;
 pub mod gfx;
 pub mod modern;
+pub mod options;
 pub mod rdpdr;
 
 pub use backend::{make_backend, LegacyRdpBackend, ModernRdpBackend};
-pub use client::{run_client, RdpEvent, RdpInput, RdpSecret};
+pub use client::{run_client, run_client_with_options, RdpEvent, RdpInput, RdpSecret};
 pub use clipboard::set_default_drop_dir;
+pub use options::{
+    RdpCancelToken, RdpClipboardOptions, RdpConnectOptions, RdpTlsCertPolicy, RdpTlsMinVersion,
+    ENV_ALLOW_INSECURE_TLS, ENV_ALLOW_REMOTE_CLIPBOARD_FILES, ENV_ALLOW_STANDARD_SECURITY,
+    ENV_CLIPBOARD_MAX_BATCHES, ENV_CLIPBOARD_MAX_TOTAL_BYTES, ENV_CLIPBOARD_QUOTA_WINDOW_SECS,
+    ENV_TLS_MIN, PROFILE_OPTION_ALLOW_REMOTE_CLIPBOARD_FILES,
+    PROFILE_OPTION_ALLOW_STANDARD_SECURITY, PROFILE_OPTION_CLIPBOARD_MAX_BATCHES,
+    PROFILE_OPTION_CLIPBOARD_MAX_TOTAL_BYTES, PROFILE_OPTION_REACTIVATION_TIMEOUT_SECS,
+    PROFILE_OPTION_TLS_CERT_POLICY, PROFILE_OPTION_TLS_MIN,
+};
 
 pub use modern::{
     build_connection_request, negotiate, parse_connection_confirm, NegotiatedSecurity,

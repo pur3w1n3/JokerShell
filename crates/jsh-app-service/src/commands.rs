@@ -3,11 +3,11 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use jsh_core::{
     AuthMethod, ConnectionProfile, Credential, CredentialRef, FileSystem, ProfileId, Protocol,
-    Secret, PROXY_PASSWORD_REF_PREFIX,
+    Secret, SessionId, PROXY_PASSWORD_REF_PREFIX,
 };
 use jsh_protocol::{Command, Event};
 
@@ -52,6 +52,52 @@ fn unique_transfer_suffix() -> String {
     )
 }
 
+/// 压缩传输专用私有临时目录：首次使用时在系统临时目录下创建随机、仅当前用户可访问
+/// 的目录（Unix 0700），避免可预测文件名被同机其它用户抢占或借符号链接劫持。
+fn transfer_temp_dir() -> Result<&'static Path, String> {
+    static DIR: OnceLock<Result<std::path::PathBuf, String>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let mut last_err = None;
+        for _ in 0..8 {
+            let suffix = rand::random::<u128>();
+            let dir = std::env::temp_dir().join(format!(
+                "jokershell-xfer-{}-{suffix:032x}",
+                std::process::id()
+            ));
+            #[allow(unused_mut)]
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(format!("创建传输临时目录失败: {e}")),
+            }
+        }
+        Err(format!(
+            "创建传输临时目录失败: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "重名冲突".to_string())
+        ))
+    })
+    .as_ref()
+    .map(std::path::PathBuf::as_path)
+    .map_err(Clone::clone)
+}
+
+/// 在私有传输临时目录内生成随机归档路径（文件名不取远端/本地原名，防路径穿越）。
+fn new_transfer_archive_path(prefix: &str) -> Result<std::path::PathBuf, String> {
+    let dir = transfer_temp_dir()?;
+    Ok(dir.join(format!("{prefix}_{:032x}.tar.gz", rand::random::<u128>())))
+}
+
 /// 远端 POSIX 路径拼接：容忍空目录、根目录与尾斜杠，绝不产生 `//name`。
 fn join_remote_child(dir: &str, name: &str) -> String {
     let dir = dir.trim_end_matches('/');
@@ -64,6 +110,32 @@ fn join_remote_child(dir: &str, name: &str) -> String {
 
 fn sh_quote_posix(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// 压缩下载远端 tar 操作数校验：拒绝空名、`.`/`..` 与控制字符。
+/// 以 `-` 开头的名字是合法的 POSIX 文件名；调用方已用 `--` 终止 tar 选项解析，
+/// 因此这里不再拒绝。
+fn validate_tar_download_base(base: &str) -> Result<(), String> {
+    if base.is_empty() || base == "." || base == ".." {
+        return Err("无效的远端下载路径".into());
+    }
+    if base.chars().any(char::is_control) {
+        return Err("远端路径不能包含控制字符".into());
+    }
+    Ok(())
+}
+
+/// 目录下载时把远端目录 basename 映射为本地安全子目录名（防 `..`、分隔符、Windows 保留名）。
+fn safe_download_root_name(remote_dir: &str) -> Result<String, String> {
+    let raw = remote_dir
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .unwrap_or("download");
+    crate::transfers::safe_local_entry_name(raw)
+        .map(str::to_string)
+        .map_err(|e| format!("远端目录名无法安全保存到本地: {e}"))
 }
 
 /// 连接条目 DTO（前端渲染用）。
@@ -111,6 +183,18 @@ pub struct ProfileDto {
     /// RDP 连接级帧率上限覆盖（extra 选项；None = 跟随全局设置）。
     #[serde(rename = "rdpFps")]
     pub rdp_fps: Option<u32>,
+    /// RDP TLS 证书校验策略（"" / "systemRoots" / "acceptInvalid"）。
+    #[serde(rename = "rdpTlsCertPolicy")]
+    pub rdp_tls_cert_policy: String,
+    /// RDP 最低 TLS 版本（"" / "1.0" / "1.1" / "1.2" / "1.3"）。
+    #[serde(rename = "rdpTlsMin")]
+    pub rdp_tls_min: String,
+    /// RDP 是否允许回退标准 RDP 安全层（旧服务器兼容）。
+    #[serde(rename = "rdpAllowStandardSecurity")]
+    pub rdp_allow_standard_security: bool,
+    /// RDP 是否允许远端剪贴板文件传输（默认关闭）。
+    #[serde(rename = "rdpAllowRemoteClipboardFiles")]
+    pub rdp_allow_remote_clipboard_files: bool,
     /// SMB 是否启用 WMI 终端（extra["smb_wmi"] == "true"；默认 false，仅显示居中文件页面）。
     #[serde(rename = "smbWmi")]
     pub smb_wmi: bool,
@@ -132,9 +216,12 @@ pub struct ProfileDto {
     /// FTPS 是否信任非法/自签证书。
     #[serde(rename = "ftpsAcceptInvalidCerts")]
     pub ftps_accept_invalid_certs: bool,
-    /// VNC TLS 证书策略（acceptAny / systemRoots）。
+    /// VNC TLS 证书策略（acceptAny / systemRoots / pinned）。
     #[serde(rename = "vncTlsPolicy")]
     pub vnc_tls_policy: String,
+    /// VNC 固定证书（pinned）模式使用的 PEM 证书文本（最多 64 KiB）。
+    #[serde(rename = "vncTlsPinnedPem")]
+    pub vnc_tls_pinned_pem: String,
     /// 代理摘要（不含口令）：编辑时回显；口令留空 = 保留原口令。
     pub proxy: Option<ProfileProxyDto>,
     /// 已保存的跳板机级数：编辑表单不回填秘密，留空时后端保留原链。
@@ -208,6 +295,28 @@ pub(crate) fn profile_dto(store: &jsh_store::AppStore, p: &ConnectionProfile) ->
         agent_allowed_fingerprints: jsh_core::agent_allowed_fingerprints(p),
         rdp_resolution: jsh_core::rdp_resolution_override(p),
         rdp_fps: jsh_core::rdp_fps_override(p),
+        rdp_tls_cert_policy: p
+            .options
+            .extra
+            .get(jsh_rdp::PROFILE_OPTION_TLS_CERT_POLICY)
+            .cloned()
+            .unwrap_or_default(),
+        rdp_tls_min: p
+            .options
+            .extra
+            .get(jsh_rdp::PROFILE_OPTION_TLS_MIN)
+            .cloned()
+            .unwrap_or_default(),
+        rdp_allow_standard_security: p
+            .options
+            .extra
+            .get(jsh_rdp::PROFILE_OPTION_ALLOW_STANDARD_SECURITY)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+        rdp_allow_remote_clipboard_files: p
+            .options
+            .extra
+            .get(jsh_rdp::PROFILE_OPTION_ALLOW_REMOTE_CLIPBOARD_FILES)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
         smb_wmi: p.options.extra.get("smb_wmi").is_some_and(|v| v == "true"),
         vnc_username_auth: p.options.vnc_username_auth,
         init_commands: p.options.init_commands.clone(),
@@ -216,6 +325,12 @@ pub(crate) fn profile_dto(store: &jsh_store::AppStore, p: &ConnectionProfile) ->
         ftps: p.options.ftps,
         ftps_accept_invalid_certs: p.options.ftp_accept_invalid_certs,
         vnc_tls_policy: p.options.vnc_tls_policy.clone(),
+        vnc_tls_pinned_pem: p
+            .options
+            .extra
+            .get(crate::runtime::VNC_PINNED_PEM_EXTRA)
+            .cloned()
+            .unwrap_or_default(),
         proxy: p.options.proxy.as_ref().map(|px| ProfileProxyDto {
             kind: match px.kind {
                 jsh_core::ProxyKind::Http => "http",
@@ -446,9 +561,12 @@ pub struct NewConnection {
     /// 显式清除已保存的跳板机链（表单不回填跳板秘密，空列表默认保持不变）。
     #[serde(default)]
     pub clear_jump_hosts: bool,
-    /// VNC TLS 证书策略："acceptAny"（默认）/ "systemRoots"。
+    /// VNC TLS 证书策略："acceptAny"（默认）/ "systemRoots" / "pinned"。
     #[serde(default)]
     pub vnc_tls_policy: String,
+    /// VNC 固定证书模式（pinned）使用的 PEM 证书文本。
+    #[serde(default)]
+    pub vnc_tls_pinned_pem: String,
     /// SSH agent 身份筛选：允许的指纹（逗号分隔）。空 = 全部身份（旧行为）。
     #[serde(default)]
     pub agent_allowed_fingerprints: String,
@@ -458,6 +576,18 @@ pub struct NewConnection {
     /// RDP 连接级帧率覆盖：None / 缺失 = 跟随全局；否则 30/60。
     #[serde(default)]
     pub rdp_fps: Option<u32>,
+    /// RDP TLS 证书策略：""（默认 systemRoots）/ "systemRoots" / "acceptInvalid"。
+    #[serde(default)]
+    pub rdp_tls_cert_policy: String,
+    /// RDP 最低 TLS 版本：""（默认 1.2）/ "1.0" / "1.1" / "1.2" / "1.3"。
+    #[serde(default)]
+    pub rdp_tls_min: String,
+    /// RDP 是否允许回退标准 RDP 安全层（旧服务器兼容；默认 false）。
+    #[serde(default)]
+    pub rdp_allow_standard_security: bool,
+    /// RDP 是否允许远端剪贴板文件传输（默认 false）。
+    #[serde(default)]
+    pub rdp_allow_remote_clipboard_files: bool,
     /// SMB 是否启用 WMI 终端（默认 false）。
     #[serde(default)]
     pub smb_wmi: bool,
@@ -473,10 +603,16 @@ pub struct NewConnection {
 #[serde(rename_all = "camelCase")]
 pub struct ProxyInput {
     /// "socks5" | "http"
+    #[serde(default)]
     pub kind: String,
+    #[serde(default)]
     pub host: String,
+    #[serde(default)]
     pub port: String,
+    #[serde(default)]
     pub username: String,
+    /// 留空 = 保留已保存代理密码（DTO 往返可不带该字段）。
+    #[serde(default)]
     pub password: String,
 }
 
@@ -530,6 +666,32 @@ fn protocol_and_default_port(kind: i32) -> (Protocol, u16) {
     }
 }
 
+const PROFILE_NAME_MAX_CHARS: usize = 256;
+const PROFILE_HOST_MAX_CHARS: usize = 512;
+const PROFILE_FIELD_MAX_CHARS: usize = 256;
+
+/// 连接配置文本字段校验：拒绝控制字符（换行/CR/NUL 等）并限制长度。
+fn validate_profile_field(
+    label: &str,
+    value: &str,
+    max_chars: usize,
+    allow_empty: bool,
+) -> Result<(), String> {
+    if !allow_empty && value.is_empty() {
+        return Err(format!("{label}不能为空"));
+    }
+    let len = value.chars().count();
+    if len > max_chars {
+        return Err(format!(
+            "{label}不能超过 {max_chars} 个字符（当前 {len} 个）"
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!("{label}不能包含控制字符（换行、制表、NUL 等）"));
+    }
+    Ok(())
+}
+
 /// 把 NewConnection 的**配置字段**写到 profile 上（代理密码引用也在其中）。
 ///
 /// 既可用于刚 `ConnectionProfile::new` 出来的空 profile，也可用于从 store 取出的既有
@@ -546,6 +708,10 @@ fn apply_conn_fields(
     if name.is_empty() {
         return Err("名称不能为空".into());
     }
+    validate_profile_field("名称", &name, PROFILE_NAME_MAX_CHARS, false)?;
+    validate_profile_field("用户名", conn.username.trim(), PROFILE_FIELD_MAX_CHARS, true)?;
+    let domain = conn.domain.trim().to_string();
+    validate_profile_field("域名", &domain, PROFILE_FIELD_MAX_CHARS, true)?;
     // 分组名校验：空表示不分组；非法值直接返回明确错误给前端。
     let group = match conn.group.as_deref() {
         Some(raw) => jsh_core::validate_group_name(raw)?,
@@ -599,11 +765,13 @@ fn apply_conn_fields(
             p.options.extra.remove(key);
         }
     }
+    validate_profile_field("主机地址", p.host.trim(), PROFILE_HOST_MAX_CHARS, true)?;
     jsh_core::set_group(p, group.as_deref());
-    p.options.domain = conn.domain.trim().to_string();
+    p.options.domain = domain;
     // SMB 共享名是独立的选项（不再借用 domain 字段，否则会把共享名当成 NTLM 域）。
     if proto == Protocol::Smb {
         let share = conn.smb_share.trim();
+        validate_profile_field("SMB 共享名", share, PROFILE_FIELD_MAX_CHARS, true)?;
         if share.is_empty() {
             p.options.extra.remove("smb_share");
         } else {
@@ -772,8 +940,26 @@ fn apply_conn_fields(
         }
         p.options.jump_hosts = jump_hosts;
     }
-    // VNC TLS 证书策略：默认 acceptAny（兼容自签），systemRoots 走系统根。
-    p.options.vnc_tls_policy = conn.vnc_tls_policy.clone();
+    // VNC TLS 证书策略：默认 acceptAny（兼容自签），systemRoots 走系统根，pinned 需 PEM。
+    let vnc_policy = conn.vnc_tls_policy.trim().to_string();
+    p.options.vnc_tls_policy = vnc_policy.clone();
+    let vnc_policy_norm = vnc_policy
+        .to_ascii_lowercase()
+        .replace(['_', '-', ' '], "");
+    if proto == Protocol::Vnc && matches!(vnc_policy_norm.as_str(), "pinned" | "pin") {
+        let pem = conn.vnc_tls_pinned_pem.trim();
+        if pem.len() > 64 * 1024 {
+            return Err("VNC 固定证书 PEM 过大（上限 64 KiB）".into());
+        }
+        crate::runtime::build_vnc_tls_policy(&vnc_policy, pem)?;
+        p.options
+            .extra
+            .insert(crate::runtime::VNC_PINNED_PEM_EXTRA.to_string(), pem.to_string());
+    } else {
+        p.options
+            .extra
+            .remove(crate::runtime::VNC_PINNED_PEM_EXTRA);
+    }
     // SSH agent 身份筛选：只保存有效指纹（逗号分隔）；非 SSH / 空 = 清除，保持旧行为。
     if proto == Protocol::Ssh {
         let allowed: Vec<&str> = conn
@@ -822,9 +1008,66 @@ fn apply_conn_fields(
                 p.options.extra.remove(jsh_core::RDP_FPS_EXTRA);
             }
         }
+        // RDP TLS 策略 / 最低版本 / 安全层回退 / 剪贴板文件（extra 选项）。
+        let tls_policy = conn.rdp_tls_cert_policy.trim();
+        if tls_policy.is_empty() {
+            p.options
+                .extra
+                .remove(jsh_rdp::PROFILE_OPTION_TLS_CERT_POLICY);
+        } else {
+            let parsed = jsh_rdp::RdpTlsCertPolicy::parse(tls_policy).ok_or_else(|| {
+                format!("无效的 RDP TLS 证书策略: {tls_policy}（可选 systemRoots / acceptInvalid）")
+            })?;
+            p.options.extra.insert(
+                jsh_rdp::PROFILE_OPTION_TLS_CERT_POLICY.to_string(),
+                parsed.as_str().to_string(),
+            );
+        }
+        let tls_min = conn.rdp_tls_min.trim();
+        if tls_min.is_empty() {
+            p.options.extra.remove(jsh_rdp::PROFILE_OPTION_TLS_MIN);
+        } else {
+            let parsed = jsh_rdp::RdpTlsMinVersion::parse(tls_min).ok_or_else(|| {
+                format!("无效的 RDP 最低 TLS 版本: {tls_min}（可选 1.0 / 1.1 / 1.2 / 1.3）")
+            })?;
+            p.options.extra.insert(
+                jsh_rdp::PROFILE_OPTION_TLS_MIN.to_string(),
+                parsed.as_str().to_string(),
+            );
+        }
+        if conn.rdp_allow_standard_security {
+            p.options.extra.insert(
+                jsh_rdp::PROFILE_OPTION_ALLOW_STANDARD_SECURITY.to_string(),
+                "1".to_string(),
+            );
+        } else {
+            p.options
+                .extra
+                .remove(jsh_rdp::PROFILE_OPTION_ALLOW_STANDARD_SECURITY);
+        }
+        if conn.rdp_allow_remote_clipboard_files {
+            p.options.extra.insert(
+                jsh_rdp::PROFILE_OPTION_ALLOW_REMOTE_CLIPBOARD_FILES.to_string(),
+                "1".to_string(),
+            );
+        } else {
+            p.options
+                .extra
+                .remove(jsh_rdp::PROFILE_OPTION_ALLOW_REMOTE_CLIPBOARD_FILES);
+        }
     } else {
         p.options.extra.remove(jsh_core::RDP_RESOLUTION_EXTRA);
         p.options.extra.remove(jsh_core::RDP_FPS_EXTRA);
+        p.options
+            .extra
+            .remove(jsh_rdp::PROFILE_OPTION_TLS_CERT_POLICY);
+        p.options.extra.remove(jsh_rdp::PROFILE_OPTION_TLS_MIN);
+        p.options
+            .extra
+            .remove(jsh_rdp::PROFILE_OPTION_ALLOW_STANDARD_SECURITY);
+        p.options
+            .extra
+            .remove(jsh_rdp::PROFILE_OPTION_ALLOW_REMOTE_CLIPBOARD_FILES);
     }
     if proto == Protocol::Smb && conn.smb_wmi {
         p.options
@@ -997,6 +1240,50 @@ fn own_jump_credential_refs(p: &ConnectionProfile) -> Vec<CredentialRef> {
     out
 }
 
+/// profile 是否引用了某个凭证引用（主凭证、附加凭证、代理密码、跳板机 auth/proxy）。
+/// 跳板机 `JumpAuth::Ref` 会共享被引用连接的凭证（profileRef 展开），代理密码引用也可能
+/// 随 proxy 配置被复制到其它 profile 的跳板机上，因此删除/更新前必须全库扫描。
+fn profile_references_credential(p: &ConnectionProfile, cred: &str) -> bool {
+    if p.credential_ref.as_str() == cred {
+        return true;
+    }
+    if p.extra_credentials.iter().any(|r| r.as_str() == cred) {
+        return true;
+    }
+    if let Some(px) = &p.options.proxy {
+        if px.password.as_deref() == Some(cred) {
+            return true;
+        }
+    }
+    for jh in &p.options.jump_hosts {
+        if let jsh_core::JumpAuth::Ref(k) = &jh.auth {
+            if k == cred {
+                return true;
+            }
+        }
+        if let Some(px) = &jh.proxy {
+            if px.password.as_deref() == Some(cred) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 仅删除没有任何现存 profile 引用的凭证，避免删掉被跳板机/代理共享引用的秘密。
+fn delete_credential_if_unreferenced(
+    s: &AppStore,
+    remaining_profiles: &[ConnectionProfile],
+    cred: &CredentialRef,
+) {
+    if !remaining_profiles
+        .iter()
+        .any(|p| profile_references_credential(p, cred.as_str()))
+    {
+        let _ = s.delete_credential(cred);
+    }
+}
+
 /// 完整构造：配置字段 + 凭证（新建连接路径）。
 fn build_profile_fields(
     p: &mut ConnectionProfile,
@@ -1120,24 +1407,19 @@ pub fn update_profile_impl(
     })?;
 
     // 落库成功后再清理不再被引用的旧凭证，避免失败时丢秘密。
-    let new_proxy_ref = p
-        .options
-        .proxy
-        .as_ref()
-        .and_then(|px| px.password.as_deref());
+    // 必须全库扫描：其它 profile 可能通过 JumpAuth::Ref 或复制的代理密码引用共享同一凭证。
+    let remaining_profiles = s.profiles();
     if let Some(r) = &old_proxy_pw_ref {
-        if Some(r.as_str()) != new_proxy_ref {
-            let _ = s.delete_credential(r);
-        }
+        delete_credential_if_unreferenced(s, &remaining_profiles, r);
     }
     for r in &old_extra_refs {
         if !p.extra_credentials.contains(r) {
-            let _ = s.delete_credential(r);
+            delete_credential_if_unreferenced(s, &remaining_profiles, r);
         }
     }
     for r in &old_jump_refs {
         if !new_jump_refs.contains(r) {
-            let _ = s.delete_credential(r);
+            delete_credential_if_unreferenced(s, &remaining_profiles, r);
         }
     }
     Ok(profile_dto(s, &p))
@@ -1157,14 +1439,13 @@ pub fn delete_profile_impl(state: &AppState, id: &str) -> Result<(), String> {
         return Err("未启用持久化存储".into());
     };
     if let Some(p) = s.profile(pid) {
-        let _ = s.delete_credential(&p.credential_ref);
-        for r in &p.extra_credentials {
-            let _ = s.delete_credential(r);
-        }
+        // 先收集候选凭证引用，成功删除 profile 后再按全库引用情况清理，避免误删仍被
+        // 其它 profile（跳板机 JumpAuth::Ref / 复制到跳板机上的代理密码）使用的秘密。
+        let mut candidates: Vec<CredentialRef> = Vec::new();
+        candidates.push(p.credential_ref.clone());
+        candidates.extend(p.extra_credentials.iter().cloned());
         // 本连接内联转存的跳板机凭证/跳板代理密码同样需要清理。
-        for r in own_jump_credential_refs(&p) {
-            let _ = s.delete_credential(&r);
-        }
+        candidates.extend(own_jump_credential_refs(&p));
         // 代理密码引用同样是 keyring 条目，删除连接时一并清理，避免孤秘密。
         if let Some(pw) = p
             .options
@@ -1173,10 +1454,14 @@ pub fn delete_profile_impl(state: &AppState, id: &str) -> Result<(), String> {
             .and_then(|px| px.password.as_deref())
         {
             if pw.starts_with(PROXY_PASSWORD_REF_PREFIX) {
-                let _ = s.delete_credential(&CredentialRef::new(pw));
+                candidates.push(CredentialRef::new(pw));
             }
         }
         s.delete_profile(pid).map_err(|e| e.to_string())?;
+        let remaining_profiles = s.profiles();
+        for r in &candidates {
+            delete_credential_if_unreferenced(s, &remaining_profiles, r);
+        }
     }
     Ok(())
 }
@@ -1398,9 +1683,64 @@ pub async fn connect(state: &AppState, id: String) -> Result<(), String> {
     start_connection(&state, &id, true).await
 }
 
-/// 无 UI 可调用的连接实现（MCP 服务端复用）。
+/// 无 UI 可调用的连接实现（兼容旧调用方；MCP 应使用 [`connect_mcp_impl`] 获取独立 sid）。
 pub async fn connect_impl(state: &AppState, id: &str) -> Result<(), String> {
-    start_connection(state, id, false).await
+    connect_mcp_impl(state, id).await.map(|_| ())
+}
+
+/// MCP 专用连接：创建独立无头会话，不改变 GUI 操作员活动会话，并在会话注册后立即返回 sid。
+pub async fn connect_mcp_impl(state: &AppState, id: &str) -> Result<String, String> {
+    let pid = id
+        .parse::<u64>()
+        .map(ProfileId)
+        .map_err(|_| format!("无效的连接 id: {id}"))?;
+    let profile = state
+        .store
+        .as_ref()
+        .and_then(|s| s.profile(pid))
+        .ok_or_else(|| format!("连接不存在: {id}"))?;
+    match profile.protocol {
+        Protocol::Ftp => {
+            let sid = crate::ftp::connect_ftp_with_headless(state, &profile, true).await?;
+            state.runtime.set_mcp_active_session(Some(sid));
+            return Ok(sid.get().to_string());
+        }
+        Protocol::Smb => {
+            let sid = crate::smb::connect_smb_with_headless(state, &profile, true).await?;
+            state.runtime.set_mcp_active_session(Some(sid));
+            return Ok(sid.get().to_string());
+        }
+        _ => {}
+    }
+    if profile.options.extra.contains_key("serial_port") {
+        let config: jsh_serial::SerialConfig = serial_config_json_from_profile(&profile)
+            .ok_or("串口连接缺少端口信息，请重新编辑连接")?
+            .into();
+        let sid = state
+            .runtime
+            .connect_serial_with_headless(&config, Some(&profile.name), true)
+            .await
+            .map_err(|e| e.to_string())?;
+        state.runtime.set_mcp_active_session(Some(sid));
+        return Ok(sid.get().to_string());
+    }
+    let tab_id = jsh_core::TabId::next();
+    state.runtime.mark_headless_tab(tab_id);
+    let (sid_tx, sid_rx) = tokio::sync::oneshot::channel();
+    let runtime = state.runtime.clone();
+    tokio::spawn(async move {
+        if let Err(e) = runtime
+            .open_headless_session_notify(pid, tab_id, Some(sid_tx))
+            .await
+        {
+            tracing::warn!("MCP headless OpenSession 失败 profile={pid:?}: {e}");
+        }
+    });
+    let sid = sid_rx
+        .await
+        .map_err(|_| format!("无法创建 MCP 会话: {id}"))?;
+    state.runtime.set_mcp_active_session(Some(sid));
+    Ok(sid.get().to_string())
 }
 
 /// 以附加启动命令发起连接（进入容器 / 附加 tmux 会话等）：仅 SSH 支持。
@@ -1492,24 +1832,33 @@ async fn start_connection(state: &AppState, id: &str, gui: bool) -> Result<(), S
             .map_err(|e| e.to_string());
     }
     if profile.protocol == Protocol::Ftp {
-        return crate::ftp::connect_ftp_with_headless(state, &profile, !gui).await;
+        let new_sid = crate::ftp::connect_ftp_with_headless(state, &profile, !gui).await?;
+        if gui {
+            set_active_session_synced(state, Some(new_sid)).await;
+        } else {
+            state.runtime.set_mcp_active_session(Some(new_sid));
+        }
+        return Ok(());
     }
     if profile.protocol == Protocol::Smb {
-        return crate::smb::connect_smb_with_headless(state, &profile, !gui).await;
+        let new_sid = crate::smb::connect_smb_with_headless(state, &profile, !gui).await?;
+        if gui {
+            set_active_session_synced(state, Some(new_sid)).await;
+        } else {
+            state.runtime.set_mcp_active_session(Some(new_sid));
+        }
+        return Ok(());
     }
     // 串口连接必须回到串口，不能落进 OpenSession（Local → 本地 shell）。
     if profile.options.extra.contains_key("serial_port") {
         let config: jsh_serial::SerialConfig = serial_config_json_from_profile(&profile)
             .ok_or("串口连接缺少端口信息，请重新编辑连接")?
             .into();
-        let sid = state
+        state
             .runtime
-            .connect_serial(&config, Some(&profile.name))
+            .connect_serial_with_headless(&config, Some(&profile.name), !gui)
             .await
             .map_err(|e| e.to_string())?;
-        if !gui {
-            state.runtime.mark_headless_session(sid);
-        }
         return Ok(());
     }
     let tab_id = jsh_core::TabId::next();
@@ -1524,6 +1873,19 @@ async fn start_connection(state: &AppState, id: &str, gui: bool) -> Result<(), S
         })
         .ok_or("命令队列已满".to_string())
         .map(|_| ())
+}
+
+/// 同时更新两个活动会话来源：`AppState.active_sid`（AI/MCP 读取）与
+/// `AppRuntime.active`（运行时内部状态），避免两边漂移。
+async fn set_active_session_synced(state: &AppState, sid: Option<SessionId>) {
+    {
+        let mut guard = state
+            .active_sid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = sid;
+    }
+    state.runtime.set_active_session(sid).await;
 }
 
 /// 前端切换标签：同步「当前活动会话」（AI / MCP 省略 sid 时的默认目标）。
@@ -1542,8 +1904,7 @@ pub async fn set_active_session(state: &AppState, sid: Option<String>) -> Result
             return Ok(());
         }
     }
-    *state.active_sid.lock().unwrap() = sid;
-    state.runtime.set_active_session(sid).await;
+    set_active_session_synced(state, sid).await;
     Ok(())
 }
 
@@ -1562,19 +1923,75 @@ pub async fn close_session_impl(state: &AppState, sid: &str) -> Result<(), Strin
         state.runtime.cancel_queue(id);
     }
     if state.ftp_sessions.contains_key(&sid) {
-        return crate::ftp::close_ftp(state, sid).await;
+        let res = crate::ftp::close_ftp(state, sid).await;
+        if res.is_ok() {
+            state.runtime.clear_active_if_match(sid).await;
+        }
+        return res;
     }
     if state.smb_sessions.contains_key(&sid) {
-        return crate::smb::close_smb(state, sid).await;
+        let res = crate::smb::close_smb(state, sid).await;
+        if res.is_ok() {
+            state.runtime.clear_active_if_match(sid).await;
+        }
+        return res;
     }
-    // SSH 服务端自动清理：在连接仍存活时（CloseSession 之前）按设置执行，
-    // best-effort 不阻断关闭；见 server_mod::auto_cleanup_on_close。
-    crate::server_mod::auto_cleanup_on_close(state, sid).await;
-    state
+    // 会话将关闭：立即清掉当前活动会话，避免 AI/MCP 在关闭完成前继续指向待关闭会话。
+    state.runtime.clear_active_if_match(sid).await;
+    // SSH 服务端自动清理：若可能触发（全局开启或连接级登录即清）且会话为 SSH，
+    // 放到后台任务中执行（最多等待 2s）后可靠投递 CloseSession，避免清理阻塞关闭
+    // 或桌面端 3s 超时取消导致会话关不掉。清理失败/超时也必须继续发送关闭命令。
+    let login_cleanup = state
+        .runtime
+        .session_profile(sid)
+        .map(|p| p.options.login_cleanup)
+        .unwrap_or(false);
+    let cleanup_active = AppSettings::load(state.store.as_deref())
+        .cleanup
+        .server_cleanup_active(login_cleanup);
+    let is_ssh = state
+        .runtime
+        .sessions_snapshot()
+        .into_iter()
+        .find(|s| s.id == sid)
+        .and_then(|s| {
+            state
+                .store
+                .as_ref()
+                .and_then(|st| st.profile(s.profile_id))
+        })
+        .is_some_and(|p| p.protocol == Protocol::Ssh);
+    if cleanup_active && is_ssh {
+        let state_bg = state.clone();
+        let bus = state.bus.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                crate::server_mod::auto_cleanup_on_close(&state_bg, sid),
+            )
+            .await;
+            send_close_session_reliably(&bus, sid).await;
+        });
+        return Ok(());
+    }
+    if state
         .bus
         .try_send_command(Command::CloseSession { session_id: sid })
-        .ok_or("命令队列已满".to_string())
-        .map(|_| ())
+        .is_some()
+    {
+        return Ok(());
+    }
+    // 队列暂时满：后台等待容量并投递，保证关闭命令最终送达。
+    let bus = state.bus.clone();
+    tokio::spawn(async move {
+        send_close_session_reliably(&bus, sid).await;
+    });
+    Ok(())
+}
+
+/// 可靠投递关闭命令（队列满时等待容量；若总线/运行时关闭则用尽重试后放弃）。
+async fn send_close_session_reliably(bus: &jsh_protocol::EventBus, sid: SessionId) {
+    let _ = bus.send_command(Command::CloseSession { session_id: sid }).await;
 }
 
 /// 原地重连：复用同一 sid 重开会话，前端标签 / 终端缓冲 / 分屏引用都不失效。
@@ -2036,25 +2453,82 @@ fn mcp_connection_config_same(
     a.command == b.command && a.args == b.args && a.env == b.env && a.scope == b.scope
 }
 
-pub fn save_settings(state: &AppState, settings: AppSettings) -> Result<(), String> {
+/// 无 tokio 上下文时也可运行的后台任务启动器（原生桌面/同步 API 兼容）。
+fn spawn_background_task<F>(task: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(task);
+    } else {
+        std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                rt.block_on(task);
+            }
+        });
+    }
+}
+
+/// 内置 MCP HTTP 监听配置校验（与 mcp_http::reconcile 内部规则一致，便于保存前明确报错）。
+fn validate_mcp_http_config(http: &crate::settings::McpHttpSettings) -> Result<(), String> {
+    if !http.enabled {
+        return Ok(());
+    }
+    let host = http.host.trim();
+    if host.is_empty() {
+        return Err("MCP HTTP 监听地址不能为空（默认 127.0.0.1）".into());
+    }
+    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("MCP HTTP 监听地址不能包含空白或控制字符".into());
+    }
+    if http.port < 1024 {
+        return Err("MCP HTTP 监听端口必须在 1024–65535 之间".into());
+    }
+    Ok(())
+}
+
+/// 记录 MCP HTTP reconcile 失败：发布错误事件让 UI 提示（manager 内部也会记录 last_error）。
+fn publish_mcp_http_error(state: &AppState, error: &str) {
+    state.bus.publish(Event::Error {
+        request_id: 0,
+        error: jsh_core::DomainError::user(format!("内置 MCP HTTP 服务应用失败: {error}")),
+    });
+}
+
+pub fn save_settings(state: &AppState, mut settings: AppSettings) -> Result<(), String> {
     // 1. 持久化 2. AI 供应商热更新 3. MCP 差量启停
     // 旧配置必须在覆盖前读出，用于识别“同 id 但启动命令/参数变了”的连接。
-    let old_servers = AppSettings::load(state.store.as_deref()).mcp_servers;
+    settings.mcp_http.host = settings.mcp_http.host.trim().to_string();
+    validate_mcp_http_config(&settings.mcp_http)?;
+    let old_servers = AppSettings::load(state.store.as_deref())
+        .without_locked_placeholders()
+        .mcp_servers;
     settings.save(state.store.as_deref())?;
     state.audit.configure(&settings.logging);
     state.audit.configure_cleanup(&settings.cleanup);
-    state.runtime.reload_ai(&settings.ai);
-    state.runtime.reload_graphics(&settings.graphics);
+    // 锁定时 secrets 仍是占位符：交给运行时/外部进程前必须剥离，避免把占位符当真实密钥。
+    let sanitized = settings.clone().without_locked_placeholders();
+    state.runtime.reload_ai(&sanitized.ai);
+    state.runtime.reload_graphics(&sanitized.graphics);
+    // 通知前端重新读取并应用可能由 MCP `update_settings` 等非 UI 路径修改的设置。
+    state.bus.publish(Event::SettingsChanged);
     let runtime = state.runtime.clone();
-    let servers = settings.mcp_servers.clone();
+    let servers = sanitized.mcp_servers.clone();
+    let mcp_secrets_locked = settings.has_locked_secret_placeholders();
     let state_for_http = Arc::new((*state).clone());
-    let settings_for_http = settings.clone();
+    let settings_for_http = sanitized.clone();
     let task = async move {
         // 同步刷新内置 MCP HTTP 服务（地址/端口/权限/标签范围实时生效）
-        let _ = state_for_http
+        if let Err(e) = state_for_http
             .mcp_http
             .reconcile(state_for_http.clone(), &settings_for_http)
-            .await;
+            .await
+        {
+            publish_mcp_http_error(&state_for_http, &e);
+        }
         // 关闭不再启用/已移除的连接
         let ids: Vec<String> = servers.iter().map(|s| s.id.clone()).collect();
         for (id, _) in runtime.mcp.status().await {
@@ -2066,6 +2540,11 @@ pub fn save_settings(state: &AppState, settings: AppSettings) -> Result<(), Stri
             if !cfg.enabled {
                 let _ = runtime.mcp.disconnect(&cfg.id).await;
             }
+        }
+        // 锁定时 MCP env 可能是被剥离后的空值：不要带着空密钥启动新连接，
+        // 等解锁后的刷新流程再按真实配置重连。
+        if mcp_secrets_locked {
+            return;
         }
         // 同 id 但启动命令/参数/环境变化的连接必须先断开，mcp_autostart 才能用新配置重建。
         for cfg in &servers {
@@ -2080,27 +2559,15 @@ pub fn save_settings(state: &AppState, settings: AppSettings) -> Result<(), Stri
         }
         runtime.mcp_autostart(&servers).await;
     };
-    // 无 Tauri runtime 的调用方（原生桌面/同步 API）可能不在 tokio 上下文中：
-    // 有当前句柄就直接 spawn，否则起一个最小单线程 runtime 在后台线程执行。
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(task);
-    } else {
-        std::thread::spawn(move || {
-            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                rt.block_on(task);
-            }
-        });
-    }
+    spawn_background_task(task);
     Ok(())
 }
 
 // ─── known_hosts 导入 ────────────────────────────────────────────────────
 
-/// known_hosts 文件导入上限（16MB）：正常文件远小于此，防止误选巨型文件。
-const KNOWN_HOSTS_IMPORT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// known_hosts 文件导入上限：与仓储层共享同一常量（16 MiB），
+/// 避免导入通过后仓储写入又因限额不一致失败。
+const KNOWN_HOSTS_IMPORT_MAX_BYTES: u64 = jsh_store::MAX_KNOWN_HOSTS_BYTES;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2118,6 +2585,8 @@ pub struct KnownHostsImportDto {
     pub skipped: usize,
     pub conflicts: usize,
     pub invalid: usize,
+    /// 识别到的 `@revoked` 撤销条目数（已生效并写入撤销表）。
+    pub revoked: usize,
     pub conflict_details: Vec<KnownHostsConflictDto>,
 }
 
@@ -2128,6 +2597,7 @@ impl From<jsh_store::KnownHostsImportReport> for KnownHostsImportDto {
             skipped: r.skipped,
             conflicts: r.conflicts,
             invalid: r.invalid,
+            revoked: r.revoked,
             conflict_details: r
                 .conflict_details
                 .into_iter()
@@ -2187,6 +2657,9 @@ pub fn import_known_hosts_impl(
 /// AI 连接测试：用当前设置构造 provider，发送一条最小 "ping" 请求验证连通。
 /// 支持新的多协议 provider 配置，也兼容旧的 base_url/api_key/model 字段。
 pub async fn test_ai(settings: AppSettings) -> Result<String, String> {
+    if settings.has_locked_secret_placeholders() {
+        return Err("凭证保险库已锁定，无法读取 AI API 密钥；请先解锁凭证保险库".into());
+    }
     // 旧字段路径保持原有语义（未启用/端点为空直接报错，不走环境变量兜底）。
     if settings.ai.provider.is_none() && (!settings.ai.enabled || settings.ai.base_url.is_empty()) {
         return Err("AI 未启用或端点为空".into());
@@ -2222,10 +2695,48 @@ pub async fn test_ai(settings: AppSettings) -> Result<String, String> {
     ))
 }
 
+const AI_MODELS_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// 限量读取 AI 端点响应体，避免恶意/异常端点返回超大内容耗尽内存。
+async fn read_ai_models_body(
+    resp: reqwest::Response,
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > AI_MODELS_MAX_RESPONSE_BYTES as u64 {
+            return Err(format!(
+                "{context}响应过大（{len} 字节，上限 {AI_MODELS_MAX_RESPONSE_BYTES} 字节）"
+            ));
+        }
+    }
+    use futures_util::StreamExt as _;
+    let mut stream = resp.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("读取{context}响应失败: {e}"))?;
+        if body.len().saturating_add(chunk.len()) > AI_MODELS_MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "{context}响应超过上限 {AI_MODELS_MAX_RESPONSE_BYTES} 字节"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn ai_error_body_snippet(body: &[u8]) -> String {
+    String::from_utf8_lossy(body).chars().take(180).collect()
+}
+
 /// 从当前配置的 AI 端点拉取可用模型列表（OpenAI 兼容 `/models`、Anthropic `/v1/models`、Ollama `/api/tags`）。
 pub async fn list_ai_models(settings: AppSettings) -> Result<Vec<String>, String> {
+    if settings.has_locked_secret_placeholders() {
+        return Err("凭证保险库已锁定，无法读取 AI API 密钥；请先解锁凭证保险库".into());
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
+        // 不跟随重定向：避免被端点重定向到内网/本机其它服务（SSRF 跳转）。
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
 
@@ -2253,15 +2764,16 @@ pub async fn list_ai_models(settings: AppSettings) -> Result<Vec<String>, String
                 .map_err(|e| format!("请求 Ollama 模型列表失败: {e}"))?;
             if !resp.status().is_success() {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+                let body = read_ai_models_body(resp, "Ollama 模型列表")
+                    .await
+                    .unwrap_or_default();
                 return Err(format!(
                     "Ollama 返回错误 {status}: {}",
-                    body.chars().take(180).collect::<String>()
+                    ai_error_body_snippet(&body)
                 ));
             }
-            let json: serde_json::Value = resp
-                .json()
-                .await
+            let body = read_ai_models_body(resp, "Ollama 模型列表").await?;
+            let json: serde_json::Value = serde_json::from_slice(&body)
                 .map_err(|e| format!("解析 Ollama 模型列表失败: {e}"))?;
             let mut models: Vec<String> = json
                 .get("models")
@@ -2297,16 +2809,17 @@ pub async fn list_ai_models(settings: AppSettings) -> Result<Vec<String>, String
                 .map_err(|e| format!("请求 Anthropic 模型列表失败: {e}"))?;
             if !resp.status().is_success() {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+                let body = read_ai_models_body(resp, "Anthropic 模型列表")
+                    .await
+                    .unwrap_or_default();
                 return Err(format!(
                     "Anthropic 返回错误 {status}: {}",
-                    body.chars().take(180).collect::<String>()
+                    ai_error_body_snippet(&body)
                 ));
             }
-            let json: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("解析模型列表失败: {e}"))?;
+            let body = read_ai_models_body(resp, "Anthropic 模型列表").await?;
+            let json: serde_json::Value =
+                serde_json::from_slice(&body).map_err(|e| format!("解析模型列表失败: {e}"))?;
             let mut models: Vec<String> = json
                 .get("data")
                 .and_then(|v| v.as_array())
@@ -2343,16 +2856,17 @@ pub async fn list_ai_models(settings: AppSettings) -> Result<Vec<String>, String
                 .map_err(|e| format!("请求模型列表失败: {e}"))?;
             if !resp.status().is_success() {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+                let body = read_ai_models_body(resp, "模型列表")
+                    .await
+                    .unwrap_or_default();
                 return Err(format!(
                     "端点返回错误 {status}: {}",
-                    body.chars().take(180).collect::<String>()
+                    ai_error_body_snippet(&body)
                 ));
             }
-            let json: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("解析模型列表失败: {e}"))?;
+            let body = read_ai_models_body(resp, "模型列表").await?;
+            let json: serde_json::Value =
+                serde_json::from_slice(&body).map_err(|e| format!("解析模型列表失败: {e}"))?;
             let mut models: Vec<String> = json
                 .get("data")
                 .and_then(|v| v.as_array())
@@ -2451,7 +2965,7 @@ pub fn mcp_http_status(state: &AppState) -> crate::mcp_http::McpHttpStatus {
     state.mcp_http.status(&state, &settings)
 }
 
-/// 实时应用内置 MCP HTTP 服务配置（开关/监听地址/端口/权限级别/授权范围），立即生效并落盘。
+/// 实时应用内置 MCP HTTP 服务配置（开关/监听地址/端口/权限级别/授权范围/本机工作目录），立即生效并落盘。
 #[allow(clippy::too_many_arguments)] // Tauri command 参数即前端 invoke 的扁平 JSON 字段
 pub async fn mcp_http_apply(
     state: &AppState,
@@ -2462,11 +2976,18 @@ pub async fn mcp_http_apply(
     allow_local_fs: bool,
     allowed_tags: Vec<String>,
     allowed_hosts: Vec<String>,
+    local_root: String,
 ) -> Result<crate::mcp_http::McpHttpApplyResult, String> {
-    let mut settings = AppSettings::load(state.store.as_deref());
+    let previous = AppSettings::load(state.store.as_deref());
+    let mut settings = previous.clone();
+    // 启用时非法工作目录必须拒绝；关闭服务时忽略非法草稿并沿用已保存值，
+    // 不因草稿非法而阻止停止监听（与下方 host/port 处理一致）。
+    match crate::mcp_caps::validate_mcp_local_root(&local_root, Some(&state.data_dir)) {
+        Ok(root) => settings.mcp_local_root = root,
+        Err(e) if enabled => return Err(e),
+        Err(_) => {}
+    }
     settings.mcp_http.enabled = enabled;
-    settings.mcp_http.host = host.trim().to_string();
-    settings.mcp_http.port = port;
     settings.mcp_http.grant_level = match grant_level.trim().to_ascii_lowercase().as_str() {
         "write" => "write".into(),
         "dangerous" => "dangerous".into(),
@@ -2475,6 +2996,39 @@ pub async fn mcp_http_apply(
     settings.mcp_http.allow_local_fs = allow_local_fs;
     settings.mcp_allowed_tags = allowed_tags;
     settings.mcp_allowed_hosts = allowed_hosts;
+
+    // 关闭服务时允许草稿 host/port 暂时非法：跳过严格校验并保留上次已保存的合法
+    // host/port，避免把非法草稿持久化导致下次启动失败。
+    let candidate_host = host.trim().to_string();
+    let candidate = crate::settings::McpHttpSettings {
+        enabled: true,
+        host: candidate_host,
+        port,
+        ..settings.mcp_http.clone()
+    };
+    if enabled {
+        validate_mcp_http_config(&candidate)?;
+        settings.mcp_http.host = candidate.host;
+        settings.mcp_http.port = candidate.port;
+    } else {
+        settings.mcp_http.enabled = false;
+        if validate_mcp_http_config(&candidate).is_ok() {
+            settings.mcp_http.host = candidate.host;
+            settings.mcp_http.port = candidate.port;
+        } else {
+            let old = crate::settings::McpHttpSettings {
+                enabled: true,
+                ..previous.mcp_http.clone()
+            };
+            if validate_mcp_http_config(&old).is_ok() {
+                settings.mcp_http.host = previous.mcp_http.host.trim().to_string();
+                settings.mcp_http.port = previous.mcp_http.port;
+            } else {
+                settings.mcp_http.host = "127.0.0.1".into();
+                settings.mcp_http.port = 18923;
+            }
+        }
+    }
 
     let state_arc = Arc::new((*state).clone());
     let result = state.mcp_http.reconcile(state_arc, &settings).await?;
@@ -2716,6 +3270,21 @@ pub struct TestConnectionInput {
     pub vnc_username_auth: bool,
     #[serde(default)]
     pub vnc_tls_policy: Option<String>,
+    /// VNC 固定证书模式（pinned）的 PEM 证书覆盖值。
+    #[serde(default)]
+    pub vnc_tls_pinned_pem: Option<String>,
+    /// RDP TLS 证书策略（表单当前值；缺省沿用已保存 profile / 默认）。
+    #[serde(default)]
+    pub rdp_tls_cert_policy: Option<String>,
+    /// RDP 最低 TLS 版本。
+    #[serde(default)]
+    pub rdp_tls_min: Option<String>,
+    /// RDP 是否允许回退标准 RDP 安全层。
+    #[serde(default)]
+    pub rdp_allow_standard_security: Option<bool>,
+    /// RDP 是否允许远端剪贴板文件传输。
+    #[serde(default)]
+    pub rdp_allow_remote_clipboard_files: Option<bool>,
     #[serde(default)]
     pub legacy_algorithms: bool,
     /// SSH 代理（表单当前值；密码为空时编辑已有连接沿用已保存代理密码）。
@@ -2749,6 +3318,14 @@ pub struct TestConnectionResult {
     pub message: String,
     /// 按步骤记录的握手与凭据认证日志，供 UI 直接展示排障细节。
     pub logs: Vec<String>,
+}
+
+/// 测试连接必须复用运行时同一份 known_hosts 校验器：首次见主机按 TOFU 记录，
+/// 已记录主机的密钥变更会被拒绝，而不是像内存校验器那样每次无条件信任。
+fn test_connection_host_key_verifier(
+    state: &AppState,
+) -> Arc<dyn jsh_core::traits::HostKeyVerifier> {
+    state.known_hosts.clone()
 }
 
 /// 真实测试连接可达性、协议握手与凭据认证（不写入配置、不打开工作区标签），返回逐步诊断日志。
@@ -3101,8 +3678,7 @@ pub async fn test_connection(
                 &mut logs,
                 "正在建立连接并执行 SSH 协议握手、密钥交换与凭据认证…"
             );
-            let verifier: std::sync::Arc<dyn jsh_core::traits::HostKeyVerifier> =
-                std::sync::Arc::new(jsh_core::traits::InMemoryHostKeyVerifier::default());
+            let verifier = test_connection_host_key_verifier(state);
             let jump_resolver = |key: &str| -> Option<jsh_core::Credential> {
                 state
                     .store
@@ -3286,7 +3862,46 @@ pub async fn test_connection(
                 input_rx: in_rx,
                 event_tx: ev_tx,
             };
-            let handle = tokio::spawn(async move { jsh_rdp::client::run_client(params).await });
+            // 连接参数来自已保存 profile（若有）+ 本次表单显式覆盖值，与运行时同一套 RdpConnectOptions。
+            let mut rdp_options = match &saved_profile {
+                Some(p) => jsh_rdp::RdpConnectOptions::from_profile(p),
+                None => jsh_rdp::RdpConnectOptions::default(),
+            };
+            if let Some(v) = input
+                .rdp_tls_cert_policy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(pol) = jsh_rdp::RdpTlsCertPolicy::parse(v) {
+                    rdp_options.tls_cert_policy = pol;
+                } else {
+                    push_log!(&mut logs, format!("忽略无效的 RDP TLS 证书策略：{v}"));
+                }
+            }
+            if let Some(v) = input
+                .rdp_tls_min
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(min) = jsh_rdp::RdpTlsMinVersion::parse(v) {
+                    rdp_options.min_tls_version = min;
+                } else {
+                    push_log!(&mut logs, format!("忽略无效的 RDP 最低 TLS 版本：{v}"));
+                }
+            }
+            if let Some(v) = input.rdp_allow_standard_security {
+                rdp_options.allow_standard_security_fallback = v;
+            }
+            if let Some(v) = input.rdp_allow_remote_clipboard_files {
+                rdp_options.clipboard.allow_remote_files = v;
+            }
+            let rdp_cancel = jsh_rdp::RdpCancelToken::new();
+            rdp_options.cancel_token = Some(rdp_cancel.clone());
+            let handle = tokio::spawn(async move {
+                jsh_rdp::client::run_client_with_options(params, rdp_options).await
+            });
             let res = tokio::time::timeout(auth_timeout, async {
                 while let Some(ev) = ev_rx.recv().await {
                     match ev {
@@ -3310,6 +3925,8 @@ pub async fn test_connection(
                 }
             })
             .await;
+            // 无论成功/超时都触发取消，避免测试连接残留会话线程。
+            rdp_cancel.cancel();
             drop(in_tx);
 
             match res {
@@ -3369,15 +3986,41 @@ pub async fn test_connection(
                 },
                 password,
             };
-            let tls_policy = match input.vnc_tls_policy.as_deref().unwrap_or("") {
-                "systemRoots" | "system_roots" | "system" => jsh_vnc::VncTlsPolicy::SystemRoots,
-                _ => jsh_vnc::VncTlsPolicy::AcceptAny,
+            // 空串（旧版本未保存该字段）沿用历史默认 AcceptAny；显式 systemRoots 才严格校验；
+            // pinned 使用本次输入或已保存 profile 的 PEM 证书。
+            let pinned_pem = input
+                .vnc_tls_pinned_pem
+                .as_deref()
+                .or_else(|| {
+                    saved_profile.as_ref().and_then(|sp| {
+                        sp.options
+                            .extra
+                            .get(crate::runtime::VNC_PINNED_PEM_EXTRA)
+                            .map(String::as_str)
+                    })
+                })
+                .unwrap_or("");
+            let tls_policy = match crate::runtime::build_vnc_tls_policy(
+                input.vnc_tls_policy.as_deref().unwrap_or(""),
+                pinned_pem,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    push_log!(&mut logs, format!("VNC TLS 配置无效：{e}"));
+                    return Ok(TestConnectionResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!("VNC TLS 配置无效：{e}"),
+                        logs,
+                    });
+                }
             };
             push_log!(&mut logs, "正在执行 VNC RFB 版本协商与安全认证…");
-            match tokio::time::timeout(
-                auth_timeout,
-                jsh_vnc::VncClient::connect_with_policy(host, port, &vnc_creds, tls_policy),
-            )
+            match tokio::time::timeout(auth_timeout, async {
+                jsh_vnc::VncClient::connect_with_policy(host, port, &vnc_creds, tls_policy.clone())
+                    .await
+                    .map_err(|e| crate::runtime::vnc_connect_error_hint(e, &tls_policy))
+            })
             .await
             {
                 Ok(Ok(client)) => {
@@ -3816,6 +4459,8 @@ pub fn local_mkdir(path: String) -> Result<(), String> {
 }
 
 /// 本机会话：重命名 / 移动。目标已存在时拒绝（Windows 与 Unix 语义一致，绝不静默覆盖）。
+/// Windows 大小写不敏感文件系统上的仅大小写变更（`foo.txt` → `FOO.TXT`）指向同一文件，
+/// 必须允许重命名。
 pub fn local_rename(from: String, to: String) -> Result<(), String> {
     validate_local_path(&from)?;
     validate_local_path(&to)?;
@@ -3823,6 +4468,35 @@ pub fn local_rename(from: String, to: String) -> Result<(), String> {
         return Ok(());
     }
     if std::fs::symlink_metadata(&to).is_ok() {
+        let from_path = std::path::Path::new(&from);
+        let to_path = std::path::Path::new(&to);
+        let same_identity = same_file_identity(from_path, to_path);
+        #[cfg(windows)]
+        {
+            // 目标存在时仅允许两种情况：同一文件（大小写仅变更），或路径仅大小写不同。
+            let case_only = same_identity || from.to_lowercase() == to.to_lowercase();
+            if case_only {
+                // Windows 上直接 rename 通常可更新大小写；若失败则借同目录临时名两步完成。
+                if std::fs::rename(&from, &to).is_ok() {
+                    return Ok(());
+                }
+                let parent = from_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let tmp = parent.join(format!(
+                    ".jsh_rename_{}_{:x}",
+                    std::process::id(),
+                    rand::random::<u64>()
+                ));
+                std::fs::rename(&from, &tmp)
+                    .map_err(|e| format!("重命名失败: {e}"))?;
+                if let Err(e) = std::fs::rename(&tmp, &to) {
+                    let _ = std::fs::rename(&tmp, &from);
+                    return Err(format!("重命名失败: {e}"));
+                }
+                return Ok(());
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = same_identity;
         return Err(format!("目标已存在: {to}"));
     }
     std::fs::rename(&from, &to).map_err(|e| format!("重命名失败: {e}"))
@@ -4202,7 +4876,29 @@ pub fn clear_transfers(state: &AppState) -> usize {
 }
 
 /// 按任务记录重跑（暂停恢复 / 失败重试）：从注册表取回协议参数后统一分派。
+/// 任何早期校验失败（源文件不存在、会话已关闭、队列满等）都必须把任务落为 failed，
+/// 否则任务会永远停在 queued 状态。
 pub(crate) async fn dispatch_transfer_op(
+    state: &AppState,
+    id: jsh_core::TransferId,
+    op: crate::transfers::TransferOp,
+) -> Result<(), String> {
+    let result = dispatch_transfer_op_inner(state, id, op).await;
+    if let Err(e) = &result {
+        let still_active = state
+            .runtime
+            .transfers()
+            .get(id)
+            .map(|r| !r.is_terminal())
+            .unwrap_or(false);
+        if still_active {
+            state.runtime.transfers().fail(id, e.clone());
+        }
+    }
+    result
+}
+
+async fn dispatch_transfer_op_inner(
     state: &AppState,
     id: jsh_core::TransferId,
     op: crate::transfers::TransferOp,
@@ -4369,20 +5065,75 @@ pub async fn local_copy(state: &AppState, from: String, to: String) -> Result<()
 
 /// 无 UI 可调用的本地复制实现；`existing` 为暂停恢复/失败重试沿用的任务 id。
 /// 目标已有长度与任务记录一致时从该偏移续写，否则从头覆盖。
-/// 比较源/目标 metadata 是否指向同一文件；用于拒绝自复制截断源文件。
-/// Unix 上比较 dev+ino 可识别硬链接；其它平台再配合 canonicalize 路径比较。
-fn same_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+/// 比较两个路径是否指向同一文件；用于拒绝自复制截断源文件。
+/// Unix 上比较 dev+ino 可识别硬链接；Windows 上通过
+/// GetFileInformationByHandle 比较卷序列号 + 文件索引（可识别硬链接）。
+fn same_file_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        a.dev() == b.dev() && a.ino() == b.ino()
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Windows 的卷序列号/文件索引 API 在 stable Rust 尚未稳定，改由
-        // canonicalize 比较 + 同路径/大小写差异检查兜底。
+        windows_same_file_identity(a, b)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
         let _ = (a, b);
         false
+    }
+}
+
+#[cfg(windows)]
+fn windows_same_file_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut std::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    fn file_identity(path: &std::path::Path) -> Option<(u32, u64)> {
+        let file = std::fs::File::open(path).ok()?;
+        let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            GetFileInformationByHandle(file.as_raw_handle() as *mut std::ffi::c_void, &mut info)
+        };
+        if ok == 0 {
+            return None;
+        }
+        let index = ((info.file_index_high as u64) << 32) | info.file_index_low as u64;
+        Some((info.volume_serial_number, index))
+    }
+
+    match (file_identity(a), file_identity(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
     }
 }
 
@@ -4417,10 +5168,8 @@ pub(crate) async fn local_copy_impl(
         return Err("本地复制只支持普通文件".into());
     }
     let same_path = same_file_path(&from, &to);
-    let same_inode = match tokio::fs::metadata(&to).await {
-        Ok(dst_meta) => same_file_identity(&src_meta, &dst_meta),
-        Err(_) => false,
-    };
+    let same_inode = tokio::fs::metadata(&to).await.is_ok()
+        && same_file_identity(std::path::Path::new(&from), std::path::Path::new(&to));
     if same_path || same_inode {
         let msg = "源路径与目标路径指向同一文件，已拒绝复制".to_string();
         if let Some(id) = existing {
@@ -4874,13 +5623,8 @@ pub async fn sftp_download_dir_impl(
         .ensure_sftp(sid_num)
         .await
         .ok_or("当前会话不支持 SFTP，无法下载目录")?;
-    let base = remote_dir
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-        .unwrap_or("download");
-    let local_root = std::path::PathBuf::from(local_parent).join(base);
+    let base = safe_download_root_name(remote_dir)?;
+    let local_root = std::path::PathBuf::from(local_parent).join(&base);
     tokio::fs::create_dir_all(&local_root)
         .await
         .map_err(|e| format!("创建本地目录失败: {e}"))?;
@@ -4889,6 +5633,7 @@ pub async fn sftp_download_dir_impl(
         vec![(remote_dir.to_string(), local_root, 0)];
     let mut files = 0usize;
     let mut dirs = 1usize;
+    let mut skipped: Vec<(String, String)> = Vec::new();
     const CHUNK: usize = 256 * 1024;
     const MAX_DEPTH: usize = 64;
 
@@ -4898,20 +5643,19 @@ pub async fn sftp_download_dir_impl(
         }
         let entries = fs.readdir(&cur_remote).await.map_err(|e| e.to_string())?;
         for entry in entries {
-            if entry.name.is_empty()
-                || entry.name == "."
-                || entry.name == ".."
-                || entry.name.contains('/')
-                || entry.name.contains('\\')
-            {
-                continue;
-            }
-            let child_remote = if cur_remote.ends_with('/') {
-                format!("{}{}", cur_remote, entry.name)
-            } else {
-                format!("{}/{}", cur_remote, entry.name)
+            let entry_name = match crate::transfers::safe_local_entry_name(&entry.name) {
+                Ok(name) => name,
+                Err(reason) => {
+                    skipped.push((entry.name.clone(), reason));
+                    continue;
+                }
             };
-            let child_local = cur_local.join(&entry.name);
+            let child_remote = if cur_remote.ends_with('/') {
+                format!("{}{}", cur_remote, entry_name)
+            } else {
+                format!("{}/{}", cur_remote, entry_name)
+            };
+            let child_local = cur_local.join(entry_name);
             if entry.is_dir {
                 tokio::fs::create_dir_all(&child_local)
                     .await
@@ -4941,7 +5685,32 @@ pub async fn sftp_download_dir_impl(
             }
         }
     }
+    reject_skipped_download_entries(&skipped)?;
     Ok((files, dirs))
+}
+
+/// 目录下载遇到无法安全保存到本地文件系统的远端条目名时，
+/// 不能静默跳过并报告成功：汇总数量与名称返回明确错误。
+fn reject_skipped_download_entries(skipped: &[(String, String)]) -> Result<(), String> {
+    if skipped.is_empty() {
+        return Ok(());
+    }
+    const SHOW: usize = 5;
+    let shown: Vec<String> = skipped
+        .iter()
+        .take(SHOW)
+        .map(|(name, reason)| format!("{name:?}（{reason}）"))
+        .collect();
+    let more = if skipped.len() > SHOW {
+        format!(" 等共 {} 项", skipped.len())
+    } else {
+        String::new()
+    };
+    Err(format!(
+        "目录下载未完成：{} 个远端条目名无法安全保存到本地，已跳过：{}{more}",
+        skipped.len(),
+        shown.join("、")
+    ))
 }
 
 // ─── 容器文件通道：目录上传/下载与单文件传输任务 ──────────────────────────
@@ -5016,13 +5785,9 @@ async fn container_download_dir_impl(
     remote_dir: &str,
     local_parent: &str,
 ) -> Result<(usize, usize), String> {
-    let base = remote_dir
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-        .unwrap_or("download");
-    let local_root = std::path::PathBuf::from(local_parent).join(base);
+    validate_local_path(local_parent)?;
+    let base = safe_download_root_name(remote_dir)?;
+    let local_root = std::path::PathBuf::from(local_parent).join(&base);
     tokio::fs::create_dir_all(&local_root)
         .await
         .map_err(|e| format!("创建本地目录失败: {e}"))?;
@@ -5031,6 +5796,7 @@ async fn container_download_dir_impl(
         vec![(remote_dir.to_string(), local_root, 0)];
     let mut files = 0usize;
     let mut dirs = 1usize;
+    let mut skipped: Vec<(String, String)> = Vec::new();
     const MAX_DEPTH: usize = 64;
 
     while let Some((cur_remote, cur_local, depth)) = stack.pop() {
@@ -5042,20 +5808,19 @@ async fn container_download_dir_impl(
             .await
             .map_err(|e| e.to_string())?;
         for entry in entries {
-            if entry.name.is_empty()
-                || entry.name == "."
-                || entry.name == ".."
-                || entry.name.contains('/')
-                || entry.name.contains('\\')
-            {
-                continue;
-            }
-            let child_remote = if cur_remote.ends_with('/') {
-                format!("{}{}", cur_remote, entry.name)
-            } else {
-                format!("{}/{}", cur_remote, entry.name)
+            let entry_name = match crate::transfers::safe_local_entry_name(&entry.name) {
+                Ok(name) => name,
+                Err(reason) => {
+                    skipped.push((entry.name.clone(), reason));
+                    continue;
+                }
             };
-            let child_local = cur_local.join(&entry.name);
+            let child_remote = if cur_remote.ends_with('/') {
+                format!("{}{}", cur_remote, entry_name)
+            } else {
+                format!("{}/{}", cur_remote, entry_name)
+            };
+            let child_local = cur_local.join(entry_name);
             if entry.is_dir {
                 tokio::fs::create_dir_all(&child_local)
                     .await
@@ -5070,6 +5835,7 @@ async fn container_download_dir_impl(
             }
         }
     }
+    reject_skipped_download_entries(&skipped)?;
     Ok((files, dirs))
 }
 
@@ -5210,10 +5976,15 @@ async fn container_upload_compressed(
         .unwrap_or("upload")
         .to_string();
     let suffix = unique_transfer_suffix();
-    let archive_path =
-        std::env::temp_dir().join(format!("jsh_up_{}_{}.tar.gz", name, suffix));
+    let archive_path = new_transfer_archive_path("jsh_up")?;
     let archive = archive_path.to_string_lossy().to_string();
-    let size = jsh_sftp::pack_targz(local_path, &archive).map_err(|e| e.to_string())?;
+    let size = match jsh_sftp::pack_targz(local_path, &archive) {
+        Ok(size) => size,
+        Err(e) => {
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(e.to_string());
+        }
+    };
 
     let trimmed_target = remote_dir.trim_end_matches('/');
     let target = if trimmed_target.is_empty() {
@@ -5274,19 +6045,29 @@ async fn container_download_compressed(
         Some((p, _)) => p,
         None => ".",
     };
-    let base = remote_path.rsplit('/').next().unwrap_or("data");
+    let base = remote_path.rsplit('/').next().unwrap_or("");
+    validate_tar_download_base(base)?;
     let suffix = unique_transfer_suffix();
     let remote_archive =
         join_remote_child(parent, &format!(".jsh_dl_{}_{}.tar.gz", base, suffix));
     let pack = format!(
-        "tar -czf {} -C {} {}",
+        "tar -czf {} -C {} -- {}",
         sh_quote_posix(&remote_archive),
         sh_quote_posix(parent),
         sh_quote_posix(base)
     );
-    cfs.exec_script(&pack, std::time::Duration::from_secs(300))
+    if let Err(e) = cfs
+        .exec_script(&pack, std::time::Duration::from_secs(300))
         .await
-        .map_err(|e| format!("容器内打包失败: {e}"))?;
+    {
+        let _ = cfs
+            .exec_script(
+                &format!("rm -f {}", sh_quote_posix(&remote_archive)),
+                std::time::Duration::from_secs(30),
+            )
+            .await;
+        return Err(format!("容器内打包失败: {e}"));
+    }
     let meta = match cfs.stat(&remote_archive).await {
         Ok(m) => m,
         Err(e) => {
@@ -5299,8 +6080,7 @@ async fn container_download_compressed(
             return Err(e.to_string());
         }
     };
-    let archive_path =
-        std::env::temp_dir().join(format!("jsh_dl_{}_{}.tar.gz", base, suffix));
+    let archive_path = new_transfer_archive_path("jsh_dl")?;
     let archive = archive_path.to_string_lossy().to_string();
     state
         .audit
@@ -5396,9 +6176,15 @@ pub async fn upload_compressed_impl(
         .unwrap_or("upload")
         .to_string();
     let suffix = unique_transfer_suffix();
-    let archive_path = std::env::temp_dir().join(format!("jsh_up_{}_{}.tar.gz", name, suffix));
+    let archive_path = new_transfer_archive_path("jsh_up")?;
     let archive = archive_path.to_string_lossy().to_string();
-    let size = jsh_sftp::pack_targz(local_path, &archive).map_err(|e| e.to_string())?;
+    let size = match jsh_sftp::pack_targz(local_path, &archive) {
+        Ok(size) => size,
+        Err(e) => {
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(e.to_string());
+        }
+    };
 
     // 根目录 "/" 去掉尾斜杠会变成空串，tar -C "" 直接失败：显式还原为 "/"。
     let trimmed_target = remote_dir.trim_end_matches('/');
@@ -5529,37 +6315,52 @@ pub async fn download_compressed_impl(
         Some((p, _)) => p,
         None => ".",
     };
-    let base = remote_path.rsplit('/').next().unwrap_or("data");
+    let base = remote_path.rsplit('/').next().unwrap_or("");
+    validate_tar_download_base(base)?;
     // 唯一后缀（时间戳 + pid + 自增序号）：并发下载同名目录不会互相覆盖；
     // 残留的旧归档也不会被下一次调用误判为"已完成"并解出旧内容。
     let suffix = unique_transfer_suffix();
     let remote_archive = join_remote_child(parent, &format!(".jsh_dl_{}_{}.tar.gz", base, suffix));
-    // 必须用 -C <parent> <base>，否则 tar 会把 parent 整个目录（含无关文件）打进去。
+    // 必须用 -C <parent> -- <base>，否则 tar 会把 parent 整个目录（含无关文件）打进去；
+    // `--` 终止选项解析，避免以 `-` 开头的名字被当作 tar 选项。
     let (code, output) = state
         .runtime
         .exec_remote_argv(
             sid_num,
-            &["tar", "-czf", &remote_archive, "-C", parent, base],
+            &["tar", "-czf", &remote_archive, "-C", parent, "--", base],
         )
         .await
         .map_err(|e| e.to_string())?;
     if code != 0 {
+        let _ = state
+            .runtime
+            .exec_remote_argv(sid_num, &["rm", "-f", remote_archive.as_str()])
+            .await;
         return Err(format!("远端打包失败: {output}"));
     }
-    let meta = state
-        .runtime
-        .ensure_sftp(sid_num)
-        .await
-        .ok_or("无 SFTP 会话")?
-        .stat(&remote_archive)
-        .await
-        .map_err(|e| e.to_string())?;
-    let archive_path = std::env::temp_dir().join(format!("jsh_dl_{}_{}.tar.gz", base, suffix));
+    let Some(sftp) = state.runtime.ensure_sftp(sid_num).await else {
+        let _ = state
+            .runtime
+            .exec_remote_argv(sid_num, &["rm", "-f", remote_archive.as_str()])
+            .await;
+        return Err("无 SFTP 会话".into());
+    };
+    let meta = match sftp.stat(&remote_archive).await {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = state
+                .runtime
+                .exec_remote_argv(sid_num, &["rm", "-f", remote_archive.as_str()])
+                .await;
+            return Err(e.to_string());
+        }
+    };
+    let archive_path = new_transfer_archive_path("jsh_dl")?;
     let archive = archive_path.to_string_lossy().to_string();
     state
         .audit
         .log_transfer(sid_num, "DOWNLOAD(tar.gz)", &archive, remote_path);
-    let task = state
+    let task = match state
         .runtime
         .prepare_transfer(
             sid_num,
@@ -5568,7 +6369,17 @@ pub async fn download_compressed_impl(
             archive_path.clone(),
         )
         .await
-        .map_err(|e| e.to_string())?;
+    {
+        Ok(task) => task,
+        Err(e) => {
+            let _ = state
+                .runtime
+                .exec_remote_argv(sid_num, &["rm", "-f", remote_archive.as_str()])
+                .await;
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(e.to_string());
+        }
+    };
     // 先登记并订阅再投递，确保拿到终态事件；不再依赖本地文件大小做完成判定。
     let transfer_id = task.id;
     let mut transfer_rx = match register_and_start_sftp_task(state, task) {
@@ -5617,8 +6428,14 @@ pub async fn download_compressed_impl(
 // ─── MCP ────────────────────────────────────────────────────────────────
 
 pub async fn mcp_connect(state: &AppState, id: String) -> Result<String, String> {
-    let settings = AppSettings::load(state.store.as_deref());
-    let cfg = settings
+    let loaded = AppSettings::load(state.store.as_deref());
+    if loaded.has_locked_secret_placeholders() {
+        return Err(
+            "凭证保险库已锁定，无法读取 MCP 服务器密钥（env）；请先解锁凭证保险库后重试".into(),
+        );
+    }
+    let cfg = loaded
+        .without_locked_placeholders()
         .mcp_servers
         .into_iter()
         .find(|s| s.id == id)
@@ -5671,7 +6488,8 @@ pub fn mcp_tool_risk_label(tool: &str) -> String {
 /// 手动调用已连接 MCP 服务器的工具（两道闸门与旧版 Tauri 一致）：
 /// ① 服务器配置的 scope（主机/工具/风险上限）；② ToolPolicy 决策。
 /// `confirmed=false` 且策略要求确认时返回 `decision="RequiresConfirmation"` 且不执行；
-/// UI 弹确认框后以 `confirmed=true` 再调用，此时临时授权（仅当前进程）并执行。
+/// UI 弹确认框后以 `confirmed=true` 再调用：仅本次调用一次性放行，不持久化授权，
+/// 不会让 AI 自动模式随后无确认复用该写/危险工具。
 pub async fn mcp_call_tool(
     state: &AppState,
     server: String,
@@ -5687,12 +6505,24 @@ pub async fn mcp_call_tool(
     let host = scope_target_host(state, &tool, &args);
     let risk = jsh_mcp::infer_tool_risk(&tool);
     if !state.runtime.mcp.scope_permits(&server, &host, &tool, risk) {
+        state.runtime.mcp.record_manual_denial(
+            &server,
+            &tool,
+            jsh_mcp::AuthDecision::Denied,
+            &format!("scope 拒绝（主机 {host:?}，风险 {risk:?}）"),
+        );
         return Err(format!(
             "MCP 工具调用被 AI 访问策略阻止：服务器 {server}、工具 {tool}（风险 {risk:?}）、当前主机 {host:?} 不在该服务器的 scope 允许范围内"
         ));
     }
     if state.runtime.mcp.decision(&server, &tool) != jsh_mcp::AuthDecision::Allowed {
         if !confirmed {
+            state.runtime.mcp.record_manual_denial(
+                &server,
+                &tool,
+                jsh_mcp::AuthDecision::RequiresConfirmation,
+                &format!("等待用户确认（风险 {risk:?}），未执行"),
+            );
             return Ok(crate::runtime::McpToolCallOutcome {
                 server,
                 tool,
@@ -5700,12 +6530,17 @@ pub async fn mcp_call_tool(
                 output: String::new(),
             });
         }
-        state.runtime.mcp.grant_tool(&server, &tool);
+        return state
+            .runtime
+            .mcp
+            .call_tool_manual(&server, &tool, args, true)
+            .await
+            .map_err(|e| e.to_string());
     }
     state
         .runtime
         .mcp
-        .call_tool(&server, &tool, args)
+        .call_tool_manual(&server, &tool, args, false)
         .await
         .map_err(|e| e.to_string())
 }
@@ -5799,11 +6634,73 @@ fn require_vault(state: &AppState) -> Result<Arc<jsh_store::Vault>, String> {
 
 /// 把 DK 持久化到程序数据目录的 `vault.key`：凭证读写时按需懒加载，只有首次设置/改口令/
 /// 导出才需要主口令。不再写 OS keyring（其中可能残留与数据库不匹配的旧 DK）。
-fn persist_auto_unlock(vault: &Arc<jsh_store::Vault>, data_dir: &Path) {
+/// `no_vault_auto_unlock`（选项或 `JSH_VAULT_NO_AUTOUNLOCK`）启用时绝不写回密钥文件。
+fn persist_auto_unlock(state: &AppState, vault: &Arc<jsh_store::Vault>) {
+    if state.no_vault_auto_unlock {
+        // 禁用自动解锁时顺手清除任何残留密钥，避免外部/旧版本遗留文件被后续进程利用。
+        clear_local_auto_unlock(state);
+        return;
+    }
     if let Ok(key) = vault.export_key() {
-        if let Err(e) = jsh_store::local_key::save_dk(data_dir, &key) {
+        if let Err(e) = jsh_store::local_key::save_dk(&state.data_dir, &key) {
             tracing::warn!("保存本地自动解锁密钥失败: {e}");
         }
+    }
+}
+
+/// 确保数据目录中不再残留可自动解锁的 `vault.key`（锁定/重置/禁用自动解锁时调用）。
+fn clear_local_auto_unlock(state: &AppState) {
+    if let Err(e) = jsh_store::local_key::clear_dk(&state.data_dir) {
+        tracing::warn!("清除本地自动解锁密钥失败: {e}");
+    }
+}
+
+/// 把设置应用到审计 / AI / 图形运行时（调用方负责传入已剥离锁定占位符的设置）。
+fn apply_settings_to_runtime(state: &AppState, settings: &AppSettings) {
+    state.audit.configure(&settings.logging);
+    state.audit.configure_cleanup(&settings.cleanup);
+    state.runtime.reload_ai(&settings.ai);
+    state.runtime.reload_graphics(&settings.graphics);
+}
+
+/// 确保默认 Local Shell profile 的凭证存在（首次启动时若保险库未初始化/锁定，
+/// 当时的凭证写入会失败；初始化/解锁后据此补建空密码凭证）。
+pub(crate) fn ensure_local_shell_credential(state: &AppState) -> Result<(), String> {
+    let Some(store) = state.store.as_ref() else {
+        return Ok(());
+    };
+    let profiles = store.profiles();
+    let Some(profile) = profiles
+        .iter()
+        .find(|p| {
+            p.protocol == Protocol::Local
+                && !p.options.extra.contains_key("serial_port")
+                && (p.credential_ref.as_str() == "jokershell:local" || p.name == "Local Shell")
+        })
+        .or_else(|| {
+            profiles.iter().find(|p| {
+                p.protocol == Protocol::Local && !p.options.extra.contains_key("serial_port")
+            })
+        })
+    else {
+        return Ok(());
+    };
+    match store.lookup_credential(&profile.credential_ref) {
+        jsh_store::CredentialLookup::Found(_) => Ok(()),
+        jsh_store::CredentialLookup::Locked => {
+            Err("凭证保险库仍处于锁定状态，无法修复本地终端默认凭证".into())
+        }
+        jsh_store::CredentialLookup::Missing
+        | jsh_store::CredentialLookup::Unavailable(_) => store
+            .put_credential(
+                &profile.credential_ref,
+                &Credential {
+                    username: "local".into(),
+                    secret: Secret::Password(String::new()),
+                },
+            )
+            .map(|_| ())
+            .map_err(|e| format!("修复本地终端默认凭证失败: {e}")),
     }
 }
 
@@ -5813,7 +6710,55 @@ fn migrate_after_unlock(state: &AppState, vault: &Arc<jsh_store::Vault>) {
         crate::migrate_keyring_credentials_to_vault(s, vault);
         // 凭证引擎就绪后才能写凭证，明文代理密码迁移必须等此时再补跑。
         crate::migrate_plaintext_proxy_passwords(s);
+        // 旧版本明文存放在设置 JSON 里的 AI key / MCP env 密钥迁移进凭证后端。
+        if let Err(e) = crate::settings::migrate_legacy_settings_secrets(s) {
+            tracing::warn!("迁移旧设置明文密钥失败: {e}");
+        }
     }
+}
+
+/// 解锁/初始化后刷新运行期设置（AI/MCP/审计/图形）并修复首次启动遗留的默认凭证。
+/// 命令层是同步 API，异步 MCP HTTP 协调与 MCP 重连放到后台任务执行。
+fn refresh_runtime_settings_after_unlock(state: &AppState) {
+    let settings = AppSettings::load(state.store.as_deref()).without_locked_placeholders();
+    apply_settings_to_runtime(state, &settings);
+    if let Err(e) = ensure_local_shell_credential(state) {
+        tracing::warn!("{e}");
+    }
+    let runtime = state.runtime.clone();
+    let servers = settings.mcp_servers.clone();
+    let state_for_task = Arc::new((*state).clone());
+    let settings_for_http = settings.clone();
+    let task = async move {
+        if let Err(e) = state_for_task
+            .mcp_http
+            .reconcile(state_for_task.clone(), &settings_for_http)
+            .await
+        {
+            tracing::warn!("解锁后刷新内置 MCP HTTP 服务失败: {e}");
+            publish_mcp_http_error(&state_for_task, &e);
+        }
+        // 解锁后旧 MCP 连接可能是在锁定/空密钥状态下未建立或配置不完整：全部断开后按最新配置重建。
+        for (id, _) in runtime.mcp.status().await {
+            let _ = runtime.mcp.disconnect(&id).await;
+        }
+        runtime.mcp_autostart(&servers).await;
+    };
+    spawn_background_task(task);
+}
+
+/// 锁定/重置保险库后清除运行期内存中的密钥态：重新加载已脱敏设置、停止持有
+/// 内存 Token 的 MCP HTTP 监听并断开 MCP 子进程连接（解锁后刷新流程会重新应用）。
+fn clear_secrets_from_runtime_on_lock(state: &AppState) {
+    let settings = AppSettings::load(state.store.as_deref()).without_locked_placeholders();
+    apply_settings_to_runtime(state, &settings);
+    state.mcp_http.stop_listener();
+    let runtime = state.runtime.clone();
+    spawn_background_task(async move {
+        for (id, _) in runtime.mcp.status().await {
+            let _ = runtime.mcp.disconnect(&id).await;
+        }
+    });
 }
 
 pub fn vault_status(state: &AppState) -> VaultStatusDto {
@@ -5839,23 +6784,30 @@ pub fn vault_status(state: &AppState) -> VaultStatusDto {
 pub fn vault_initialize(state: &AppState, passphrase: String) -> Result<(), String> {
     let vault = require_vault(&state)?;
     vault.initialize(&passphrase).map_err(|e| e.to_string())?;
-    persist_auto_unlock(&vault, &state.data_dir);
+    persist_auto_unlock(&state, &vault);
     migrate_after_unlock(&state, &vault);
+    refresh_runtime_settings_after_unlock(state);
     Ok(())
 }
 
 pub fn vault_unlock(state: &AppState, passphrase: String) -> Result<(), String> {
     let vault = require_vault(&state)?;
     vault.unlock(&passphrase).map_err(|e| e.to_string())?;
-    persist_auto_unlock(&vault, &state.data_dir);
+    persist_auto_unlock(&state, &vault);
     migrate_after_unlock(&state, &vault);
+    refresh_runtime_settings_after_unlock(state);
     Ok(())
 }
 
 pub fn vault_lock(state: &AppState) -> Result<(), String> {
-    require_vault(&state)?
+    let vault = require_vault(&state)?;
+    let result = vault
         .lock()
-        .map_err(|e| format!("锁定凭证保险库失败: {e}"))?;
+        .map_err(|e| format!("锁定凭证保险库失败: {e}"));
+    // Vault 未配置 dk_file（no_auto_unlock 启动）时 lock 不会删文件，这里始终兜底清理。
+    clear_local_auto_unlock(state);
+    result?;
+    clear_secrets_from_runtime_on_lock(state);
     Ok(())
 }
 
@@ -5864,9 +6816,12 @@ pub fn vault_lock(state: &AppState) -> Result<(), String> {
 /// - 当 `delete_profiles` 为 true 时，同时删除全部已保存的连接记录。
 pub fn vault_reset(state: &AppState, delete_profiles: bool) -> Result<(), String> {
     let vault = require_vault(&state)?;
-    vault
+    let reset_result = vault
         .reset()
-        .map_err(|e| format!("重置凭证保险库失败: {e}"))?;
+        .map_err(|e| format!("重置凭证保险库失败: {e}"));
+    // 同上：无论 Vault 实例是否持有 dk_file，都不留下可自动解锁的 vault.key。
+    clear_local_auto_unlock(state);
+    reset_result?;
     if delete_profiles {
         if let Some(store) = &state.store {
             let ids: Vec<jsh_core::ProfileId> = store.profiles().into_iter().map(|p| p.id).collect();
@@ -5875,6 +6830,7 @@ pub fn vault_reset(state: &AppState, delete_profiles: bool) -> Result<(), String
             }
         }
     }
+    clear_secrets_from_runtime_on_lock(state);
     Ok(())
 }
 
@@ -5891,7 +6847,7 @@ pub fn vault_change_passphrase(
     vault
         .change_passphrase(&old_passphrase, &new_passphrase)
         .map_err(|e| e.to_string())?;
-    persist_auto_unlock(&vault, &state.data_dir);
+    persist_auto_unlock(&state, &vault);
     Ok(())
 }
 
@@ -5909,12 +6865,15 @@ fn vault_export_impl(vault: &jsh_store::Vault, passphrase: &str) -> Result<Strin
             "secret": c.secret,
         }));
     }
-    serde_json::to_string_pretty(&serde_json::json!({
+    let plaintext = serde_json::to_string_pretty(&serde_json::json!({
         "version": 1,
         "exportedAt": chrono::Utc::now().to_rfc3339(),
         "credentials": items,
     }))
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    // 导出文件必须用主口令加密，绝不让明文凭证落盘。
+    jsh_store::encrypt_export_json(passphrase, &plaintext)
+        .map_err(|e| format!("加密导出凭证失败: {e}"))
 }
 
 /// 导出凭证：必须重新输入主口令验证，返回 JSON（前端选择路径保存）。
@@ -5972,13 +6931,49 @@ fn exportable_profile(mut p: jsh_core::ConnectionProfile) -> jsh_core::Connectio
     p
 }
 
+/// 导入前校验 profile 文本字段：拒绝控制字符、超长与空名称。
+fn validate_imported_profile(item: &ExportedProfile) -> Result<(), String> {
+    let p = &item.profile;
+    validate_profile_field(
+        "导入连接名称",
+        p.name.trim(),
+        PROFILE_NAME_MAX_CHARS,
+        false,
+    )?;
+    validate_profile_field(
+        "导入连接主机地址",
+        p.host.trim(),
+        PROFILE_HOST_MAX_CHARS,
+        true,
+    )?;
+    validate_profile_field(
+        "导入连接域名",
+        p.options.domain.trim(),
+        PROFILE_FIELD_MAX_CHARS,
+        true,
+    )?;
+    validate_profile_field(
+        "导入连接用户名",
+        item.username.trim(),
+        PROFILE_FIELD_MAX_CHARS,
+        true,
+    )?;
+    if let Some(group) = jsh_core::group_of(p) {
+        jsh_core::validate_group_name(&group)?;
+    }
+    Ok(())
+}
+
 /// 导入时重建 profile：分配全新 id 与 credential_ref（凭证不随 JSON 迁移，
 /// 用户需重新输入密码）；代理密码引用也一并清空，避免指向不存在的 keyring 条目。
 fn imported_profile(src: jsh_core::ConnectionProfile) -> jsh_core::ConnectionProfile {
-    let mut p = jsh_core::ConnectionProfile::new(&src.name, src.protocol, &src.host, src.port);
+    let name = src.name.trim().to_string();
+    let host = src.host.trim().to_string();
+    let mut p = jsh_core::ConnectionProfile::new(name, src.protocol, host, src.port);
     p.color = src.color.clone();
     p.tags = src.tags.clone();
     p.options = exportable_profile(src).options;
+    p.options.domain = p.options.domain.trim().to_string();
     if let Some(proxy) = p.options.proxy.as_mut() {
         proxy.password = None;
     }
@@ -5990,14 +6985,27 @@ fn imported_profile(src: jsh_core::ConnectionProfile) -> jsh_core::ConnectionPro
     p
 }
 
-/// 去重键：name + host + protocol（严格按任务约定，不做大小写折叠）。
+/// 导入/比较前归一化文本字段：去重必须基于 trim 后的 name/host/domain，
+/// 否则 `" prod "` / `" 10.0.0.1 "` 会绕过与现有连接的匹配或产生重复项。
+fn normalize_import_profile(mut p: jsh_core::ConnectionProfile) -> jsh_core::ConnectionProfile {
+    p.name = p.name.trim().to_string();
+    p.host = p.host.trim().to_string();
+    p.options.domain = p.options.domain.trim().to_string();
+    p
+}
+
+/// 去重键：name + host + protocol（按任务约定不做大小写折叠，但先 trim 归一化）。
 fn profile_identity(p: &jsh_core::ConnectionProfile) -> (String, String, String) {
-    (p.name.clone(), p.host.clone(), format!("{:?}", p.protocol))
+    (
+        p.name.trim().to_string(),
+        p.host.trim().to_string(),
+        format!("{:?}", p.protocol),
+    )
 }
 
 /// 纯函数：选出本次真正要导入的 profile。
 /// merge 跳过已存在的同名/同主机/同协议项；replace 忽略现有集合。
-/// 导入包内部的重复项同样去重（保留第一条）。
+/// 导入包内部的重复项同样去重（保留第一条）；返回的 profile 已做文本 trim 归一化。
 fn select_imports(
     existing: &[jsh_core::ConnectionProfile],
     incoming: &[ExportedProfile],
@@ -6012,11 +7020,12 @@ fn select_imports(
     incoming
         .iter()
         .filter_map(|item| {
-            let key = profile_identity(&item.profile);
+            let normalized = normalize_import_profile(item.profile.clone());
+            let key = profile_identity(&normalized);
             if existing_keys.contains(&key) || !seen.insert(key) {
                 None
             } else {
-                Some(item.profile.clone())
+                Some(normalized)
             }
         })
         .collect()
@@ -6155,6 +7164,14 @@ fn parse_ssh_config_to_exports(text: &str) -> Vec<ExportedProfile> {
 /// mode="replace" 先清空现有连接再加入（高风险，调用方必须传明确的 "replace" 字符串）。
 /// 返回实际导入条数。凭证不会导入，所有连接需重新输入密码。
 pub fn import_profiles(state: &AppState, json: String, mode: String) -> Result<usize, String> {
+    const IMPORT_MAX_BYTES: usize = 8 * 1024 * 1024;
+    if json.len() > IMPORT_MAX_BYTES {
+        return Err(format!(
+            "导入内容过大（{} 字节，上限 {} 字节）",
+            json.len(),
+            IMPORT_MAX_BYTES
+        ));
+    }
     let Some(s) = &state.store else {
         return Err("未启用持久化存储".into());
     };
@@ -6177,20 +7194,56 @@ pub fn import_profiles(state: &AppState, json: String, mode: String) -> Result<u
         }
         parsed
     };
+    // 先完整校验全部待导入项，再触碰现有连接（避免 replace 删除后才发现非法条目）。
+    for item in &incoming {
+        validate_imported_profile(item).map_err(|e| format!("导入连接配置无效：{e}"))?;
+    }
     let existing = s.profiles();
     let selected = select_imports(&existing, &incoming, replace);
-    if replace {
-        // 只删除 profile 本身；凭证引用统一保留对待，避免误删仍被其他条目引用的秘密。
-        for p in &existing {
-            s.delete_profile(p.id).map_err(|e| e.to_string())?;
-        }
-    }
-    let mut imported = 0usize;
+    // 在删除/写入前先分配好新 id 与 credential_ref，分配失败不影响现有数据。
+    let mut prepared = Vec::with_capacity(selected.len());
     for src in selected {
         let mut p = imported_profile(src);
         p.id = s.allocate_profile_id().map_err(|e| e.to_string())?;
         p.credential_ref = CredentialRef::new(format!("jokershell:profile:{}", p.id.get()));
-        s.upsert_profile(&p).map_err(|e| e.to_string())?;
+        prepared.push(p);
+    }
+    if replace {
+        // 只删除 profile 本身；凭证引用统一保留对待，避免误删仍被其他条目引用的秘密。
+        let mut deleted: std::collections::HashSet<ProfileId> =
+            std::collections::HashSet::new();
+        for p in &existing {
+            if let Err(e) = s.delete_profile(p.id) {
+                // 仓储层暂无事务 API：失败时尽力恢复已删除的旧连接。
+                for old in &existing {
+                    if deleted.contains(&old.id) {
+                        let _ = s.upsert_profile(old);
+                    }
+                }
+                return Err(e.to_string());
+            }
+            deleted.insert(p.id);
+        }
+        let mut inserted: Vec<ProfileId> = Vec::new();
+        for p in &prepared {
+            match s.upsert_profile(p) {
+                Ok(()) => inserted.push(p.id),
+                Err(e) => {
+                    for id in inserted {
+                        let _ = s.delete_profile(id);
+                    }
+                    for old in &existing {
+                        let _ = s.upsert_profile(old);
+                    }
+                    return Err(e.to_string());
+                }
+            }
+        }
+        return Ok(prepared.len());
+    }
+    let mut imported = 0usize;
+    for p in &prepared {
+        s.upsert_profile(p).map_err(|e| e.to_string())?;
         imported += 1;
     }
     Ok(imported)
@@ -6305,7 +7358,16 @@ pub fn list_workspaces(state: &AppState) -> Vec<String> {
 /// 恢复布局：读回布局树，经 EventBus 发 Command::SetLayout。
 /// 会话本身不自动重连——前端应根据 WorkspaceData.sessions 提示用户重新连接。
 pub fn load_workspace(state: &AppState, name: String) -> Result<(), String> {
+    const WORKSPACE_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
     let path = workspace_file(&state.data_dir, &name)?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("读取工作区失败: {e}"))?;
+    if meta.len() > WORKSPACE_FILE_MAX_BYTES {
+        return Err(format!(
+            "工作区文件过大（{} 字节，上限 {} 字节）",
+            meta.len(),
+            WORKSPACE_FILE_MAX_BYTES
+        ));
+    }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("读取工作区失败: {e}"))?;
     let data: WorkspaceData =
         serde_json::from_str(&text).map_err(|e| format!("工作区格式无效: {e}"))?;
@@ -6559,6 +7621,240 @@ mod tests {
     }
 
     #[test]
+    fn transfer_temp_dir_is_private_and_archive_paths_are_random() {
+        let dir = transfer_temp_dir().unwrap();
+        assert!(dir.is_dir(), "私有临时目录应已创建");
+        let p1 = new_transfer_archive_path("jsh_up").unwrap();
+        let p2 = new_transfer_archive_path("jsh_up").unwrap();
+        assert_ne!(p1, p2, "并发临时归档路径必须唯一");
+        assert_eq!(p1.parent(), Some(dir));
+        let name = p1.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("jsh_up_"), "name={name}");
+        assert!(name.ends_with(".tar.gz"), "name={name}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "Unix 传输临时目录必须仅属主可访问");
+        }
+    }
+
+    #[test]
+    fn download_path_validation_blocks_traversal_and_tar_options() {
+        assert_eq!(safe_download_root_name("/tmp/ok").unwrap(), "ok");
+        assert_eq!(safe_download_root_name("/").unwrap(), "download");
+        assert_eq!(safe_download_root_name("/tmp/..").unwrap(), "download");
+        #[cfg(windows)]
+        {
+            assert!(safe_download_root_name("/tmp/a/b\\c").is_err());
+            assert!(safe_download_root_name("/tmp/C:evil").is_err());
+        }
+        #[cfg(not(windows))]
+        {
+            // Unix 文件名允许反斜杠与冒号（仅 `/` 是路径分隔符）。
+            assert_eq!(safe_download_root_name("/tmp/a/b\\c").unwrap(), "b\\c");
+            assert_eq!(safe_download_root_name("/tmp/C:evil").unwrap(), "C:evil");
+        }
+
+        // tar 调用已用 `--` 终止选项解析：以 `-` 开头的名字是合法文件名，不再拒绝。
+        assert!(validate_tar_download_base("-evil").is_ok());
+        assert!(validate_tar_download_base("-czf").is_ok());
+        assert!(validate_tar_download_base("").is_err());
+        assert!(validate_tar_download_base(".").is_err());
+        assert!(validate_tar_download_base("..").is_err());
+        assert!(validate_tar_download_base("a\nb").is_err());
+        assert!(validate_tar_download_base("normal.txt").is_ok());
+    }
+
+    #[test]
+    fn skipped_download_entries_are_reported_not_silently_ignored() {
+        assert!(reject_skipped_download_entries(&[]).is_ok());
+        let skipped = vec![
+            ("bad:name".to_string(), "非法字符".to_string()),
+            ("CON".to_string(), "保留设备名".to_string()),
+        ];
+        let err = reject_skipped_download_entries(&skipped).unwrap_err();
+        assert!(err.contains("2 个"), "{err}");
+        assert!(err.contains("bad:name"), "{err}");
+        assert!(err.contains("CON"), "{err}");
+    }
+
+    #[test]
+    fn test_connection_verifier_uses_state_known_hosts() {
+        let (app, _store, dir) = jump_test_state();
+        app.known_hosts
+            .learn("test-conn.example", 2222, "SHA256:known")
+            .unwrap();
+        let verifier = test_connection_host_key_verifier(&app);
+        assert!(verifier
+            .verify("test-conn.example", 2222, "SHA256:known")
+            .unwrap());
+        assert!(
+            !verifier
+                .verify("test-conn.example", 2222, "SHA256:changed")
+                .unwrap(),
+            "已知主机密钥变化必须拒绝"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_fields_reject_control_chars_and_oversize() {
+        let (app, store, dir) = jump_test_state();
+        for bad in [
+            edit_conn("bad\nname", "10.0.0.1", "22", "pw", 1),
+            edit_conn("ok", "10.0.0.2\rbad", "22", "pw", 1),
+            edit_conn("ok", "10.0.0.3", "22", "pw", 1),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut c)| {
+            if i == 2 {
+                c.username = "alice\0".into();
+            }
+            c
+        }) {
+            assert!(create_profile_impl(&app, bad).is_err());
+        }
+        let long_name = "n".repeat(PROFILE_NAME_MAX_CHARS + 1);
+        assert!(create_profile_impl(
+            &app,
+            edit_conn(&long_name, "10.0.0.4", "22", "pw", 1)
+        )
+        .is_err());
+        let long_host = "h".repeat(PROFILE_HOST_MAX_CHARS + 1);
+        assert!(create_profile_impl(
+            &app,
+            edit_conn("ok", &long_host, "22", "pw", 1)
+        )
+        .is_err());
+        assert!(store.profiles().is_empty(), "非法字段不得写入存储");
+
+        let ok = create_profile_impl(&app, edit_conn(" ok ", " 10.0.0.5 ", "22", "pw", 1)).unwrap();
+        assert_eq!(ok.name, "ok");
+        assert_eq!(ok.address, "10.0.0.5:22");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_profiles_validates_before_replace_and_limits_size() {
+        let (app, store, dir) = jump_test_state();
+        let existing = ConnectionProfile::new("keep", Protocol::Ssh, "10.0.0.1", 22);
+        store.upsert_profile(&existing).unwrap();
+        let export = ProfilesExport {
+            version: 1,
+            exported_at: "2026-01-01T00:00:00Z".into(),
+            profiles: vec![sample_export("10.0.0.9", "evil\nname")],
+        };
+        let err = import_profiles(&app, serde_json::to_string(&export).unwrap(), "replace".into())
+            .unwrap_err();
+        assert!(err.contains("控制字符"), "err={err}");
+        assert_eq!(store.profiles().len(), 1, "校验失败不得删除现有连接");
+        assert_eq!(store.profiles()[0].name, "keep");
+
+        let export = ProfilesExport {
+            version: 1,
+            exported_at: "2026-01-01T00:00:00Z".into(),
+            profiles: vec![sample_export("bad\rhost", "ok")],
+        };
+        assert!(import_profiles(&app, serde_json::to_string(&export).unwrap(), "merge".into())
+            .is_err());
+
+        let oversized = " ".repeat(8 * 1024 * 1024 + 1);
+        let err = import_profiles(&app, oversized, "merge".into()).unwrap_err();
+        assert!(err.contains("过大"), "err={err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manual_mcp_confirmation_is_one_shot_not_persisted() {
+        let (app, _store, dir) = jump_test_state();
+        let before = app.runtime.mcp.decision("srv", "write_terminal");
+        assert_ne!(before, jsh_mcp::AuthDecision::Allowed);
+        let outcome = mcp_call_tool(
+            &app,
+            "srv".into(),
+            "write_terminal".into(),
+            serde_json::json!({}),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.decision, "RequiresConfirmation");
+
+        let err = mcp_call_tool(
+            &app,
+            "srv".into(),
+            "write_terminal".into(),
+            serde_json::json!({}),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("未连接"), "err={err}");
+        assert_eq!(
+            app.runtime.mcp.decision("srv", "write_terminal"),
+            before,
+            "手动确认只能一次性放行，不得持久化授权给 AI 自动模式"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn spawn_http_once(response: Vec<u8>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(&response).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn list_ai_models_does_not_follow_redirects() {
+        let (addr, handle) = spawn_http_once(
+            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        let mut settings = AppSettings::default();
+        settings.ai.provider = Some(jsh_ai::AiProviderConfig::OpenAI(jsh_ai::OpenAiConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: String::new(),
+            model: "m".into(),
+        }));
+        let err = list_ai_models(settings).await.unwrap_err();
+        assert!(err.contains("302"), "err={err}");
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn list_ai_models_rejects_oversized_response() {
+        let (addr, handle) = spawn_http_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        let mut settings = AppSettings::default();
+        settings.ai.provider = Some(jsh_ai::AiProviderConfig::OpenAI(jsh_ai::OpenAiConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: String::new(),
+            model: "m".into(),
+        }));
+        let err = list_ai_models(settings).await.unwrap_err();
+        assert!(
+            err.contains("过大") || err.contains("上限"),
+            "err={err}"
+        );
+        let _ = handle.await;
+    }
+
+    #[test]
     fn mcp_config_change_detection() {
         use crate::settings::McpServerConfig;
         let base = McpServerConfig {
@@ -6690,6 +7986,10 @@ mod tests {
             agent_allowed_fingerprints: vec!["SHA256:abc".into()],
             rdp_resolution: Some("1920x1080".into()),
             rdp_fps: Some(60),
+            rdp_tls_cert_policy: "systemRoots".into(),
+            rdp_tls_min: "1.2".into(),
+            rdp_allow_standard_security: false,
+            rdp_allow_remote_clipboard_files: false,
             smb_wmi: false,
             vnc_username_auth: true,
             init_commands: vec!["export A=1".into()],
@@ -6698,6 +7998,7 @@ mod tests {
             ftps: true,
             ftps_accept_invalid_certs: true,
             vnc_tls_policy: "systemRoots".into(),
+            vnc_tls_pinned_pem: String::new(),
             proxy: Some(ProfileProxyDto {
                 kind: "http".into(),
                 host: "127.0.0.1".into(),
@@ -6718,6 +8019,7 @@ mod tests {
         assert_eq!(json["ftps"], true);
         assert_eq!(json["ftpsAcceptInvalidCerts"], true);
         assert_eq!(json["vncTlsPolicy"], "systemRoots");
+        assert_eq!(json["vncTlsPinnedPem"], "");
         assert_eq!(json["proxy"]["kind"], "http");
         assert_eq!(json["jumpHostCount"], 2);
         assert_eq!(json["smbShare"], "Users");
@@ -6943,6 +8245,7 @@ mod tests {
             store: Some(store.clone()),
             vault: None,
             data_dir: dir.clone(),
+            no_vault_auto_unlock: false,
             active_sid: Arc::new(std::sync::Mutex::new(None)),
             audit: Arc::new(crate::audit::AuditLogger::new(dir.clone())),
             ftp_sessions: Arc::new(dashmap::DashMap::new()),
@@ -6987,9 +8290,14 @@ mod tests {
             }],
             clear_jump_hosts: false,
             vnc_tls_policy: "acceptAny".into(),
+            vnc_tls_pinned_pem: String::new(),
             agent_allowed_fingerprints: String::new(),
             rdp_resolution: String::new(),
             rdp_fps: None,
+            rdp_tls_cert_policy: String::new(),
+            rdp_tls_min: String::new(),
+            rdp_allow_standard_security: false,
+            rdp_allow_remote_clipboard_files: false,
             smb_wmi: false,
             serial: None,
             smb_share: String::new(),
@@ -7108,9 +8416,14 @@ mod tests {
             jump_hosts: Vec::new(),
             clear_jump_hosts: false,
             vnc_tls_policy: "acceptAny".into(),
+            vnc_tls_pinned_pem: String::new(),
             agent_allowed_fingerprints: String::new(),
             rdp_resolution: String::new(),
             rdp_fps: None,
+            rdp_tls_cert_policy: String::new(),
+            rdp_tls_min: String::new(),
+            rdp_allow_standard_security: false,
+            rdp_allow_remote_clipboard_files: false,
             smb_wmi: false,
             serial: None,
             smb_share: String::new(),
@@ -7882,7 +9195,17 @@ mod tests {
         vault.lock().unwrap();
         assert!(!vault.is_unlocked());
         let json = vault_export_impl(&vault, pass).unwrap();
-        assert!(json.contains("export-secret"), "{json}");
+        assert!(
+            !json.contains("export-secret"),
+            "导出文件不得包含明文凭证: {json}"
+        );
+        let plaintext = jsh_store::decrypt_export_json(pass, &json).expect("解密导出内容");
+        assert!(plaintext.contains("export-secret"), "{plaintext}");
+        assert!(plaintext.contains("alice"), "{plaintext}");
+        assert!(
+            jsh_store::decrypt_export_json("wrong-passphrase", &json).is_err(),
+            "错误主口令不得解开导出文件"
+        );
         assert!(!vault.is_unlocked(), "导出不得改变锁定状态");
         assert!(vault_export_impl(&vault, "wrong-passphrase").is_err());
     }
@@ -7971,5 +9294,422 @@ mod tests {
         .unwrap();
         assert_eq!(old.tab_id, None);
         assert_eq!(old.smb_wmi, None);
+    }
+
+    #[test]
+    fn import_dedup_trims_names_and_hosts() {
+        let existing = vec![jsh_core::ConnectionProfile::new(
+            "prod",
+            Protocol::Ssh,
+            "10.0.0.1",
+            22,
+        )];
+        let mut dup = sample_export("10.0.0.1", "prod");
+        dup.profile.name = " prod ".into();
+        dup.profile.host = " 10.0.0.1 ".into();
+        let mut fresh = sample_export("10.0.0.2", "stage");
+        fresh.profile.name = " stage ".into();
+        fresh.profile.host = " 10.0.0.2 ".into();
+        let fresh_dup = fresh.clone();
+        let selected = select_imports(&existing, &[dup, fresh, fresh_dup], false);
+        assert_eq!(selected.len(), 1, "trim 后应同时命中已有项并对包内重复去重");
+        assert_eq!(selected[0].name, "stage");
+        assert_eq!(selected[0].host, "10.0.0.2");
+    }
+
+    #[test]
+    fn delete_and_update_profiles_preserve_credentials_referenced_by_others() {
+        let (app, store, dir) = jump_test_state();
+        // A: SSH profile with proxy password ref.
+        let mut conn_a = edit_conn("ref-src", "10.9.0.1", "22", "pw-a", 1);
+        conn_a.proxy = Some(ProxyInput {
+            kind: "socks5".into(),
+            host: "127.0.0.1".into(),
+            port: "1080".into(),
+            username: "px".into(),
+            password: "proxy-secret".into(),
+        });
+        let dto_a = create_profile_impl(&app, conn_a).unwrap();
+        let pid_a = ProfileId(dto_a.id.parse().unwrap());
+        let stored_a = store.profile(pid_a).unwrap();
+        let main_ref = stored_a.credential_ref.clone();
+        let proxy_ref = stored_a
+            .options
+            .proxy
+            .as_ref()
+            .and_then(|p| p.password.clone())
+            .expect("proxy ref");
+        let proxy_cref = CredentialRef::new(proxy_ref.clone());
+        assert!(store.credential(&main_ref).is_ok());
+
+        // B 引用 A 作为跳板机（JumpAuth::Ref 共享 A 主凭证，proxy 也被复制共享同一引用）。
+        let dto_b = create_profile_impl(&app, jump_new_connection(&dto_a.id)).unwrap();
+        let pid_b = ProfileId(dto_b.id.parse().unwrap());
+        let stored_b = store.profile(pid_b).unwrap();
+        assert_eq!(
+            stored_b
+                .options
+                .jump_hosts[0]
+                .proxy
+                .as_ref()
+                .and_then(|p| p.password.as_deref()),
+            Some(proxy_ref.as_str())
+        );
+
+        // 更新 A 关闭代理：旧代理密码仍被 B 的跳板机引用，不得删除。
+        let mut edit_a = edit_conn("ref-src", "10.9.0.1", "22", "", 1);
+        edit_a.proxy = None;
+        update_profile_impl(&app, &dto_a.id, edit_a).unwrap();
+        assert!(store.profile(pid_a).unwrap().options.proxy.is_none());
+        assert!(
+            store.credential(&proxy_cref).is_ok(),
+            "被其它 profile 跳板机引用的代理密码不得删除"
+        );
+
+        // 删除 A：B 仍通过 JumpAuth::Ref / 跳板代理引用 A 的凭证，两条凭证都必须保留。
+        delete_profile_impl(&app, &dto_a.id).unwrap();
+        assert!(store.profile(pid_a).is_none());
+        assert!(store.profile(pid_b).is_some());
+        assert!(
+            store.credential(&main_ref).is_ok(),
+            "被跳板机引用的主凭证不得随被引用 profile 删除"
+        );
+        assert!(
+            store.credential(&proxy_cref).is_ok(),
+            "被跳板机代理引用的凭证不得随被引用 profile 删除"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retry_resume_dispatch_failure_marks_transfer_failed() {
+        let (app, _store, dir) = jump_test_state();
+        let task = jsh_core::TransferTask::new(
+            jsh_core::TransferDirection::Download,
+            jsh_core::SessionId(1),
+            "/remote/a.bin".to_string(),
+            std::path::PathBuf::from("/tmp/a.bin"),
+            10,
+        );
+        let id = task.id;
+        app.runtime.transfers().register(
+            id,
+            crate::transfers::TransferOp::Sftp { task: task.clone() },
+            jsh_core::SessionId(1),
+            "sftp",
+            jsh_core::TransferDirection::Download,
+            "a.bin".into(),
+            "/tmp/a.bin".into(),
+            "/remote/a.bin".into(),
+            10,
+            true,
+            0,
+        );
+        app.runtime.transfers().start(id);
+        assert!(app.runtime.transfers().pause(id));
+        assert_eq!(
+            app.runtime.transfers().finish_aborted(id).as_deref(),
+            Some("paused")
+        );
+        // 填满命令队列让分派在早期校验阶段失败。
+        for _ in 0..16 {
+            assert!(app.bus.try_send_command(Command::Snapshot).is_some());
+        }
+        let err = resume_transfer(&app, id.get()).await.unwrap_err();
+        assert!(err.contains("队列"), "err={err}");
+        let rec = app.runtime.transfers().get(id).unwrap();
+        assert_eq!(rec.state, "failed", "早期失败不得让任务卡在 queued: {rec:?}");
+        assert!(rec.error.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn close_session_delivers_even_when_queue_full() {
+        let bus = jsh_protocol::EventBus::new(1);
+        assert!(bus.try_send_command(Command::Snapshot).is_some());
+        let sid = SessionId(7);
+        let deliver = send_close_session_reliably(&bus, sid);
+        tokio::pin!(deliver);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), &mut deliver)
+                .await
+                .is_err(),
+            "队列已满时应等待容量而不是丢弃 CloseSession"
+        );
+        let first = bus.recv_command().await.unwrap();
+        assert!(matches!(first.payload, Command::Snapshot));
+        tokio::time::timeout(std::time::Duration::from_secs(1), deliver)
+            .await
+            .expect("队列腾出后必须完成投递");
+        let next = tokio::time::timeout(std::time::Duration::from_secs(1), bus.recv_command())
+            .await
+            .expect("应收到 CloseSession")
+            .unwrap();
+        assert!(matches!(next.payload, Command::CloseSession { session_id } if session_id == sid));
+    }
+
+    #[tokio::test]
+    async fn close_session_with_active_cleanup_is_non_blocking_and_still_closes() {
+        let (app, store, dir) = jump_test_state();
+        let mut settings = AppSettings::default();
+        settings.cleanup.enabled = true;
+        settings.save(Some(&store)).unwrap();
+        let mut p = ConnectionProfile::new("ssh-clean", Protocol::Ssh, "127.0.0.1", 22);
+        p.id = ProfileId(42);
+        store.upsert_profile(&p).unwrap();
+        let tab = app
+            .runtime
+            .session_manager()
+            .add_tab(jsh_core::Tab::new(jsh_core::TabKind::Terminal, "ssh-clean"));
+        let sid = app
+            .runtime
+            .session_manager()
+            .begin_connect_with_tab(p.id, tab, "ssh-clean", jsh_core::TabKind::Terminal)
+            .unwrap();
+        let started = std::time::Instant::now();
+        close_session_impl(&app, &sid.get().to_string()).await.unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "清理不应阻塞关闭调用"
+        );
+        let req = tokio::time::timeout(std::time::Duration::from_secs(3), app.bus.recv_command())
+            .await
+            .expect("CloseSession 最终必须送达")
+            .unwrap();
+        assert!(
+            matches!(req.payload, Command::CloseSession { session_id } if session_id == sid)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_input_deserializes_without_password_and_preserves_on_edit() {
+        let input: ProxyInput = serde_json::from_value(serde_json::json!({
+            "kind": "http", "host": "127.0.0.1", "port": "8080", "username": "u"
+        }))
+        .unwrap();
+        assert!(input.password.is_empty());
+
+        let (app, store, dir) = jump_test_state();
+        let mut conn = edit_conn("proxy-dto", "10.9.1.1", "22", "pw", 1);
+        conn.proxy = Some(ProxyInput {
+            kind: "http".into(),
+            host: "127.0.0.1".into(),
+            port: "8080".into(),
+            username: "u".into(),
+            password: "secret".into(),
+        });
+        let dto = create_profile_impl(&app, conn).unwrap();
+        let pid = ProfileId(dto.id.parse().unwrap());
+        let pref = store
+            .profile(pid)
+            .unwrap()
+            .options
+            .proxy
+            .as_ref()
+            .and_then(|p| p.password.clone())
+            .unwrap();
+        let mut edit = edit_conn("proxy-dto", "10.9.1.1", "22", "", 1);
+        edit.proxy = Some(input);
+        update_profile_impl(&app, &dto.id, edit).unwrap();
+        assert_eq!(
+            store
+                .profile(pid)
+                .unwrap()
+                .options
+                .proxy
+                .and_then(|p| p.password),
+            Some(pref),
+            "DTO 未带 password 时应保留旧代理密码引用"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rdp_security_options_roundtrip_and_clear_on_protocol_change() {
+        let (app, store, dir) = jump_test_state();
+        let mut conn = edit_conn("rdp-sec", "10.9.2.1", "3389", "pw", 1);
+        conn.kind = 1;
+        conn.rdp_tls_cert_policy = "acceptInvalid".into();
+        conn.rdp_tls_min = "1.0".into();
+        conn.rdp_allow_standard_security = true;
+        conn.rdp_allow_remote_clipboard_files = true;
+        let dto = create_profile_impl(&app, conn).unwrap();
+        let pid = ProfileId(dto.id.parse().unwrap());
+        let stored = store.profile(pid).unwrap();
+        let extra = &stored.options.extra;
+        assert_eq!(
+            extra
+                .get(jsh_rdp::PROFILE_OPTION_TLS_CERT_POLICY)
+                .map(String::as_str),
+            Some("acceptInvalid")
+        );
+        assert_eq!(
+            extra
+                .get(jsh_rdp::PROFILE_OPTION_TLS_MIN)
+                .map(String::as_str),
+            Some("1.0")
+        );
+        assert_eq!(
+            extra
+                .get(jsh_rdp::PROFILE_OPTION_ALLOW_STANDARD_SECURITY)
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            extra
+                .get(jsh_rdp::PROFILE_OPTION_ALLOW_REMOTE_CLIPBOARD_FILES)
+                .map(String::as_str),
+            Some("1")
+        );
+        let opts = jsh_rdp::RdpConnectOptions::from_profile(&stored);
+        assert_eq!(opts.tls_cert_policy, jsh_rdp::RdpTlsCertPolicy::AcceptInvalid);
+        assert_eq!(opts.min_tls_version, jsh_rdp::RdpTlsMinVersion::Tls10);
+        assert!(opts.allow_standard_security_fallback);
+        assert!(opts.clipboard.allow_remote_files);
+        let dto = profile_dto(&store, &stored);
+        assert_eq!(dto.rdp_tls_cert_policy, "acceptInvalid");
+        assert_eq!(dto.rdp_tls_min, "1.0");
+        assert!(dto.rdp_allow_standard_security);
+        assert!(dto.rdp_allow_remote_clipboard_files);
+
+        // 切换为非 RDP 协议时必须清除全部 RDP 选项。
+        let mut to_ssh = edit_conn("rdp-sec", "10.9.2.1", "22", "", 0);
+        to_ssh.rdp_tls_cert_policy = "acceptInvalid".into();
+        update_profile_impl(&app, &dto.id, to_ssh).unwrap();
+        let cleared = store.profile(pid).unwrap();
+        for key in [
+            jsh_rdp::PROFILE_OPTION_TLS_CERT_POLICY,
+            jsh_rdp::PROFILE_OPTION_TLS_MIN,
+            jsh_rdp::PROFILE_OPTION_ALLOW_STANDARD_SECURITY,
+            jsh_rdp::PROFILE_OPTION_ALLOW_REMOTE_CLIPBOARD_FILES,
+        ] {
+            assert!(!cleared.options.extra.contains_key(key), "未清理 {key}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn local_copy_rejects_windows_hardlink_self_copy() {
+        let (state, _store, dir) = jump_test_state();
+        let a = dir.join("hard-a.bin");
+        let b = dir.join("hard-b.bin");
+        let payload = b"must survive hardlink copy";
+        std::fs::write(&a, payload).unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        let err = local_copy_impl(
+            &state,
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+            None,
+        )
+        .await
+        .expect_err("硬链接自复制必须拒绝");
+        assert!(err.contains("同一文件"), "err={err}");
+        assert_eq!(std::fs::read(&a).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_http_apply_disable_with_invalid_draft_preserves_previous_host_port() {
+        let (app, store, dir) = jump_test_state();
+        let mut prev = AppSettings::default();
+        prev.mcp_http.enabled = false;
+        prev.mcp_http.host = "127.0.0.1".into();
+        prev.mcp_http.port = 19001;
+        prev.mcp_local_root = "/tmp/jsh-mcp-safe-work".into();
+        prev.save(Some(&store)).unwrap();
+        let result = mcp_http_apply(
+            &app,
+            false,
+            "   ".into(),
+            1,
+            "read".into(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "relative\\bad".into(),
+        )
+        .await
+        .expect("关闭服务时非法草稿 host/port/local-root 不得阻止停止");
+        assert!(!result.status.enabled);
+        let loaded = AppSettings::load(Some(&store));
+        assert_eq!(loaded.mcp_http.host, "127.0.0.1");
+        assert_eq!(loaded.mcp_http.port, 19001);
+        assert_eq!(loaded.mcp_local_root, "/tmp/jsh-mcp-safe-work");
+        // 启用时非法工作目录必须明确拒绝且不落盘（也不启动监听）。
+        let err = mcp_http_apply(
+            &app,
+            true,
+            "127.0.0.1".into(),
+            18923,
+            "read".into(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "relative\\bad".into(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("MCP 本机文件工作目录"), "{err}");
+        let loaded = AppSettings::load(Some(&store));
+        assert_eq!(loaded.mcp_local_root, "/tmp/jsh-mcp-safe-work");
+        // 启用时非法地址/端口必须明确拒绝且不落盘。
+        let err = mcp_http_apply(
+            &app,
+            true,
+            "bad host".into(),
+            1,
+            "read".into(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("监听") || err.contains("端口"), "{err}");
+        let loaded = AppSettings::load(Some(&store));
+        assert!(!loaded.mcp_http.enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ai_helpers_reject_locked_secret_placeholders() {
+        let mut settings = AppSettings::default();
+        settings.ai.enabled = true;
+        settings.ai.base_url = "http://127.0.0.1:1".into();
+        settings.ai.api_key = crate::settings::LOCKED_SECRET_PLACEHOLDER.into();
+        let err = test_ai(settings.clone()).await.unwrap_err();
+        assert!(err.contains("锁定"), "{err}");
+        let err = list_ai_models(settings).await.unwrap_err();
+        assert!(err.contains("锁定"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_rename_allows_case_only_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "jsh_case_rename_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("foo.txt");
+        let to = dir.join("FOO.TXT");
+        std::fs::write(&from, b"hello").unwrap();
+        local_rename(
+            from.to_string_lossy().into_owned(),
+            to.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(names.iter().any(|n| n == "FOO.TXT"), "names={names:?}");
+        assert_eq!(std::fs::read(&to).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

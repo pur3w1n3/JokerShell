@@ -170,15 +170,44 @@ fn event_from_line(
                 other => other.to_string(),
             };
             // 唯一 index：不同 NDJSON 行里的下标会重复。
-            assembler.push_complete(
+            if let Err(e) = assembler.push_complete(
                 call["id"].as_str(),
                 call["function"]["name"].as_str(),
                 Some(&args),
                 events.len(),
-            );
+            ) {
+                events.push(StreamEvent::Error(format!("工具调用数据无效: {e}")));
+                return true;
+            }
         }
     }
     json["done"].as_bool() == Some(true)
+}
+
+/// 处理 NDJSON 流中的完整行；返回 `true` 表示流已结束（done 或 error）。
+fn process_ndjson_lines(
+    decoder: &mut LineDecoder,
+    assembler: &mut ToolCallAssembler,
+    batch: &mut Vec<StreamEvent>,
+    on_event: &(dyn Fn(StreamEvent) + Send + Sync),
+) -> bool {
+    while let Some(line) = decoder.next_line() {
+        batch.clear();
+        let finished = event_from_line(&line, batch, assembler);
+        for ev in batch.drain(..) {
+            if !matches!(ev, StreamEvent::Done) {
+                on_event(ev);
+            }
+        }
+        if finished {
+            for (_, call) in std::mem::take(assembler).finish() {
+                on_event(StreamEvent::ToolCall(call));
+            }
+            on_event(StreamEvent::Done);
+            return true;
+        }
+    }
+    false
 }
 
 /// 把已拼接的工具调用按首次出现位置插回事件序列。
@@ -221,6 +250,7 @@ impl OllamaProvider {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(600))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| DomainError::protocol("ai", format!("创建 HTTP 客户端失败: {e}")))?;
         Ok(Self { config, client })
@@ -311,26 +341,55 @@ impl LlmProvider for OllamaProvider {
             body["think"] = serde_json::json!(true);
         }
 
-        let response = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| DomainError::network("ai", format!("请求 Ollama 失败: {e}"), true))?;
+        let response = crate::send_with_safe_redirects(
+            &self.client,
+            &url,
+            false,
+            "请求 Ollama 失败",
+            |client, url| client.post(url).json(&body),
+        )
+        .await?;
         if !response.status().is_success() {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
+            let bytes =
+                crate::read_response_prefix_limited(response, crate::MAX_AI_ERROR_BODY_BYTES)
+                    .await;
+            let text = String::from_utf8_lossy(&bytes);
             return Err(DomainError::protocol(
                 "ai",
                 format!("Ollama 返回错误 {status}: {}", truncate_chars(&text, 200)),
             ));
         }
+        if response
+            .content_length()
+            .is_some_and(|n| n > crate::MAX_AI_STREAM_BYTES as u64)
+        {
+            return Err(DomainError::protocol(
+                "ai",
+                "Ollama 流式响应超过大小上限",
+            ));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut mode = if content_type.contains("ndjson") || content_type.contains("jsonl") {
+            ResponseMode::Ndjson
+        } else if content_type.contains("json") {
+            ResponseMode::Json
+        } else {
+            ResponseMode::Sniff
+        };
 
         let mut stream = response.bytes_stream();
         let mut decoder = LineDecoder::default();
         let mut assembler = ToolCallAssembler::default();
         let mut batch = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut sniff_buf: Vec<u8> = Vec::new();
+        let mut json_buf: Vec<u8> = Vec::new();
         loop {
             // 空闲保护：服务端长时间不推送数据时不能无限挂起调用方。
             let chunk = match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
@@ -345,31 +404,85 @@ impl LlmProvider for OllamaProvider {
                     ))
                 }
             };
-            decoder.push(&chunk)?;
-            while let Some(line) = decoder.next_line() {
-                batch.clear();
-                let finished = event_from_line(&line, &mut batch, &mut assembler);
-                for ev in batch.drain(..) {
-                    if !matches!(ev, StreamEvent::Done) {
-                        on_event(ev);
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > crate::MAX_AI_STREAM_BYTES {
+                return Err(DomainError::protocol(
+                    "ai",
+                    "Ollama 流式响应超过大小上限",
+                ));
+            }
+            match mode {
+                ResponseMode::Sniff => {
+                    sniff_buf.extend_from_slice(&chunk);
+                    if let Some(pos) = sniff_buf.iter().position(|&b| b == b'\n') {
+                        let first_line = String::from_utf8_lossy(&sniff_buf[..=pos]);
+                        if serde_json::from_str::<serde_json::Value>(first_line.trim()).is_ok() {
+                            mode = ResponseMode::Ndjson;
+                            decoder.push(&sniff_buf)?;
+                            sniff_buf.clear();
+                        } else {
+                            mode = ResponseMode::Json;
+                            json_buf.append(&mut sniff_buf);
+                        }
                     }
                 }
-                if finished {
-                    for (_, call) in assembler.finish() {
-                        on_event(StreamEvent::ToolCall(call));
-                    }
-                    on_event(StreamEvent::Done);
-                    return Ok(());
+                ResponseMode::Ndjson => decoder.push(&chunk)?,
+                ResponseMode::Json => json_buf.extend_from_slice(&chunk),
+            }
+            if mode == ResponseMode::Ndjson
+                && process_ndjson_lines(&mut decoder, &mut assembler, &mut batch, on_event)
+            {
+                return Ok(());
+            }
+        }
+        if mode == ResponseMode::Sniff {
+            if sniff_buf.iter().all(|b| b.is_ascii_whitespace()) {
+                on_event(StreamEvent::Done);
+                return Ok(());
+            }
+            mode = ResponseMode::Json;
+            json_buf.append(&mut sniff_buf);
+        }
+        if mode == ResponseMode::Json {
+            let text = String::from_utf8_lossy(&json_buf).into_owned();
+            if serde_json::from_str::<serde_json::Value>(&text).is_err() {
+                on_event(StreamEvent::Error(
+                    "Ollama 返回了无法解析的响应内容".into(),
+                ));
+                return Ok(());
+            }
+            let mut events = Vec::new();
+            event_from_line(&text, &mut events, &mut assembler);
+            let has_error = events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::Error(_)));
+            for ev in events {
+                if !matches!(ev, StreamEvent::Done) {
+                    on_event(ev);
                 }
             }
+            for (_, call) in assembler.finish() {
+                on_event(StreamEvent::ToolCall(call));
+            }
+            if !has_error {
+                on_event(StreamEvent::Done);
+            }
+            return Ok(());
         }
         if let Some(line) = decoder.finish() {
             batch.clear();
-            event_from_line(&line, &mut batch, &mut assembler);
+            let finished = event_from_line(&line, &mut batch, &mut assembler);
             for ev in batch.drain(..) {
                 if !matches!(ev, StreamEvent::Done) {
                     on_event(ev);
                 }
+            }
+            if finished {
+                for (_, call) in std::mem::take(&mut assembler).finish() {
+                    on_event(StreamEvent::ToolCall(call));
+                }
+                on_event(StreamEvent::Done);
+                return Ok(());
             }
         }
         for (_, call) in assembler.finish() {
@@ -380,10 +493,19 @@ impl LlmProvider for OllamaProvider {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponseMode {
+    Sniff,
+    Ndjson,
+    Json,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{MockRequest, MockResponse, MockServer};
     use crate::ToolCall;
+    use std::sync::Arc;
 
     #[test]
     fn default_config() {
@@ -530,6 +652,89 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, vec!["text", "tool", "text"]);
+    }
+
+    fn test_provider(base_url: &str) -> OllamaProvider {
+        OllamaProvider::new(OllamaConfig {
+            base_url: base_url.to_string(),
+            model: "test".into(),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn follows_same_origin_redirect_and_parses_plain_json_response() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_handler = seen.clone();
+        let server = MockServer::start(move |req: MockRequest| {
+            seen_handler.lock().unwrap().push(req.path.clone());
+            if req.path == "/api/chat" {
+                MockResponse::redirect(301, "/v2/api/chat")
+            } else if req.body.contains("error-test") {
+                MockResponse::json(200, r#"{"error":"model not found"}"#)
+            } else {
+                MockResponse::json(
+                    200,
+                    "{\n  \"model\": \"test\",\n  \"message\": {\n    \"role\": \"assistant\",\n    \"content\": \"hello\",\n    \"tool_calls\": [{\"function\":{\"name\":\"srv__read_file\",\"arguments\":{\"path\":\"a\"}}}]\n  },\n  \"done\": true\n}",
+                )
+            }
+        })
+        .await;
+        let provider = test_provider(&server.base_url);
+        let events = provider
+            .chat_stream(&ChatRequest::text(vec![ChatMessage::User("hi".into())]))
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Token("hello".into()),
+                StreamEvent::ToolCall(ToolCall {
+                    id: "call_0".into(),
+                    name: "srv__read_file".into(),
+                    arguments: "{\"path\":\"a\"}".into(),
+                }),
+                StreamEvent::Done,
+            ]
+        );
+        let err_events = provider
+            .chat_stream(&ChatRequest::text(vec![ChatMessage::User(
+                "error-test".into(),
+            )]))
+            .await
+            .unwrap();
+        assert_eq!(
+            err_events,
+            vec![StreamEvent::Error("model not found".into())]
+        );
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&"/v2/api/chat".to_string()), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn parses_ndjson_stream_over_http() {
+        let server = MockServer::start(|_req: MockRequest| {
+            MockResponse::new(200)
+                .header("Content-Type", "application/x-ndjson")
+                .body(
+                    "{\"message\":{\"content\":\"a\"},\"done\":false}\n\
+                     {\"message\":{\"content\":\"b\"},\"done\":true}\n",
+                )
+        })
+        .await;
+        let provider = test_provider(&server.base_url);
+        let events = provider
+            .chat_stream(&ChatRequest::text(vec![ChatMessage::User("hi".into())]))
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Token("a".into()),
+                StreamEvent::Token("b".into()),
+                StreamEvent::Done
+            ]
+        );
     }
 
     #[test]

@@ -43,6 +43,43 @@ pub(crate) fn restrict_db_permissions(_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// 在 Connection::open 之前以 0600 预创建数据库文件（Unix），消除默认 0644 窗口。
+/// 文件已存在时先收紧其权限，避免打开后才纠正造成短暂泄露窗口。
+#[cfg(unix)]
+pub(crate) fn precreate_private_db_file(path: &std::path::Path) -> Result<()> {
+    fn ensure_one(path: &std::path::Path) -> Result<()> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| DomainError::storage(format!("收紧数据库文件权限失败: {e}")))
+            }
+            Err(e) => Err(DomainError::storage(format!("创建数据库文件失败: {e}"))),
+        }
+    }
+
+    ensure_one(path)?;
+    // 预创建 WAL/SHM 旁路文件为 0600，消除 SQLite 首次创建 sidecar 时按 umask 落盘的窗口。
+    for suffix in ["-wal", "-shm"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        ensure_one(&std::path::PathBuf::from(name))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn precreate_private_db_file(_path: &std::path::Path) -> Result<()> {
+    Ok(())
+}
+
 /// 基于 SQLite 的持久化仓储，同时实现配置与偏好仓储。
 /// 连接用 Mutex 包裹以保证 Send+Sync 与串行访问（仓储接口为同步）。
 pub struct SqliteStore {
@@ -53,13 +90,18 @@ impl SqliteStore {
     /// 打开（或创建）数据库文件并运行版本化迁移。
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let path = path.as_ref();
+        // 先以 0600 预创建数据库文件（Unix），避免 SQLite 默认按 umask 创建出 0644 的短暂窗口。
+        precreate_private_db_file(path)?;
         let conn = Connection::open(path)
             .map_err(|e| DomainError::storage(format!("打开数据库失败: {e}")))?;
         // Vault 与 SqliteStore 共用同一 DB 文件：busy_timeout 避免并发写立即 SQLITE_BUSY。
+        // secure_delete：删除/更新时用零覆盖旧内容，减少敏感配置残留。
         conn.execute_batch(
-            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;",
+            "PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;",
         )
         .map_err(|e| DomainError::storage(format!("设置数据库参数失败: {e}")))?;
+        // journal_mode=WAL 后 sidecar 已创建，尽早收紧权限再执行迁移。
+        restrict_db_permissions(path)?;
         let store = Self {
             conn: Mutex::new(conn),
         };
@@ -71,6 +113,21 @@ impl SqliteStore {
         // 迁移后 sidecar 已创建，此时一并纠正权限（含已存在的过宽权限文件）。
         restrict_db_permissions(path)?;
         Ok(store)
+    }
+
+    /// 清除已删除/覆盖数据的磁盘残留：截断 WAL 并 VACUUM 整库重写。
+    /// 用于迁移旧明文密码等敏感变更之后。
+    pub fn compact_private_data(&self) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| DomainError::storage(format!("截断数据库 WAL 失败: {e}")))?;
+        conn.execute_batch("VACUUM;")
+            .map_err(|e| DomainError::storage(format!("压缩数据库以清除残留失败: {e}")))?;
+        // VACUUM 在 WAL 模式下产生的新页仍可能停在 WAL 中：再次 checkpoint 并截断，
+        // 确保新库内容落主文件且 WAL 不保留旧页残影。
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| DomainError::storage(format!("截断数据库 WAL 失败: {e}")))?;
+        Ok(())
     }
 
     /// 把进程内 `ProfileId` 计数器推进到库内最大 id 之后（只前进不回退）。
@@ -92,6 +149,10 @@ impl SqliteStore {
     pub fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()
             .map_err(|e| DomainError::storage(format!("打开内存数据库失败: {e}")))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(|e| DomainError::storage(format!("设置数据库参数失败: {e}")))?;
         let store = Self {
             conn: Mutex::new(conn),
         };
@@ -314,11 +375,16 @@ impl ConfigRepository for SqliteStore {
         .map_err(|e| DomainError::storage(format!("写入配置失败: {e}")))?;
         Ok(())
     }
+
+    fn compact_private_data(&self) -> Result<()> {
+        SqliteStore::compact_private_data(self)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{InMemoryConfigStore, InMemoryCredentialStore, InMemoryProfileStore};
     use jsh_core::Protocol;
 
     #[test]
@@ -445,6 +511,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn secure_delete_enabled_and_compact_clears_free_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compact.db");
+        let store = SqliteStore::open(&path).unwrap();
+        {
+            let conn = store.conn.lock();
+            let enabled: i64 = conn
+                .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(enabled, 1, "打开连接时必须启用 secure_delete");
+        }
+        store
+            .set_raw("secret", "plaintext-proxy-password-abcdefgh")
+            .unwrap();
+        store.set_raw("secret", "x").unwrap();
+        store.compact_private_data().unwrap();
+        assert_eq!(store.get_raw("secret").as_deref(), Some("x"));
+        // VACUUM 后仍可继续读写。
+        store.set_raw("k2", "v2").unwrap();
+        assert_eq!(store.get_raw("k2").as_deref(), Some("v2"));
+        drop(store);
+        // AppStore 门面同样可调用压缩。
+        let store = SqliteStore::open(&path).unwrap();
+        store.set_raw("secret2", "y").unwrap();
+        store.compact_private_data().unwrap();
+        let mem_config = InMemoryConfigStore::default();
+        let mem_creds = InMemoryCredentialStore::default();
+        let app = crate::AppStore::new(
+            std::sync::Arc::new(InMemoryProfileStore::default()),
+            std::sync::Arc::new(mem_config),
+            std::sync::Arc::new(mem_creds),
+        );
+        app.compact_private_data().unwrap();
     }
 
     #[test]

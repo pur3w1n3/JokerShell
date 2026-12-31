@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { SearchHighlight } from "terminal_view.slint";
 export { Theme }
@@ -28,6 +28,11 @@ export component AppWindow inherits Window {
     background: Theme.bg;
     // 窗口 / 任务栏 / Alt-Tab 使用 JokerShell 吉祥物应用图标
     icon: @image-url("../../assets/icons/128x128@2x.png");
+
+    // 同步原生控件调色板明暗模式（使 Fluent ScrollView / ListView 滚动条与主题兼容）
+    public function set-color-scheme(light: bool) {
+        Palette.color-scheme = light ? ColorScheme.light : ColorScheme.dark;
+    }
 
     // ── page / home state ─────────────────────────────────────────────────
     in-out property <int> page: 0;
@@ -413,8 +418,10 @@ export component AppWindow inherits Window {
         allow-read-terminal: true,
         allow-write-terminal: true,
         allow-list-sessions: true,
+        allow-list-profiles: true,
         allow-file-list: true,
         allow-file-read: true,
+        mcp-tool-names: "",
         require-confirm-write: true,
         auto-tools: true,
         max-rounds: "8",
@@ -463,6 +470,7 @@ export component AppWindow inherits Window {
         http-port: "18923",
         http-grant-level: "read",
         http-allow-local-fs: false,
+        http-local-root: "",
         http-allowed-tags: "",
         http-allowed-hosts: "",
         http-busy: false,
@@ -472,6 +480,8 @@ export component AppWindow inherits Window {
         http-url: "",
         http-has-token: false,
         http-token-mask: "",
+        http-token-locked: false,
+        http-token-error: "",
         http-auth-requires-pass: true,
         http-visible-token: "",
         audit-tail: "",
@@ -504,7 +514,7 @@ export component AppWindow inherits Window {
         cleanup-confirm: "",
     };
     in-out property <AboutFormView> about-form: {
-        version: "v0.0.6",
+        version: "v0.0.7",
         build-info: "Rust + Slint 原生桌面",
         data-dir: "",
         licenses: "",
@@ -586,20 +596,15 @@ export component AppWindow inherits Window {
     in-out property <string> ed-agent-error: "";
     in-out property <[AgentIdentityRow]> ed-agent-rows;
 
-    // ── SSH 服务端登录审计面修改 ─────────────────────────────────────────
+    // ── SSH 服务端登录审计面修改（本次登录记录） ──────────────────────────
     in-out property <bool> sm-open: false;
     in-out property <bool> sm-loading: false;
     in-out property <bool> sm-busy: false;
     in-out property <string> sm-error: "";
     in-out property <string> sm-result: "";
-    in-out property <string> sm-confirming: "";
-    in-out property <string> sm-uid: "?";
-    in-out property <string> sm-username: "";
-    in-out property <bool> sm-sudo: false;
-    in-out property <bool> sm-pam-present: false;
-    in-out property <bool> sm-lastlog-active: false;
-    in-out property <bool> sm-auditctl: false;
-    in-out property <bool> sm-audit-exclude-self: false;
+    in-out property <string> sm-login-ip: "";
+    in-out property <string> sm-login-time: "";
+    in-out property <string> sm-target: "";
     in-out property <bool> ed-privacy: false;
     in-out property <bool> ed-login-cleanup: false;
     in-out property <bool> ed-legacy-algorithms: false;
@@ -608,9 +613,14 @@ export component AppWindow inherits Window {
     in-out property <string> ed-color-depth: "";
     in-out property <string> ed-rdp-resolution: "";
     in-out property <string> ed-rdp-fps: "";
+    in-out property <string> ed-rdp-tls-cert-policy: "systemRoots";
+    in-out property <string> ed-rdp-tls-min: "1.2";
+    in-out property <bool> ed-rdp-allow-standard-security: false;
+    in-out property <bool> ed-rdp-allow-remote-clipboard-files: false;
     in-out property <bool> ed-auto-restricted-admin: false;
     in-out property <bool> ed-vnc-username-auth: false;
-    in-out property <string> ed-vnc-tls-policy: "acceptAny";
+    in-out property <string> ed-vnc-tls-policy: "systemRoots";
+    in-out property <string> ed-vnc-tls-pinned-pem: "";
     in-out property <bool> ed-ftps: false;
     in-out property <bool> ed-ftps-accept-invalid: false;
     in-out property <bool> ed-smb-wmi: false;
@@ -1553,6 +1563,8 @@ export component AppWindow inherits Window {
                 drop-shadow-spread: -4px;
                 clip: true;
 
+                TouchArea { }
+
                 VerticalLayout {
                     width: parent.width;
                     height: parent.height;
@@ -1642,6 +1654,7 @@ export component AppWindow inherits Window {
 
                     if root.activity-items.length == 0 : VerticalLayout {
                         alignment: center;
+                        cross-axis-alignment: center;
                         vertical-stretch: 1;
                         spacing: 6px;
                         Icon { name: "shield"; size: 26px; tint: Theme.txt3.with-alpha(0.55); }
@@ -1666,7 +1679,7 @@ export component AppWindow inherits Window {
                                 width: parent.width;
                                 border-radius: 7px;
                                 background: act-row-ta.has-hover ? Theme.raised.with-alpha(0.6) : transparent;
-                                act-row-ta := TouchArea { mouse-cursor: pointer; }
+                                act-row-ta := TouchArea { mouse-cursor: default; }
                                 HorizontalLayout {
                                     x: 6px;
                                     width: parent.width - 12px;
@@ -1757,7 +1770,7 @@ export component AppWindow inherits Window {
             // 启动更新横幅（发现新版本且未关闭时浮在内容顶部）
             if root.update-view.has-update && !root.update-view.banner-dismissed && !root.update-modal-open : Rectangle {
                 x: 12px;
-                y: 6px;
+                y: 42px;
                 width: parent.width - 24px;
                 height: 38px;
                 border-radius: 10px;
@@ -1769,6 +1782,7 @@ export component AppWindow inherits Window {
                 drop-shadow-color: Theme.dialog-shadow;
                 drop-shadow-offset-y: 8px;
                 drop-shadow-spread: -2px;
+                TouchArea { }
                 HorizontalLayout {
                     x: 12px;
                     width: parent.width - 24px;
@@ -1788,6 +1802,7 @@ export component AppWindow inherits Window {
                         width: ubanner-btn.width + 16px;
                         border-radius: 6px;
                         background: ubanner-ta.has-hover ? Theme.accent-bright : Theme.accent;
+                        animate background { duration: 110ms; easing: ease-out; }
                         ubanner-ta := TouchArea { mouse-cursor: pointer; clicked => { root.update-open(); } }
                         ubanner-btn := Text {
                             x: 8px;
@@ -1830,16 +1845,26 @@ export component AppWindow inherits Window {
                 spacing: 6px;
                 cross-axis-alignment: center;
 
-                Icon {
-                    name: "dot";
-                    size: 7px;
-                    tint: root.page != 1
-                        ? Theme.ok.with-alpha(0.75)
+                Rectangle {
+                    property <color> st-color: root.page != 1
+                        ? Theme.ok
                         : (root.ws-state == 0
                             ? Theme.warn
                             : (root.ws-state == 2
                                 ? Theme.danger
                                 : (root.ws-state == 3 ? Theme.txt3 : Theme.ok)));
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    background: self.st-color.with-alpha(0.22);
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 3.5px;
+                        background: parent.st-color;
+                    }
                 }
                 Text {
                     text: root.status-left;
@@ -1851,6 +1876,8 @@ export component AppWindow inherits Window {
                     font-family: "Consolas";
                     font-size: 11px * Theme.text-scale;
                     color: Theme.txt3;
+                    max-width: 260px;
+                    overflow: elide;
                 }
                 if root.page == 1 && root.ws-transfer-bar != "" : Rectangle {
                     height: 18px;
@@ -2169,9 +2196,14 @@ export component AppWindow inherits Window {
                 color-depth <=> root.ed-color-depth;
                 rdp-resolution <=> root.ed-rdp-resolution;
                 rdp-fps <=> root.ed-rdp-fps;
+                rdp-tls-cert-policy <=> root.ed-rdp-tls-cert-policy;
+                rdp-tls-min <=> root.ed-rdp-tls-min;
+                rdp-allow-standard-security <=> root.ed-rdp-allow-standard-security;
+                rdp-allow-remote-clipboard-files <=> root.ed-rdp-allow-remote-clipboard-files;
                 auto-restricted-admin <=> root.ed-auto-restricted-admin;
                 vnc-username-auth <=> root.ed-vnc-username-auth;
                 vnc-tls-policy <=> root.ed-vnc-tls-policy;
+                vnc-tls-pinned-pem <=> root.ed-vnc-tls-pinned-pem;
                 ftps <=> root.ed-ftps;
                 ftps-accept-invalid <=> root.ed-ftps-accept-invalid;
                 smb-wmi <=> root.ed-smb-wmi;
@@ -2225,14 +2257,9 @@ export component AppWindow inherits Window {
                 busy: root.sm-busy;
                 error-text: root.sm-error;
                 result-text: root.sm-result;
-                confirming: root.sm-confirming;
-                uid-text: root.sm-uid;
-                username: root.sm-username;
-                sudo: root.sm-sudo;
-                pam-present: root.sm-pam-present;
-                lastlog-active: root.sm-lastlog-active;
-                auditctl: root.sm-auditctl;
-                audit-exclude-self: root.sm-audit-exclude-self;
+                login-ip: root.sm-login-ip;
+                login-time: root.sm-login-time;
+                target: root.sm-target;
                 close => { root.sm-close(); }
                 refresh => { root.sm-refresh(); }
                 action(a) => { root.sm-action(a); }
@@ -2622,12 +2649,14 @@ export component AppWindow inherits Window {
                 submit => { root.vault-setup-submit(); }
             }
 
-        // 窗口控制按钮（仅保留最小化/最大化/关闭，叠加在页面顶栏右上角）
+        // 窗口控制按钮（仅保留最小化/最大化/关闭，与当前顶栏高度严格一致并垂直居中对齐）
         TitleBar {
             x: parent.width - 138px;
             y: 0;
             width: 138px;
-            height: 32px;
+            height: root.page == 0 && root.session-count > 0
+                ? 34px
+                : (Theme.compact ? 36px : 44px) * Theme.layout-scale;
             maximized: root.win-maximized;
             minimize => { root.win-minimize(); }
             maximize => { root.win-maximize(); }

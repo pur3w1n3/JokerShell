@@ -5,7 +5,7 @@
 //! - KEK 由主口令 + 16 字节随机 salt 经 Argon2id 派生，只用于加密 DK；
 //! - SQLite 只存 salt、wrapped_dk 与密文；DK/KEK 仅存在于进程内存，锁定即 zeroize。
 //!
-//! 修改主口令只需用新 KEK 重新包裹 DK，不必重加密全部凭证。
+//! 修改主口令时会轮换 DK 并用新 DK 重新加密全部凭证（新 nonce），再用新 KEK 包裹新 DK。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,10 +40,12 @@ pub struct Vault {
     /// 本地 DK 文件（`data/vault.key`）路径。`Some` 时凭证读写按需自动加载 DK，
     /// 日常流程无需主口令；`None` 表示禁用懒加载（内存库/自检/禁用自动解锁）。
     dk_file: Option<PathBuf>,
-    /// 初始化互斥：防止并发 initialize 交错导致 DB 与内存 DK 不一致。
-    init_lock: Mutex<()>,
-    /// 锁定代次：`lock()` 递增；懒加载读取 DK 文件前记录代次，写回内存前若代次
-    /// 已变化则放弃恢复，避免锁返回后并发线程又把 DK 写回内存。
+    /// 生命周期操作互斥：initialize / unlock / lock / reset / change_passphrase /
+    /// restore_key 串行化，避免改口令与锁定/重置互相覆盖状态。
+    op_lock: Mutex<()>,
+    /// 状态代次：`lock()` / `reset()` / `change_passphrase()` 递增；懒加载读取 DK
+    /// 文件前记录代次，写回内存前若代次已变化则放弃恢复，避免锁返回或口令轮换后
+    /// 并发线程又把旧 DK 写回内存。
     lock_epoch: AtomicU64,
 }
 
@@ -52,6 +54,8 @@ impl Vault {
     /// 不启用 DK 懒加载（用于测试、内存库替代与显式禁用自动解锁的场景）。
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        // 先以 0600 预创建文件，避免 SQLite 默认按 umask 创建出更宽权限的窗口。
+        crate::sqlite::precreate_private_db_file(path)?;
         let conn = Connection::open(path)
             .map_err(|e| DomainError::storage(format!("打开凭证保险库失败: {e}")))?;
         let store = Self::from_connection(conn)?;
@@ -65,6 +69,7 @@ impl Vault {
     /// 无需主口令、也无需启动时显式 `restore_key`。
     pub fn open_with_dk_file(path: impl AsRef<Path>, dk_file: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        crate::sqlite::precreate_private_db_file(path)?;
         let conn = Connection::open(path)
             .map_err(|e| DomainError::storage(format!("打开凭证保险库失败: {e}")))?;
         let mut store = Self::from_connection(conn)?;
@@ -82,7 +87,8 @@ impl Vault {
 
     fn from_connection(conn: Connection) -> Result<Self> {
         // 与 SqliteStore 共用同一 DB 文件：设置 busy_timeout，避免并发写时立即 SQLITE_BUSY。
-        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        // secure_delete：删除/覆盖凭证与元数据时以零覆盖旧内容，减少磁盘残留。
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA secure_delete = ON;")
             .map_err(|e| DomainError::storage(format!("设置数据库超时失败: {e}")))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS vault_meta (
@@ -99,9 +105,47 @@ impl Vault {
             conn: Mutex::new(conn),
             dk: RwLock::new(None),
             dk_file: None,
-            init_lock: Mutex::new(()),
+            op_lock: Mutex::new(()),
             lock_epoch: AtomicU64::new(0),
         })
+    }
+
+    fn op_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.op_lock
+            .lock()
+            .map_err(|e| DomainError::storage(format!("保险库操作锁被污染: {e}")))
+    }
+
+    /// 一次性读取解锁所需的 salt 与 wrapped_dk，避免两次 meta 读取之间被
+    /// change_passphrase 提交打断而拼出不一致的 (salt, wrapped_dk) 组合。
+    fn read_wrapped_dk(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let (salt_hex, wrapped_hex) = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| DomainError::storage(format!("保险库锁被污染: {e}")))?;
+            let read = |key: &str| -> Result<Option<String>> {
+                let mut stmt = conn
+                    .prepare("SELECT value FROM vault_meta WHERE key = ?1")
+                    .map_err(|e| DomainError::storage(format!("读取保险库元数据失败: {e}")))?;
+                let mut rows = stmt
+                    .query_map(params![key], |row| row.get::<_, String>(0))
+                    .map_err(|e| DomainError::storage(format!("读取保险库元数据失败: {e}")))?;
+                match rows.next() {
+                    Some(Ok(v)) => Ok(Some(v)),
+                    Some(Err(e)) => {
+                        Err(DomainError::storage(format!("解析保险库元数据失败: {e}")))
+                    }
+                    None => Ok(None),
+                }
+            };
+            let salt = read("salt")?
+                .ok_or_else(|| DomainError::user("凭证保险库尚未初始化"))?;
+            let wrapped = read("wrapped_dk")?
+                .ok_or_else(|| DomainError::user("凭证保险库元数据不完整"))?;
+            (salt, wrapped)
+        };
+        Ok((Self::unhex(&salt_hex)?, Self::unhex(&wrapped_hex)?))
     }
 
     fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -187,14 +231,19 @@ impl Vault {
     /// 本地 dk_file，供后续按需解密使用。返回是否采纳成功。
     /// 用于把旧 keyring 密钥一次性迁移到新的本地密钥文件，避免老用户反复输入主口令。
     pub fn try_adopt_key(&self, key: [u8; 32]) -> Result<bool> {
+        let _op = self.op_guard()?;
         let secret = Zeroizing::new(key);
         if !self.dk_matches(&secret)? {
             return Ok(false);
         }
-        self.restore_key(key)?;
+        self.restore_key_inner(key)?;
         if let Some(dk_file) = &self.dk_file {
             let dir = dk_file.parent().unwrap_or_else(|| Path::new("."));
             crate::local_key::save_dk(dir, &secret)?;
+        }
+        // 采纳成功后清理旧版 keyring 中的自动解锁密钥（best-effort，失败仅记录）。
+        if let Err(e) = crate::keyring_store::clear_auto_unlock_key() {
+            eprintln!("[jsh-store] 清理旧版 keyring 自动解锁密钥失败: {e}");
         }
         Ok(true)
     }
@@ -268,6 +317,21 @@ impl Vault {
                 },
             )
             .map_err(|_| DomainError::auth("主口令错误或保险库数据已损坏"))
+    }
+
+    /// 尽力清除数据库残留：截断 WAL 并 VACUUM 重写整库。
+    /// 用于重置保险库 / 轮换数据密钥后，避免旧密文/旧元数据留在空闲页或 WAL 中。
+    fn compact_locked(conn: &Connection) {
+        if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+            eprintln!("[jsh-store] 截断保险库 WAL 失败: {e}");
+        }
+        if let Err(e) = conn.execute_batch("VACUUM;") {
+            eprintln!("[jsh-store] 压缩保险库数据库失败: {e}");
+        }
+        // VACUUM 在 WAL 模式下可能仍有新页/旧页残留在 WAL：再次截断确保清除。
+        if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+            eprintln!("[jsh-store] 截断保险库 WAL 失败: {e}");
+        }
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -354,10 +418,7 @@ impl Vault {
 
     /// 首次设置主口令并创建保险库；已初始化时拒绝调用（修改口令请用 `change_passphrase`）。
     pub fn initialize(&self, passphrase: &str) -> Result<()> {
-        let _guard = self
-            .init_lock
-            .lock()
-            .map_err(|e| DomainError::storage(format!("初始化锁被污染: {e}")))?;
+        let _guard = self.op_guard()?;
         Self::validate_passphrase(passphrase)?;
         if self.try_is_initialized()? {
             return Err(DomainError::user(
@@ -381,14 +442,8 @@ impl Vault {
 
     /// 用主口令解锁：派生 KEK → 解开 wrapped_dk → 把 DK 放入内存。
     pub fn unlock(&self, passphrase: &str) -> Result<()> {
-        let salt_hex = self
-            .meta("salt")?
-            .ok_or_else(|| DomainError::user("凭证保险库尚未初始化"))?;
-        let wrapped_hex = self
-            .meta("wrapped_dk")?
-            .ok_or_else(|| DomainError::user("凭证保险库元数据不完整"))?;
-        let salt = Self::unhex(&salt_hex)?;
-        let wrapped = Self::unhex(&wrapped_hex)?;
+        let _op = self.op_guard()?;
+        let (salt, wrapped) = self.read_wrapped_dk()?;
         let kek = Self::derive_kek(passphrase, &salt)?;
         let dk_bytes = Zeroizing::new(Self::unseal(&kek, &wrapped, WRAPPED_DK_AAD)?);
         let arr: &[u8; 32] = dk_bytes
@@ -407,8 +462,9 @@ impl Vault {
     /// 重新加载 DK，"锁定"就形同虚设。清除后需用户显式输入主口令重新解锁
     /// （解锁会重新生成本地 DK 文件）。未配置 `dk_file` 的实例只清内存 DK。
     pub fn lock(&self) -> Result<()> {
-        // 持有写锁期间递增代次、清内存 DK 并删除本地 DK，防止并发懒加载在锁定
-        // 过程中把刚读到的 DK 写回内存。
+        // 先串行化生命周期操作，再持有写锁递增代次、清内存 DK 并删除本地 DK，
+        // 防止并发懒加载/改口令在锁定过程中把 DK 写回内存或重建 vault.key。
+        let _op = self.op_guard()?;
         let mut guard = self.dk.write();
         self.lock_epoch.fetch_add(1, Ordering::SeqCst);
         *guard = None;
@@ -424,6 +480,7 @@ impl Vault {
     /// （仅清除加密凭据与主口令，不删除连接配置记录）。重置后 `is_initialized()` 返回 false，
     /// 用户可立即重新设置新主口令。返回已清除的凭据条数。
     pub fn reset(&self) -> Result<usize> {
+        let _op = self.op_guard()?;
         let mut guard = self.dk.write();
         self.lock_epoch.fetch_add(1, Ordering::SeqCst);
         *guard = None;
@@ -445,59 +502,145 @@ impl Vault {
             .map_err(|e| DomainError::storage(format!("清空保险库元数据失败: {e}")))?;
         tx.commit()
             .map_err(|e| DomainError::storage(format!("提交重置事务失败: {e}")))?;
+        // 删除后清除 WAL / 空闲页残留（secure_delete 已在连接上启用）。
+        Self::compact_locked(&conn);
         drop(conn);
         drop(guard);
         Ok(deleted)
     }
 
-    /// 修改主口令：验证旧口令后用新 KEK 重新包裹 DK，不重加密凭证。
+    /// 修改主口令：验证旧口令后轮换数据密钥 DK，用新 DK 重新加密全部凭证，
+    /// 再用新口令派生 KEK 包裹新 DK；并清除旧密文在数据库中的磁盘残留。
+    ///
+    /// 与 `lock()` / `reset()` / lazy unlock 通过 `op_lock` + `dk` 写锁 + 代次号
+    /// 串行化：期间并发锁定不会被本次改口令“撤销”；若调用时保险库处于锁定态，
+    /// 改口令后仍保持锁定（不重建 `vault.key`）。
+    ///
+    /// 数据库事务提交是唯一权威成功点：提交后即使本地 `vault.key` 写入失败，
+    /// 也会尽力删除过期的旧 `vault.key` 并返回 `Ok(())`（新主口令已生效，
+    /// 自动解锁降级为需要输入主口令），绝不再返回“失败但口令其实已改”的歧义结果。
     pub fn change_passphrase(&self, old: &str, new: &str) -> Result<()> {
         Self::validate_passphrase(new)?;
-        let salt_hex = self
-            .meta("salt")?
-            .ok_or_else(|| DomainError::user("凭证保险库尚未初始化"))?;
-        let wrapped_hex = self
-            .meta("wrapped_dk")?
-            .ok_or_else(|| DomainError::user("凭证保险库元数据不完整"))?;
-        let old_kek = Self::derive_kek(old, &Self::unhex(&salt_hex)?)?;
-        let dk_bytes = Zeroizing::new(Self::unseal(
-            &old_kek,
-            &Self::unhex(&wrapped_hex)?,
-            WRAPPED_DK_AAD,
-        )?);
-        let arr: &[u8; 32] = dk_bytes
+        let _op = self.op_guard()?;
+        let (salt, wrapped) = self.read_wrapped_dk()?;
+        let old_kek = Self::derive_kek(old, &salt)?;
+        let dk_bytes = Zeroizing::new(Self::unseal(&old_kek, &wrapped, WRAPPED_DK_AAD)?);
+        let old_arr: &[u8; 32] = dk_bytes
             .as_slice()
             .try_into()
             .map_err(|_| DomainError::storage("保险库数据密钥长度错误"))?;
-        let dk = Zeroizing::new(*arr);
+        let old_dk = Zeroizing::new(*old_arr);
 
+        // 轮换数据密钥 DK：用全新随机 DK 重新加密全部凭证（每条都用新随机 nonce），
+        // 再用新口令派生 KEK 包裹新 DK。即使旧密文/旧口令泄露，也无法解密改口令后的数据。
+        let new_dk = Zeroizing::new(rand::random::<[u8; 32]>());
         let new_salt: [u8; 16] = rand::random();
         let new_kek = Self::derive_kek(new, &new_salt)?;
-        let new_wrapped = Self::seal(&new_kek, &*dk, WRAPPED_DK_AAD)?;
-        self.set_metas(&[
-            ("version", VERSION),
-            ("salt", &Self::hex(&new_salt)),
-            ("wrapped_dk", &Self::hex(&new_wrapped)),
-        ])?;
-        self.ensure_dk_canary(&dk);
-        // 若原本已解锁，继续保持解锁（DK 没变）。
+        let new_wrapped = Self::seal(&new_kek, &*new_dk, WRAPPED_DK_AAD)?;
+        let new_canary_hex = Self::hex(&Self::seal(&new_dk, DK_CANARY_PLAIN, DK_CANARY_AAD)?);
+
+        // 持有 dk 写锁贯穿事务：阻塞并发 get/put/lazy unlock，保证它们要么在
+        // 旧 DK/旧密文下完成，要么等待改口令完成后看到新 DK；期间的 lock/reset
+        // 已被 op_lock 串行化。
+        let mut dk_guard = self.dk.write();
+        let was_unlocked = dk_guard.is_some();
+        let key_file_present = self
+            .dk_file
+            .as_ref()
+            .map(|f| f.exists())
+            .unwrap_or(false);
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::storage(format!("保险库锁被污染: {e}")))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| DomainError::storage(format!("开启修改口令事务失败: {e}")))?;
+        let rows: Vec<(String, Vec<u8>)> = {
+            let mut stmt = tx
+                .prepare("SELECT cred_ref, payload FROM vault_credentials")
+                .map_err(|e| DomainError::storage(format!("读取凭证失败: {e}")))?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| DomainError::storage(format!("读取凭证失败: {e}")))?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row.map_err(|e| DomainError::storage(format!("读取凭证失败: {e}")))?);
+            }
+            out
+        };
+        for (cred_ref, blob) in rows {
+            let plain = Zeroizing::new(Self::unseal(
+                &old_dk,
+                &blob,
+                cred_ref.as_bytes(),
+            )?);
+            let new_blob = Self::seal(&new_dk, plain.as_slice(), cred_ref.as_bytes())?;
+            tx.execute(
+                "UPDATE vault_credentials SET payload = ?1 WHERE cred_ref = ?2",
+                params![new_blob, cred_ref],
+            )
+            .map_err(|e| DomainError::storage(format!("重新加密凭证失败: {e}")))?;
+        }
+        for (k, v) in [
+            ("version", VERSION.to_string()),
+            ("salt", Self::hex(&new_salt)),
+            ("wrapped_dk", Self::hex(&new_wrapped)),
+            (DK_CANARY_KEY, new_canary_hex),
+        ] {
+            tx.execute(
+                "INSERT INTO vault_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![k, v],
+            )
+            .map_err(|e| DomainError::storage(format!("写入保险库元数据失败: {e}")))?;
+        }
+        tx.commit()
+            .map_err(|e| DomainError::storage(format!("提交修改口令事务失败: {e}")))?;
+        // ── 以下数据库已提交，新口令/新 DK 生效，不再回滚 ──
+        // 清除旧 DK 加密的旧密文/旧 meta 在 WAL 与空闲页中的残留。
+        Self::compact_locked(&conn);
+        drop(conn);
+
+        // 递增代次：使改口令前已读到旧 DK/旧 vault.key 的懒加载恢复失效。
+        self.lock_epoch.fetch_add(1, Ordering::SeqCst);
+        if was_unlocked {
+            // 保持解锁态但必须切换到新 DK（旧 DK 已无法解密新密文）。
+            *dk_guard = Some(Arc::new(Zeroizing::new(*new_dk)));
+        } else {
+            // 调用时处于锁定态（例如并发 lock 先完成）：保持锁定，绝不重建 vault.key。
+            *dk_guard = None;
+        }
+
+        // 本地自动解锁密钥若原本存在（包括懒加载就绪但尚未载入内存的状态），
+        // 同步更新为新 DK。显式 lock() 会删除 vault.key，因此锁后不会误重建。
+        // 写入失败时删除旧 vault.key（旧 DK 已失效，留着只会导致下次自动解锁
+        // 反复校验失败），但本次操作仍视为成功——数据库提交是权威结果。
+        if key_file_present {
+            if let Some(dk_file) = &self.dk_file {
+                let dir = dk_file.parent().unwrap_or_else(|| Path::new("."));
+                if let Err(e) = crate::local_key::save_dk(dir, &new_dk) {
+                    eprintln!(
+                        "[jsh-store] 主口令已修改，但更新本地自动解锁密钥失败: {e}；将清除过期 vault.key"
+                    );
+                    if let Err(clear_err) = crate::local_key::clear_dk(dir) {
+                        eprintln!(
+                            "[jsh-store] 清除过期本地自动解锁密钥失败: {clear_err}（下次自动解锁会校验失败并回退主口令）"
+                        );
+                    }
+                }
+            }
+        }
+        drop(dk_guard);
         Ok(())
     }
 
     /// 用主口令派生并解出 DK（只返回临时密钥，不修改内存解锁状态、不写磁盘）。
     fn derive_dk_from_passphrase(&self, passphrase: &str) -> Result<Zeroizing<[u8; 32]>> {
-        let salt_hex = self
-            .meta("salt")?
-            .ok_or_else(|| DomainError::user("凭证保险库尚未初始化"))?;
-        let wrapped_hex = self
-            .meta("wrapped_dk")?
-            .ok_or_else(|| DomainError::user("凭证保险库元数据不完整"))?;
-        let kek = Self::derive_kek(passphrase, &Self::unhex(&salt_hex)?)?;
-        let dk_bytes = Zeroizing::new(Self::unseal(
-            &kek,
-            &Self::unhex(&wrapped_hex)?,
-            WRAPPED_DK_AAD,
-        )?);
+        let (salt, wrapped) = self.read_wrapped_dk()?;
+        let kek = Self::derive_kek(passphrase, &salt)?;
+        let dk_bytes = Zeroizing::new(Self::unseal(&kek, &wrapped, WRAPPED_DK_AAD)?);
         let arr: &[u8; 32] = dk_bytes
             .as_slice()
             .try_into()
@@ -587,6 +730,11 @@ impl Vault {
     /// 必须先用 canary 确认该 DK 属于本保险库，否则陈旧的自动解锁密钥会被
     /// 误当作已解锁，导致读不出旧凭证、新写入的密文也永远无法解开。
     pub fn restore_key(&self, key: [u8; 32]) -> Result<()> {
+        let _op = self.op_guard()?;
+        self.restore_key_inner(key)
+    }
+
+    fn restore_key_inner(&self, key: [u8; 32]) -> Result<()> {
         if !self.is_initialized() {
             return Err(DomainError::user("凭证保险库尚未初始化"));
         }
@@ -638,18 +786,19 @@ impl Vault {
             let dir = dk_file.parent().unwrap_or_else(|| Path::new("."));
             let epoch = self.lock_epoch.load(Ordering::SeqCst);
             if let Some(key) = crate::local_key::load_dk(dir) {
-                // restore 内部用 canary 校验配套，并在写回前校验锁定代次，避免与 lock() 竞态。
+                // restore 内部用 canary 校验配套，并在写回前校验状态代次，避免与 lock()/改口令竞态。
                 match self.restore_key_at_epoch(key, epoch) {
                     Ok(true) => {}
-                    Ok(false) => {
+                    Ok(false) | Err(_) => {
+                        // 失败期间可能已有其它线程完成解锁/改口令并写入了新 DK：
+                        // 若内存中已有有效 DK 则直接使用，避免误报“未解锁”。
+                        let guard = self.dk.read();
+                        if guard.is_some() {
+                            return Ok(guard);
+                        }
                         return Err(DomainError::auth(
                             "凭证保险库未解锁，请先在设置中输入主口令",
-                        ))
-                    }
-                    Err(_) => {
-                        return Err(DomainError::auth(
-                            "凭证保险库未解锁，请先在设置中输入主口令",
-                        ))
+                        ));
                     }
                 }
                 // 重新获取读锁并贯穿本次凭证操作；若期间被 lock()，这里会返回锁定态。
@@ -857,6 +1006,141 @@ mod tests {
         assert_eq!(
             vault.get(&key).unwrap().secret,
             Secret::NtHash("32ed87bdb5fdc5e9cba88547376818d4".into())
+        );
+    }
+
+    #[test]
+    fn change_passphrase_rotates_data_key_and_reencrypts_rows() {
+        let vault = Vault::in_memory().unwrap();
+        vault.initialize(PASS).unwrap();
+        let key = CredentialRef::new("jokershell:test:vault:rotate");
+        vault
+            .put(
+                &key,
+                &Credential {
+                    username: "rot".into(),
+                    secret: Secret::Password("rotate-secret".into()),
+                },
+            )
+            .unwrap();
+        let old_dk = *vault.export_key().unwrap();
+        let old_blob: Vec<u8> = {
+            let conn = vault.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT payload FROM vault_credentials WHERE cred_ref = ?1",
+                params![key.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        vault.change_passphrase(PASS, "rotated-passphrase").unwrap();
+        // 内存中的解锁 DK 必须同步轮换，否则后续读写会用旧 DK 解密失败。
+        assert!(vault.is_unlocked());
+        let new_dk = *vault.export_key().unwrap();
+        assert_ne!(old_dk, new_dk, "修改主口令必须轮换数据密钥 DK");
+        let new_blob: Vec<u8> = {
+            let conn = vault.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT payload FROM vault_credentials WHERE cred_ref = ?1",
+                params![key.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_ne!(old_blob, new_blob, "全部凭证必须用新 DK + 新 nonce 重加密");
+        assert_eq!(vault.get(&key).unwrap().username, "rot");
+        // 锁定后旧口令失效，新口令可解密重加密后的凭证。
+        vault.lock().unwrap();
+        assert!(vault.unlock(PASS).is_err());
+        vault.unlock("rotated-passphrase").unwrap();
+        assert_eq!(vault.get(&key).unwrap().username, "rot");
+    }
+
+    #[test]
+    fn reset_compacts_and_allows_fresh_initialization_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reset-compact.db");
+        {
+            let vault = Vault::open(&path).unwrap();
+            vault.initialize(PASS).unwrap();
+            vault
+                .put(
+                    &CredentialRef::new("jokershell:test:vault:reset-compact"),
+                    &Credential {
+                        username: "u".into(),
+                        secret: Secret::Password("secret".into()),
+                    },
+                )
+                .unwrap();
+            assert_eq!(vault.reset().unwrap(), 1);
+            vault.initialize("brand-new-passphrase").unwrap();
+        }
+        let vault = Vault::open(&path).unwrap();
+        vault.unlock("brand-new-passphrase").unwrap();
+        assert!(vault
+            .get(&CredentialRef::new("jokershell:test:vault:reset-compact"))
+            .is_err());
+    }
+
+    #[test]
+    fn passphrase_rotation_and_reset_leave_no_old_ciphertext_in_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("residue.db");
+        let vault = Vault::open(&path).unwrap();
+        vault.initialize(PASS).unwrap();
+        let key = CredentialRef::new("jokershell:test:vault:residue");
+        vault
+            .put(
+                &key,
+                &Credential {
+                    username: "res".into(),
+                    secret: Secret::Password("residue-secret".into()),
+                },
+            )
+            .unwrap();
+        let old_blob: Vec<u8> = {
+            let conn = vault.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT payload FROM vault_credentials WHERE cred_ref = ?1",
+                params![key.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        vault.change_passphrase(PASS, "rotated-passphrase-2").unwrap();
+        let new_blob: Vec<u8> = {
+            let conn = vault.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT payload FROM vault_credentials WHERE cred_ref = ?1",
+                params![key.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let disk_bytes = |p: &Path| {
+            let mut all = std::fs::read(p).unwrap_or_default();
+            for suffix in ["-wal", "-shm"] {
+                let mut os = p.as_os_str().to_os_string();
+                os.push(suffix);
+                all.extend(std::fs::read(std::path::PathBuf::from(os)).unwrap_or_default());
+            }
+            all
+        };
+        let after_rotate = disk_bytes(&path);
+        assert!(
+            !after_rotate
+                .windows(old_blob.len())
+                .any(|w| w == old_blob.as_slice()),
+            "改口令后旧密文不应残留在数据库/WAL 文件中"
+        );
+        // 重置后新密文同样不得残留。
+        vault.reset().unwrap();
+        let after_reset = disk_bytes(&path);
+        assert!(
+            !after_reset
+                .windows(new_blob.len())
+                .any(|w| w == new_blob.as_slice()),
+            "重置后凭据密文不应残留在数据库/WAL 文件中"
         );
     }
 
@@ -1189,5 +1473,173 @@ mod tests {
         assert!(vault.is_initialized());
         assert!(vault.is_unlocked());
         assert!(vault.get(&k).is_err());
+    }
+
+    #[test]
+    fn change_passphrase_while_locked_stays_locked_and_does_not_recreate_key_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("locked-change.db");
+        let dk_file = dir.path().join("vault.key");
+        let key = CredentialRef::new("jokershell:test:vault:locked-change");
+        let vault = Vault::open_with_dk_file(&db, &dk_file).unwrap();
+        vault.initialize(PASS).unwrap();
+        vault
+            .put(
+                &key,
+                &Credential {
+                    username: "locked".into(),
+                    secret: Secret::Password("secret".into()),
+                },
+            )
+            .unwrap();
+        let dk = *vault.export_key().unwrap();
+        crate::local_key::save_dk(dir.path(), &dk).unwrap();
+        vault.lock().unwrap();
+        assert!(!vault.is_unlocked());
+        assert!(!dk_file.exists());
+
+        // 锁定态下改口令：必须正常轮换 DB 密钥，但保持锁定且绝不重建 vault.key。
+        vault.change_passphrase(PASS, "new-passphrase-ok").unwrap();
+        assert!(!vault.is_unlocked(), "改口令不得撤销先前的 lock()");
+        assert!(!vault.is_ready(), "不得凭旧 vault.key 自动恢复");
+        assert!(!dk_file.exists(), "锁定态改口令不得重建 vault.key");
+        assert!(vault.get(&key).is_err());
+        assert!(vault.unlock(PASS).is_err(), "旧口令应失效");
+        vault.unlock("new-passphrase-ok").unwrap();
+        assert_eq!(vault.get(&key).unwrap().username, "locked");
+    }
+
+    #[test]
+    fn change_passphrase_updates_existing_key_file_and_rotates_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("keyfile-change.db");
+        let dk_file = dir.path().join("vault.key");
+        let vault = Vault::open_with_dk_file(&db, &dk_file).unwrap();
+        vault.initialize(PASS).unwrap();
+        let old_dk = *vault.export_key().unwrap();
+        crate::local_key::save_dk(dir.path(), &old_dk).unwrap();
+        let epoch = vault.lock_epoch.load(Ordering::SeqCst);
+        vault.change_passphrase(PASS, "new-passphrase-ok").unwrap();
+        assert!(vault.is_unlocked());
+        let new_dk = *vault.export_key().unwrap();
+        assert_ne!(new_dk, old_dk);
+        assert_eq!(
+            crate::local_key::load_dk(dir.path()),
+            Some(new_dk),
+            "已存在的 vault.key 必须同步为新 DK"
+        );
+        assert!(vault.lock_epoch.load(Ordering::SeqCst) > epoch);
+        // 旧 DK/旧代次的懒加载恢复不得再把旧 DK 写回。
+        assert!(!matches!(
+            vault.restore_key_at_epoch(old_dk, epoch),
+            Ok(true)
+        ));
+        assert_eq!(*vault.export_key().unwrap(), new_dk);
+    }
+
+    #[test]
+    fn change_passphrase_updates_key_file_for_lazy_ready_vault_without_memory_dk() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lazy-change.db");
+        let dk_file = dir.path().join("vault.key");
+        let key = CredentialRef::new("jokershell:test:vault:lazy-change");
+        {
+            let vault = Vault::open_with_dk_file(&db, &dk_file).unwrap();
+            vault.initialize(PASS).unwrap();
+            vault
+                .put(
+                    &key,
+                    &Credential {
+                        username: "lazy".into(),
+                        secret: Secret::Password("secret".into()),
+                    },
+                )
+                .unwrap();
+            let dk = *vault.export_key().unwrap();
+            crate::local_key::save_dk(dir.path(), &dk).unwrap();
+        }
+        // 新进程实例：内存中无 DK，但 vault.key 有效（懒加载就绪）。
+        let vault = Vault::open_with_dk_file(&db, &dk_file).unwrap();
+        assert!(!vault.is_unlocked());
+        assert!(vault.is_ready());
+        vault.change_passphrase(PASS, "new-passphrase-ok").unwrap();
+        assert!(!vault.is_unlocked(), "原本未载入内存的实例改口令后仍保持懒加载语义");
+        assert!(vault.is_ready(), "新 vault.key 必须有效");
+        assert_eq!(vault.get(&key).unwrap().username, "lazy");
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|e| {
+            let name = e.unwrap().file_name().to_string_lossy().into_owned();
+            !name.contains(".tmp-")
+        }));
+    }
+
+    #[test]
+    fn change_passphrase_returns_ok_after_commit_even_if_key_file_update_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("keyfail.db");
+        // 用同名目录占住 vault.key 路径，模拟本地密钥文件无法写入/替换。
+        let dk_file = dir.path().join("vault.key");
+        std::fs::create_dir(&dk_file).unwrap();
+        let key = CredentialRef::new("jokershell:test:vault:keyfail");
+        let vault = Vault::open_with_dk_file(&db, &dk_file).unwrap();
+        vault.initialize(PASS).unwrap();
+        vault
+            .put(
+                &key,
+                &Credential {
+                    username: "u".into(),
+                    secret: Secret::Password("secret".into()),
+                },
+            )
+            .unwrap();
+        // 数据库提交是权威成功点：key 文件失败不得把已生效的改口令报成失败。
+        vault.change_passphrase(PASS, "new-passphrase-ok").unwrap();
+        assert!(vault.is_unlocked());
+        assert_eq!(vault.get(&key).unwrap().username, "u");
+        // 重新打开保险库：新口令可解锁并读取重加密凭证，旧口令失效。
+        drop(vault);
+        let reopened = Vault::open(&db).unwrap();
+        assert!(reopened.unlock(PASS).is_err());
+        reopened.unlock("new-passphrase-ok").unwrap();
+        assert_eq!(reopened.get(&key).unwrap().username, "u");
+        let _ = std::fs::remove_dir_all(&dk_file);
+    }
+
+    #[test]
+    fn concurrent_change_passphrase_and_lock_leave_consistent_locked_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("race-change-lock.db");
+        let dk_file = dir.path().join("vault.key");
+        let key = CredentialRef::new("jokershell:test:vault:race-change-lock");
+        let vault = Arc::new(Vault::open_with_dk_file(&db, &dk_file).unwrap());
+        vault.initialize(PASS).unwrap();
+        vault
+            .put(
+                &key,
+                &Credential {
+                    username: "race".into(),
+                    secret: Secret::Password("secret".into()),
+                },
+            )
+            .unwrap();
+        let dk = *vault.export_key().unwrap();
+        crate::local_key::save_dk(dir.path(), &dk).unwrap();
+
+        let v1 = vault.clone();
+        let changer = std::thread::spawn(move || v1.change_passphrase(PASS, "new-passphrase-ok"));
+        let v2 = vault.clone();
+        let locker = std::thread::spawn(move || v2.lock());
+        let change_res = changer.join().unwrap();
+        let lock_res = locker.join().unwrap();
+        // 串行化后两种执行顺序的最终不变量都应为：锁定、无 vault.key、
+        // 数据库已使用新口令（若 change 失败也只可能是并发下旧口令校验失败，
+        // 但此处无 reset 且 op_lock 串行，旧口令始终有效 -> change 必须成功）。
+        change_res.unwrap();
+        lock_res.unwrap();
+        assert!(!vault.is_unlocked(), "lock 不得被并发改口令撤销");
+        assert!(!dk_file.exists(), "锁定后不得残留新/旧 vault.key");
+        assert!(vault.get(&key).is_err());
+        assert!(vault.unlock(PASS).is_err());
+        vault.unlock("new-passphrase-ok").unwrap();
+        assert_eq!(vault.get(&key).unwrap().username, "race");
     }
 }

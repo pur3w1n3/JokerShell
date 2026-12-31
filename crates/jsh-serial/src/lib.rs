@@ -7,7 +7,7 @@
 //! 所有对外错误统一映射为 [`jsh_core::DomainError`]，与项目其余 crate 保持一致。
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_serial::{
     available_ports, new as new_serial, DataBits, FlowControl, Parity, SerialPortBuilderExt,
     SerialStream, StopBits,
@@ -91,12 +91,33 @@ pub struct SerialWriter {
     writer: std::sync::Arc<tokio::sync::Mutex<tokio::io::WriteHalf<SerialStream>>>,
 }
 
+/// 循环写入直到全部字节写完（处理底层部分写/背压），再 flush。
+/// 返回实际写入总字节数（成功时恒等于 `data.len()`）。
+async fn write_all_counted<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    data: &[u8],
+) -> std::io::Result<usize> {
+    let mut written = 0usize;
+    while written < data.len() {
+        let n = w.write(&data[written..]).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "串口写入返回 0 字节（连接可能已断开）",
+            ));
+        }
+        written += n;
+    }
+    w.flush().await?;
+    Ok(written)
+}
+
 impl SerialWriter {
+    /// 写入全部数据（循环处理部分写，类似 `write_all`），返回写入字节数。
+    /// 调用方只写一次即会发送全部字节；flush 或写入错误会向上返回。
     pub async fn write(&self, data: &[u8]) -> Result<usize> {
         let mut w = self.writer.lock().await;
-        let n = w.write(data).await.map_err(map_io_error)?;
-        let _ = w.flush().await;
-        Ok(n)
+        write_all_counted(&mut *w, data).await.map_err(map_io_error)
     }
 
     pub async fn close(&self) {
@@ -400,5 +421,79 @@ mod tests {
             parse_flow_control("hardware").unwrap(),
             FlowControl::Hardware
         );
+    }
+
+    struct MockWriter {
+        buf: Vec<u8>,
+        max_chunk: usize,
+        fail_after: Option<usize>,
+        flushed: bool,
+    }
+
+    impl tokio::io::AsyncWrite for MockWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            input: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            if let Some(limit) = this.fail_after {
+                if this.buf.len() >= limit {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "mock broken pipe",
+                    )));
+                }
+            }
+            if input.is_empty() {
+                return std::task::Poll::Ready(Ok(0));
+            }
+            let take = input.len().min(this.max_chunk);
+            this.buf.extend_from_slice(&input[..take]);
+            std::task::Poll::Ready(Ok(take))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.get_mut().flushed = true;
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_all_counted_sends_everything_across_partial_writes() {
+        let mut w = MockWriter {
+            buf: Vec::new(),
+            max_chunk: 2,
+            fail_after: None,
+            flushed: false,
+        };
+        let data = b"large paste payload";
+        let n = write_all_counted(&mut w, data).await.unwrap();
+        assert_eq!(n, data.len());
+        assert_eq!(w.buf, data);
+        assert!(w.flushed);
+
+        // 底层出错（连接断开）必须向上返回，不能假装写入成功。
+        let mut breaking = MockWriter {
+            buf: Vec::new(),
+            max_chunk: 2,
+            fail_after: Some(4),
+            flushed: false,
+        };
+        let err = write_all_counted(&mut breaking, b"abcdefgh")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(breaking.buf, b"abcd");
     }
 }

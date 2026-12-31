@@ -45,7 +45,8 @@ pub use data_migration::{
 pub use migrations::{
     copy_legacy_files, copy_legacy_files_report, migrate_credential_refs,
     migrate_keyring_credentials_to_vault, migrate_legacy_credential_refs,
-    migrate_plaintext_proxy_passwords,
+    migrate_plaintext_proxy_passwords, migrate_vault_credentials_to_keyring,
+    CredentialMigrationOutcome,
 };
 
 pub use service::{
@@ -68,8 +69,12 @@ pub use mcp_grants::McpGrants;
 pub use preview::FileInspectDto;
 pub use runtime::{AppRuntime, McpToolCallOutcome};
 pub use settings::{
-    AiSettings, AppSettings, CleanupSettings, GraphicsSettings, LoggingSettings, McpHttpSettings,
-    McpServerConfig, TerminalSettings,
+    cleanup_orphan_settings_secrets, migrate_legacy_settings_secrets, AiSettings, AppSettings,
+    CleanupSettings, GraphicsSettings, LoggingSettings, McpHttpSettings, McpServerConfig,
+    SettingsCredentialStatus, SettingsLoadReport, TerminalSettings, LOCKED_SECRET_PLACEHOLDER,
 };
 pub use state::AppState;
-pub use transfers::{TransferIssueDto, TransferRecord, TransferRegistry, TreeTransferReportDto};
+pub use transfers::{
+    safe_local_entry_name, TransferIssueDto, TransferRecord, TransferRegistry,
+    TreeTransferReportDto,
+};

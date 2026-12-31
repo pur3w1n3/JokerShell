@@ -195,7 +195,9 @@ fn decode_zrle_tile(data: &[u8], tw: usize, th: usize) -> Result<(Vec<u8>, usize
                         remaining = 8;
                     }
                     remaining -= bits;
-                    let idx = ((byte >> remaining) & ((1u8 << bits) - 1)) as usize;
+                    // bits 可为 8：用 u16 掩码避免 `1u8 << 8` 溢出/panic。
+                    let mask = (1u16 << bits) - 1;
+                    let idx = ((u16::from(byte) >> remaining) & mask) as usize;
                     let color = palette.get(idx).ok_or_else(|| {
                         DomainError::protocol("vnc", format!("ZRLE 调色板索引 {idx} 越界"))
                     })?;
@@ -624,6 +626,72 @@ pub fn decode_tight_pixels(
     Ok(out)
 }
 
+/// 从 JPEG 字节流解析 SOF 段的 (宽, 高)，不解码像素。
+///
+/// 先解析尺寸再解码，避免恶意 JPEG 用超大分辨率消耗解码内存；同时确保
+/// 服务器实际发送的 JPEG 尺寸与 RFB 矩形声明的尺寸完全一致。
+fn jpeg_sof_dimensions(jpeg: &[u8]) -> std::result::Result<(usize, usize), String> {
+    if jpeg.len() < 2 || jpeg[0] != 0xff || jpeg[1] != 0xd8 {
+        return Err("缺少 JPEG SOI 头".to_string());
+    }
+    let mut pos = 2usize;
+    while pos < jpeg.len() {
+        if jpeg[pos] != 0xff {
+            return Err(format!("JPEG 段标记非法（偏移 {pos}）"));
+        }
+        while pos < jpeg.len() && jpeg[pos] == 0xff {
+            pos += 1;
+        }
+        if pos >= jpeg.len() {
+            break;
+        }
+        let marker = jpeg[pos];
+        pos += 1;
+        match marker {
+            0xd8 | 0x01 | 0xd0..=0xd7 => continue,
+            0xd9 => break,
+            _ => {}
+        }
+        // SOS 在 SOF 前出现：没有尺寸信息。
+        if marker == 0xda {
+            break;
+        }
+        if pos + 2 > jpeg.len() {
+            return Err("JPEG 段长度截断".to_string());
+        }
+        let seg_len = u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]) as usize;
+        if seg_len < 2 {
+            return Err("JPEG 段长度非法".to_string());
+        }
+        let payload_start = pos + 2;
+        let payload_end = pos
+            .checked_add(seg_len)
+            .ok_or_else(|| "JPEG 段长度溢出".to_string())?;
+        if payload_end > jpeg.len() {
+            return Err("JPEG 段数据截断".to_string());
+        }
+        let is_sof = matches!(
+            marker,
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
+        );
+        if is_sof {
+            if seg_len < 7 {
+                return Err("JPEG SOF 段过短".to_string());
+            }
+            let jh = u16::from_be_bytes([jpeg[payload_start + 1], jpeg[payload_start + 2]])
+                as usize;
+            let jw = u16::from_be_bytes([jpeg[payload_start + 3], jpeg[payload_start + 4]])
+                as usize;
+            if jw == 0 || jh == 0 {
+                return Err("JPEG 尺寸为 0".to_string());
+            }
+            return Ok((jw, jh));
+        }
+        pos = payload_end;
+    }
+    Err("JPEG 缺少 SOF 尺寸段".to_string())
+}
+
 /// Tight JpegCompression（subencoding 9）：JPEG 压缩数据 → BGRX 像素。
 ///
 /// JPEG 由 zune-jpeg（SIMD）解成 RGB24；与 TPIXEL 一样是 `[R,G,B]` 顺序，
@@ -633,6 +701,26 @@ pub fn decode_tight_jpeg(jpeg: &[u8], width: usize, height: usize) -> Result<Vec
     if width == 0 || height == 0 {
         return Ok(Vec::new());
     }
+    // JPEG 解码前的硬上限：防止伪造的 HEADER 触发巨额像素分配/解码。
+    const MAX_TIGHT_JPEG_PIXELS: usize = 16 * 1024 * 1024;
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| DomainError::protocol("vnc", "Tight JPEG 矩形尺寸溢出"))?;
+    if pixels > MAX_TIGHT_JPEG_PIXELS {
+        return Err(DomainError::protocol(
+            "vnc",
+            format!("Tight JPEG 矩形 {width}x{height} 超过像素上限 {MAX_TIGHT_JPEG_PIXELS}"),
+        ));
+    }
+    // 先解析 SOF 尺寸并要求与矩形完全相等，再进入解码器。
+    let (jw, jh) = jpeg_sof_dimensions(jpeg)
+        .map_err(|e| DomainError::protocol("vnc", format!("Tight JPEG 解码失败: {e}")))?;
+    if jw != width || jh != height {
+        return Err(DomainError::protocol(
+            "vnc",
+            format!("Tight JPEG 尺寸 {jw}x{jh} 与矩形 {width}x{height} 不一致"),
+        ));
+    }
     // JpegDecoder 的 reader 需要 Read + Seek：用 Cursor 包一层零拷贝切片。
     let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg));
     let rgb = decoder
@@ -640,14 +728,14 @@ pub fn decode_tight_jpeg(jpeg: &[u8], width: usize, height: usize) -> Result<Vec
         .map_err(|e| DomainError::protocol("vnc", format!("Tight JPEG 解码失败: {e}")))?;
     let info = decoder
         .info()
-        .ok_or_else(|| DomainError::protocol("vnc", "Tight JPEG 缺少图像头信息"))?;
+        .ok_or_else(|| DomainError::protocol("vnc", format!("Tight JPEG 解码失败: 缺少图像头信息")))?;
     // 默认输出 colorspace 为 RGB（3 字节/像素）；其他格式按长度拒绝，避免错位读取。
-    let jw = info.width as usize;
-    let jh = info.height as usize;
-    if jw < width || jh < height {
+    let dw = info.width as usize;
+    let dh = info.height as usize;
+    if dw != width || dh != height {
         return Err(DomainError::protocol(
             "vnc",
-            format!("Tight JPEG 尺寸 {jw}x{jh} 小于矩形 {width}x{height}"),
+            format!("Tight JPEG 解码尺寸 {dw}x{dh} 与矩形 {width}x{height} 不一致"),
         ));
     }
     let stride = jw
@@ -997,5 +1085,30 @@ mod tests {
         // 尺寸不匹配与截断数据必须明确报错。
         assert!(decode_tight_jpeg(&jpeg, 2, 1).is_err());
         assert!(decode_tight_jpeg(&[0xff, 0xd8], 1, 1).is_err());
+        assert_eq!(jpeg_sof_dimensions(&jpeg).unwrap(), (1, 1));
+
+        // 伪造 SOF 声明 3x2：必须在解码前按尺寸不匹配拒绝。
+        let fake_sof = [
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x02, 0x00, 0x03, 0x01, 0x01,
+            0x11, 0x00, 0xff, 0xd9,
+        ];
+        assert_eq!(jpeg_sof_dimensions(&fake_sof).unwrap(), (3, 2));
+        let err = decode_tight_jpeg(&fake_sof, 1, 1).unwrap_err().to_string();
+        assert!(err.contains("不一致"), "{err}");
+        // 超大矩形在解析 JPEG 前就被像素上限拦截。
+        assert!(decode_tight_jpeg(&fake_sof, 100_000, 100_000).is_err());
+    }
+
+    #[test]
+    fn zrle_palette_8bit_indices_do_not_overflow() {
+        // 17 色 → bits=8；旧实现 `1u8 << 8` 会 panic/溢出。
+        let mut data = vec![17u8]; // mode: 非 RLE，palette=17
+        for i in 0..17u8 {
+            data.extend_from_slice(&[i, 0, 0]); // CPIXEL [B=i, G=0, R=0]
+        }
+        data.extend_from_slice(&[16, 5]); // 2x1 像素索引
+        let px = decode_zrle_tiles(&data, 2, 1).unwrap();
+        assert_eq!(&px[0..4], &[16, 0, 0, 0]);
+        assert_eq!(&px[4..8], &[5, 0, 0, 0]);
     }
 }

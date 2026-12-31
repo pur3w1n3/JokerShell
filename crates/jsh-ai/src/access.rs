@@ -15,6 +15,8 @@ pub enum AiAction {
     WriteTerminal,
     /// 列出会话
     ListSessions,
+    /// 列出已保存的连接配置（仅主机/名称等元信息）
+    ListProfiles,
     /// 列出文件
     FileList,
     /// 读取文件内容
@@ -224,6 +226,7 @@ mod tests {
         assert!(policy.allows_action(&AiAction::FileRead));
         assert!(!policy.allows_action(&AiAction::WriteTerminal));
         assert!(!policy.allows_action(&AiAction::ListSessions));
+        assert!(!policy.allows_action(&AiAction::ListProfiles));
 
         // CallTool 精确匹配工具名
         let tools = AiAccessPolicy {
@@ -262,6 +265,8 @@ mod tests {
         assert_eq!(back, policy);
         assert!(json.contains("readTerminal"));
         assert!(json.contains("callTool"));
+        let list_profiles = serde_json::to_string(&AiAction::ListProfiles).unwrap();
+        assert_eq!(list_profiles, "\"listProfiles\"");
         // 前端按 camelCase 读取；不能序列化成蛇形。
         assert!(json.contains("\"allowedHosts\""), "{json}");
         assert!(json.contains("\"requireConfirmForWrite\""), "{json}");

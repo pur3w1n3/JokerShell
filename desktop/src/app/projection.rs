@@ -74,6 +74,8 @@ fn apply_theme(ui: &AppWindow, settings: &Settings) {
     theme.set_accent_dim(with_alpha(ac, if bg.light { 0.12 } else { 0.14 }));
     theme.set_on_accent(parse_hex(accent.on_accent));
     theme.set_light(bg.light);
+    // 同步 Slint 内置 Palette.color-scheme，确保所有 ListView / ScrollView 滚动条随明暗主题切换。
+    ui.invoke_set_color_scheme(bg.light);
 
     if bg.light {
         theme.set_icon_blue(parse_hex("#1d4ed8"));
@@ -491,9 +493,6 @@ fn toggle_tree_expand(ui: &AppWindow, st: &mut Inner, idx: usize, path: &str) {
                 st.sessions[idx]
                     .tree_errors
                     .insert(path.to_string(), e.clone());
-                st.sessions[idx]
-                    .tree_children
-                    .insert(path.to_string(), Vec::new());
                 rebuild_tree_files(&mut st.sessions[idx]);
                 push_file_panel(ui, st);
                 notify(ui, &st.toast_gen, format!("展开目录失败：{e}"));

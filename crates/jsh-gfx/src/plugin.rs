@@ -475,6 +475,36 @@ fn map_status(status: i32) -> DecodeError {
     }
 }
 
+/// 单帧最大像素数硬上限（16M 像素，约 4096×4096）。
+const MAX_DECODE_PIXELS: u64 = 16 * 1024 * 1024;
+/// RGBA 输出缓冲硬上限（16M 像素 × 4 字节）。
+const MAX_RGBA_BYTES: usize = 64 * 1024 * 1024;
+/// 单个 YUV 平面输出缓冲硬上限。
+const MAX_YUV_PLANE_BYTES: usize = 32 * 1024 * 1024;
+
+/// 校验外部组件返回的帧尺寸：不得超出声明 caps 与硬像素上限。
+fn validate_decoded_dims(
+    width: u32,
+    height: u32,
+    caps: &DecoderCaps,
+) -> Result<(u16, u16), DecodeError> {
+    if width == 0 || height == 0 {
+        return Err(DecodeError::UnsupportedProfile);
+    }
+    let w = u16::try_from(width).map_err(|_| DecodeError::UnsupportedProfile)?;
+    let h = u16::try_from(height).map_err(|_| DecodeError::UnsupportedProfile)?;
+    if w > caps.max_width || h > caps.max_height {
+        return Err(DecodeError::UnsupportedProfile);
+    }
+    let pixels = u64::from(w)
+        .checked_mul(u64::from(h))
+        .ok_or(DecodeError::UnsupportedProfile)?;
+    if pixels > MAX_DECODE_PIXELS {
+        return Err(DecodeError::UnsupportedProfile);
+    }
+    Ok((w, h))
+}
+
 /// 拷贝插件输出缓冲；指针为空或长度为 0 时返回空 Vec。
 ///
 /// # Safety
@@ -515,8 +545,13 @@ impl FfmpegPluginDecoder {
         if status != STATUS_OK {
             return Err(map_status(status));
         }
-        let width = u16::try_from(out.width).map_err(|_| DecodeError::UnsupportedProfile)?;
-        let height = u16::try_from(out.height).map_err(|_| DecodeError::UnsupportedProfile)?;
+        let (width, height) = validate_decoded_dims(out.width, out.height, &self.caps)?;
+        if out.y_len > MAX_YUV_PLANE_BYTES
+            || out.u_len > MAX_YUV_PLANE_BYTES
+            || out.v_len > MAX_YUV_PLANE_BYTES
+        {
+            return Err(DecodeError::UnsupportedProfile);
+        }
         let pixels = if want_yuv {
             if out.format != FRAME_FORMAT_YUV420 {
                 return Err(DecodeError::UnsupportedProfile);
@@ -560,7 +595,10 @@ impl FfmpegPluginDecoder {
                 data: rgba,
                 stride: usize::from(width) * 4,
             }
-        } else {
+        } else if out.format == crate::ffmpeg_abi::FRAME_FORMAT_RGBA8 {
+            if out.data_len > MAX_RGBA_BYTES || out.stride > MAX_RGBA_BYTES {
+                return Err(DecodeError::UnsupportedProfile);
+            }
             // SAFETY: 同上。
             let data = unsafe { copy_out(out.data, out.data_len) };
             if data.is_empty() {
@@ -570,6 +608,8 @@ impl FfmpegPluginDecoder {
                 data,
                 stride: out.stride,
             }
+        } else {
+            return Err(DecodeError::UnsupportedProfile);
         };
         Ok(DecodedFrame {
             pixels,
@@ -625,6 +665,42 @@ mod tests {
         let name = library_file_name();
         assert!(name.contains("jsh_gfx_ffmpeg"));
         assert!(default_library_path().ends_with(name));
+    }
+
+    #[test]
+    fn decoded_dims_are_checked_against_caps_and_hard_limit() {
+        let caps = DecoderCaps::software(true, true);
+        assert!(validate_decoded_dims(1280, 720, &caps).is_ok());
+        assert_eq!(
+            validate_decoded_dims(0, 720, &caps),
+            Err(DecodeError::UnsupportedProfile)
+        );
+        assert_eq!(
+            validate_decoded_dims(1280, 0, &caps),
+            Err(DecodeError::UnsupportedProfile)
+        );
+        assert_eq!(
+            validate_decoded_dims(u32::from(caps.max_width) + 1, 720, &caps),
+            Err(DecodeError::UnsupportedProfile)
+        );
+        assert_eq!(
+            validate_decoded_dims(1280, u32::from(caps.max_height) + 1, &caps),
+            Err(DecodeError::UnsupportedProfile)
+        );
+        assert_eq!(
+            validate_decoded_dims(65536, 1, &caps),
+            Err(DecodeError::UnsupportedProfile)
+        );
+        // 即使 caps 被伪造得很大，硬像素上限仍然生效。
+        let huge = DecoderCaps {
+            max_width: u16::MAX,
+            max_height: u16::MAX,
+            ..caps
+        };
+        assert_eq!(
+            validate_decoded_dims(8192, 4096, &huge),
+            Err(DecodeError::UnsupportedProfile)
+        );
     }
 
     #[test]

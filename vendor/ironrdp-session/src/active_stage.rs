@@ -422,7 +422,8 @@ impl ActiveStage {
         let plaintext = security
             .lock()
             .expect("RDP security mutex poisoned")
-            .decrypt_checked(&body[8..], &body[0..8]);
+            .decrypt_checked(&body[8..], &body[0..8])
+            .map_err(|e| reason_err!("fast path", "encrypted fast-path MAC verification failed: {e}"))?;
 
         let header = FastPathHeader::new(header.flags & !EncryptionFlags::ENCRYPTED, plaintext.len());
         let mut rebuilt = encode_vec(&header).map_err(SessionError::encode)?;
@@ -465,7 +466,8 @@ impl ActiveStage {
         let plaintext = security
             .lock()
             .expect("RDP security mutex poisoned")
-            .decrypt_checked(&data.user_data[12..], &data.user_data[4..12]);
+            .decrypt_checked(&data.user_data[12..], &data.user_data[4..12])
+            .map_err(|e| reason_err!("x224", "encrypted slow-path MAC verification failed: {e}"))?;
 
         let secured = mcs::McsMessage::SendDataIndication(mcs::SendDataIndication {
             initiator_id: data.initiator_id,

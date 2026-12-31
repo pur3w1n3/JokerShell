@@ -117,6 +117,8 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
         update_modal_open: false,
         update_banner_dismissed: false,
         update_download_token: 0,
+        pending_update_install: None,
+        update_quit_approved: false,
         smb_ram_busy: false,
         smb_ram_label: String::new(),
         pending_zmodem_notices: Vec::new(),
@@ -170,7 +172,6 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
         server_mod_sid: None,
         server_mod_token: 0,
         server_mod_busy: false,
-        server_mod_confirming: None,
         server_mod_loaded: false,
         server_mod_last: None,
         editor_agent_ids: Vec::new(),
@@ -207,7 +208,7 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
         shortcuts_help_open: false,
         ctx_menu: None,
         pending_term_ctx_menu: None,
-        pending_ui_action: None,
+        pending_ui_action: VecDeque::new(),
         toast_action_kind: 0,
         home_focus_id: -1,
         last_tab_click: None,
@@ -1300,6 +1301,8 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
                 let s = &mut st.sessions[idx];
                 s.file_filter.clear();
                 s.tree_selected = -1;
+                // 面包屑点击在平铺视图跳转到目标目录（树模式同样切到平铺，符合路径栏语义）。
+                s.file_view_tree = false;
             }
             commit_file_path(ui, st, target.into());
         }
@@ -2076,7 +2079,16 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
                     let had = s.ai.in_flight || s.ai.streaming_request.is_some();
                     s.ai.in_flight = false;
                     s.ai.streaming_request = None;
+                    // 停止时立即把等待/确认中的工具卡片置为已取消，解除发送按钮阻塞。
+                    for it in s.ai.items.iter_mut() {
+                        if it.kind == AiItemKind::Tool
+                            && matches!(it.status.as_str(), "pending-confirm" | "confirming")
+                        {
+                            it.status = "cancelled".into();
+                        }
+                    }
                     s.ai.min_request_id = s.ai.max_request_id.saturating_add(1);
+                    s.ai.scroll_tick = s.ai.scroll_tick.wrapping_add(1);
                     if had && count == 0 {
                         let mut item = AiItem::new(AiItemKind::Error);
                         item.text = "已停止（服务端无在途请求，UI 状态已复位）".into();
@@ -2151,12 +2163,27 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
         inner,
         on_ai_confirm_tool,
         |ui, st, request_id: i32, call_id: SharedString, allow: bool| {
-            let _ = ui;
             if request_id < 0 {
                 return;
             }
-            st.backend
-                .spawn_ai_confirm(request_id as u64, call_id.to_string(), allow);
+            let rid = request_id as u64;
+            let cid = call_id.to_string();
+            let Some(idx) = st.active_index() else {
+                return;
+            };
+            let Some(item) = st.sessions[idx].ai.items.iter_mut().find(|i| {
+                i.kind == AiItemKind::Tool && i.request_id == rid && i.call_id == cid
+            }) else {
+                return;
+            };
+            // 防重复点击/重复回调：仅允许 pending-confirm 状态发起确认。
+            if item.status != "pending-confirm" {
+                return;
+            }
+            item.status = "confirming".into();
+            st.sessions[idx].ai.scroll_tick = st.sessions[idx].ai.scroll_tick.wrapping_add(1);
+            push_workspace(ui, st);
+            st.backend.spawn_ai_confirm(rid, cid, allow);
         }
     );
     on!(ui, inner, on_forward_pick_kind, |ui, st, kind: i32| {
@@ -2283,13 +2310,13 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
                 st.agent_forwarding = next;
                 push_workspace(ui, st);
                 let msg = if next {
-                    "端口转发已开启（对新建连接生效）"
+                    "SSH Agent 转发已开启（对新建连接生效）"
                 } else {
-                    "端口转发已关闭（对新建连接生效）"
+                    "SSH Agent 转发已关闭（对新建连接生效）"
                 };
                 notify(ui, &st.toast_gen, msg);
             }
-            Err(e) => notify(ui, &st.toast_gen, format!("切换端口转发失败：{e}")),
+            Err(e) => notify(ui, &st.toast_gen, format!("切换 SSH Agent 转发失败：{e}")),
         }
     });
     on!(ui, inner, on_refresh_host_targets, |ui, st| {
@@ -2480,7 +2507,7 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
                     };
                     ed.highlight_content = render_code_numbered(&ed.content);
                     if ed.lang == "svg" {
-                        ed.preview_image = slint::Image::load_from_svg_data(ed.content.as_bytes()).ok();
+                        ed.preview_image = svg_preview_image(&ed.content);
                         ed.svg_preview = ed.preview_image.is_some();
                     }
                     if ed.find_open {
@@ -2513,8 +2540,7 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
                         };
                         ed.highlight_content = render_code_numbered(&ed.content);
                         if lang == "svg" {
-                            ed.preview_image =
-                                slint::Image::load_from_svg_data(ed.content.as_bytes()).ok();
+                            ed.preview_image = svg_preview_image(&ed.content);
                             ed.svg_preview = ed.preview_image.is_some();
                         }
                         if ed.find_open {
@@ -3037,13 +3063,23 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
         // service paths are preserved while UI fields are overlaid.
         let latest = st.backend.service().get_settings();
         let updated = backend::apply_settings_to_app(&latest, &st.settings_draft);
-        let updated = match backend::apply_ai_form_to_app(&updated, &st.ai_draft) {
+        let vault_locked = st.vault.mode == "vault" && !st.vault.unlocked;
+        let key_input_empty = st.ai_draft.key_input.trim().is_empty();
+        let key_unchanged = key_input_empty && !st.ai_draft.key_clear;
+        let prev_ai_has_key = st.ai_saved.has_key || st.ai_draft.has_key;
+        let prev_ai_snapshot = st.app_settings.ai.clone();
+        let mut updated = match backend::apply_ai_form_to_app(&updated, &st.ai_draft) {
             Ok(u) => u,
             Err(e) => {
                 notify(ui, &st.toast_gen, format!("保存设置失败：{e}"));
                 return;
             }
         };
+        if vault_locked && key_unchanged {
+            // 锁定期间未改动 Key：保留先前已保存的密钥/占位，避免把空值保存成清除密钥。
+            backend::preserve_ai_secret_keys(&mut updated.ai, &latest.ai);
+            backend::preserve_ai_secret_keys(&mut updated.ai, &prev_ai_snapshot);
+        }
         let updated = match backend::apply_extra_form_to_app(
             &updated,
             &st.extra_draft,
@@ -3060,7 +3096,11 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
         match st.backend.service().save_settings(updated.clone()) {
             Ok(()) => {
                 st.app_settings = updated.clone();
-                st.ai_saved = backend::AiFormState::from_ai(&updated.ai);
+                let mut new_ai_saved = backend::AiFormState::from_ai(&updated.ai);
+                if vault_locked && key_unchanged && prev_ai_has_key && !new_ai_saved.has_key {
+                    new_ai_saved.has_key = true;
+                }
+                st.ai_saved = new_ai_saved;
                 st.ai_draft = st.ai_saved.clone();
                 st.extra_saved = backend::ExtraFormState::from_app(&updated);
                 st.extra_draft = st.extra_saved.clone();
@@ -3069,6 +3109,16 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
                 st.extra_ui.mcp_error.clear();
                 st.extra_ui.http_error.clear();
                 st.extra_ui.gfx_error.clear();
+                // 保存后服务端会差量断开已移除/禁用的 MCP 服务器；同步刷新状态。
+                let live_ids: HashSet<String> = updated
+                    .mcp_servers
+                    .iter()
+                    .map(|s| s.id.clone())
+                    .collect();
+                st.extra_ui.mcp_status.retain(|id, _| live_ids.contains(id));
+                st.extra_ui.mcp_tools.retain(|id, _| live_ids.contains(id));
+                st.extra_ui.mcp_tools_expanded.retain(|id| live_ids.contains(id));
+                st.backend.spawn_mcp_status();
                 if close_after {
                     close_settings(ui, st, true);
                 } else {
@@ -3085,6 +3135,7 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
                 notify(ui, &tg, if close_after { "设置已保存" } else { "设置已应用" });
             }
             Err(e) => {
+                // 锁定期间的清空/改写密钥等操作由服务端拒绝，错误直接提示且不改动 UI 状态。
                 notify(ui, &st.toast_gen, format!("保存设置失败：{e}"));
             }
         }
@@ -3352,6 +3403,7 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
                 "max_tokens" => st.ai_draft.max_tokens = v,
                 "system_prompt" => st.ai_draft.system_prompt = v,
                 "allowed_hosts" => st.ai_draft.allowed_hosts = v,
+                "mcp_tool_names" => st.ai_draft.mcp_tool_names = v,
                 "max_rounds" => st.ai_draft.max_rounds = v,
                 "max_calls" => st.ai_draft.max_calls = v,
                 _ => {}
@@ -3416,6 +3468,7 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
                 "action_read_terminal" => st.ai_draft.allow_read_terminal = value,
                 "action_write_terminal" => st.ai_draft.allow_write_terminal = value,
                 "action_list_sessions" => st.ai_draft.allow_list_sessions = value,
+                "action_list_profiles" => st.ai_draft.allow_list_profiles = value,
                 "action_file_list" => st.ai_draft.allow_file_list = value,
                 "action_file_read" => st.ai_draft.allow_file_read = value,
                 "require_confirm_write" => st.ai_draft.require_confirm_write = value,
@@ -3651,9 +3704,9 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
     });
     on!(ui, inner, on_session_copy_ip, |ui, st| {
         if let Some(idx) = st.active_index() {
-            let addr = st.sessions[idx].address();
-            match copy_to_clipboard(&addr) {
-                Ok(()) => notify(ui, &st.toast_gen, format!("已复制 IP 地址：{addr}")),
+            let ip = st.sessions[idx].host.clone();
+            match copy_to_clipboard(&ip) {
+                Ok(()) => notify(ui, &st.toast_gen, format!("已复制 IP 地址：{ip}")),
                 Err(e) => notify(ui, &st.toast_gen, format!("复制 IP 地址失败：{e}")),
             }
         }
@@ -4638,6 +4691,9 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
             Some(ConfirmAction::ImportProfiles { text }) => {
                 run_import_profiles(ui, st, text, "merge");
             }
+            Some(ConfirmAction::QuitDiscardFileEdit) => {
+                cancel_pending_update_install(ui, st);
+            }
             _ => {}
         }
     });
@@ -4652,6 +4708,9 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
         ui.set_confirm_checked(false);
         ui.set_confirm_danger(true);
         match action {
+            Some(ConfirmAction::ServerRemoveLogin) => {
+                server_mod_execute_action(ui, st, "remove_current_login");
+            }
             Some(ConfirmAction::DeleteGroup(name)) => {
                 let affected: Vec<String> = st
                     .model
@@ -4723,10 +4782,18 @@ pub fn wire_ui(ui: &AppWindow, backend: Arc<Backend>) -> Rc<RefCell<Inner>> {
                 close_tab_now(ui, st, tab_id);
             }
             Some(ConfirmAction::QuitDiscardFileEdit) => {
-                perform_quit(ui, st);
+                if st.pending_update_install.is_some() {
+                    // 已确认放弃未保存修改并退出更新：启动安装程序，成功事件后直接退出。
+                    st.update_quit_approved = true;
+                    spawn_pending_update_install(ui, st);
+                } else {
+                    perform_quit(ui, st);
+                }
             }
             Some(ConfirmAction::DetachedWindowDiscard { window_id }) => {
-                if !merge_detached_to_main(ui, st) {
+                if st.container_window {
+                    close_detached_window(ui, st, window_id);
+                } else if !merge_detached_to_main(ui, st) {
                     close_detached_window(ui, st, window_id);
                 }
             }

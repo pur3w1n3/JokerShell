@@ -6,8 +6,10 @@
 //! - `--mcp-allow tool:<名称>` 只放行某个工具（可与上面组合，逗号分隔可重复传）
 //! - `--mcp-allow local-fs`    允许本机文件工具访问默认授权目录之外的路径
 //!   （默认仅允许调用 MCP 的目录：优先客户端 `roots/list` 声明的 workspace 根目录，
-//!   否则回退到启动服务端时捕获的调用方 cwd，或由 `JSH_MCP_LOCAL_ROOT` 显式指定；
-//!   应用自身 data/ 与日志始终拒绝）
+//!   roots 须通过安全校验：已存在目录、非 UNC/设备/verbatim、非盘符/文件系统根、
+//!   非主目录或其祖先；通过后接受任意 workspace，不要求位于调用方 cwd 内；
+//!   未声明有效 roots 时回退到启动服务端时捕获的调用方 cwd，
+//!   或由 `JSH_MCP_LOCAL_ROOT` 显式指定；应用自身 data/ 与日志始终拒绝）
 //!
 //! 授权决定会在 `--mcp-server` 启动时写入 stderr 与 MCP 审计文件，便于事后对账。
 
@@ -23,7 +25,11 @@ pub struct McpGrants {
     pub local_fs: bool,
     /// 允许访问的连接分组/标签（`--mcp-allow tag:<名称>`）；为空表示不按标签限制。
     pub tags: Vec<String>,
-    /// 允许访问的连接 IP / 主机 / 别名（`--mcp-allow host:<IP或别名>`）；与 `tags` 取并集。
+    /// 允许访问的连接 IP / 主机通配（`--mcp-allow host:<IP或主机模式>`）；与 `tags` 取并集。
+    /// 兼容解析 `alias:`/`name:`（存入时去掉前缀）：`host:`/`ip:` 只匹配目标 host /
+    /// host:port；`alias:`/`name:` 以及旧配置中的裸连接名兼容匹配连接显示名
+    /// （trim、大小写不敏感、支持 `*` 通配）。显示名可被 Write 授权编辑，安全要求高时
+    /// 请优先使用 host/tag 范围。
     pub hosts: Vec<String>,
 }
 
@@ -103,7 +109,8 @@ impl McpGrants {
         Ok(grants)
     }
 
-    /// 把授权应用到 MCP 服务端实例。
+    /// 把授权应用到 MCP 服务端实例（host 列表由 app 侧按 profile_matches_scope 解析：
+    /// 裸值兼容主机与连接显示名别名）。
     pub fn apply(&self, server: &jsh_mcp::server::JshMcpServer) {
         if self.write {
             server.grant_risk(ToolRisk::Write);
@@ -226,7 +233,7 @@ mod tests {
         let g = McpGrants::parse(
             &args(&[
                 "--mcp-allow",
-                "read,host:192.168.1.10,alias:生产Web,ip:10.0.0.*",
+                "read,host:192.168.1.10,alias:生产Web,ip:10.0.0.*,name:bastion-*",
             ]),
             None,
         )
@@ -237,6 +244,7 @@ mod tests {
                 "192.168.1.10".to_string(),
                 "生产Web".to_string(),
                 "10.0.0.*".to_string(),
+                "bastion-*".to_string(),
             ]
         );
         assert_eq!(
@@ -245,9 +253,11 @@ mod tests {
                 "host:192.168.1.10".to_string(),
                 "host:生产Web".to_string(),
                 "host:10.0.0.*".to_string(),
+                "host:bastion-*".to_string(),
             ]
         );
         assert!(g.describe().contains("host:生产Web"));
+        assert!(g.describe().contains("host:bastion-*"));
     }
 
     #[test]

@@ -164,6 +164,8 @@ fn shortcut_overlay_open(st: &Inner) -> bool {
         || st.file_editor_open
         || st.shortcuts_help_open
         || st.picker_open
+        || st.server_mod_open
+        || st.update_modal_open
         || st.vault_mode_is_uninitialized()
 }
 
@@ -206,6 +208,9 @@ fn goto_top_tab(ui: &AppWindow, st: &mut Inner, n: i32) {
 fn activate_top_tab(ui: &AppWindow, st: &mut Inner, id: i32) {
     let same = st.active_sid == id;
     st.active_sid = id;
+    if let Some(idx) = st.sessions.iter().position(|s| s.id == id) {
+        st.sessions[idx].has_output = false;
+    }
     st.page = 1;
     st.right_panel_input_focused = false;
     st.forwards_dirty = true;
@@ -533,27 +538,17 @@ pub(crate) fn handle_global_host_key(
         }
     }
 
-    // 5) 弹层打开时：Esc 关闭对应弹层，其余快捷键不生效（Slint 输入框继续处理文本）。
+    // 5) 弹层打开时：严格按视觉 z-order 从上到下处理 Esc/Enter，其余快捷键不生效。
     if st.command_open || st.picker_open {
         return false;
     }
-    if st.settings_open {
+    if st.confirm_open {
         if matches!(key, jsh_terminal_view::Key::Escape) {
-            close_settings(ui, st, false);
+            close_confirm(ui, st);
             return true;
         }
-        return false;
-    }
-    if st.shortcuts_help_open {
-        if matches!(key, jsh_terminal_view::Key::Escape) {
-            close_shortcut_help(ui, st, true);
-            return true;
-        }
-        return false;
-    }
-    if st.editor_open {
-        if matches!(key, jsh_terminal_view::Key::Escape) {
-            close_editor(ui, st);
+        if matches!(key, jsh_terminal_view::Key::Enter) && !ui.get_confirm_danger() {
+            defer_ui_action(st, |ui| ui.invoke_confirm_accept());
             return true;
         }
         return false;
@@ -565,13 +560,33 @@ pub(crate) fn handle_global_host_key(
         }
         return false;
     }
-    if st.confirm_open {
+    if ui.get_file_props_open() {
         if matches!(key, jsh_terminal_view::Key::Escape) {
-            close_confirm(ui, st);
+            ui.set_file_props_open(false);
+            restore_focus_if_workspace(st);
             return true;
         }
-        if matches!(key, jsh_terminal_view::Key::Enter) && !ui.get_confirm_danger() {
-            defer_ui_action(st, |ui| ui.invoke_confirm_accept());
+        return false;
+    }
+    if st.server_mod_open {
+        if matches!(key, jsh_terminal_view::Key::Escape) {
+            close_server_mod(ui, st);
+            return true;
+        }
+        return false;
+    }
+    if st.update_modal_open {
+        if matches!(key, jsh_terminal_view::Key::Escape) {
+            st.update_modal_open = false;
+            ui.set_update_modal_open(false);
+            restore_focus_if_workspace(st);
+            return true;
+        }
+        return false;
+    }
+    if st.shortcuts_help_open {
+        if matches!(key, jsh_terminal_view::Key::Escape) {
+            close_shortcut_help(ui, st, true);
             return true;
         }
         return false;
@@ -615,6 +630,20 @@ pub(crate) fn handle_global_host_key(
         }
         return false;
     }
+    if st.editor_open {
+        if matches!(key, jsh_terminal_view::Key::Escape) {
+            close_editor(ui, st);
+            return true;
+        }
+        return false;
+    }
+    if st.settings_open {
+        if matches!(key, jsh_terminal_view::Key::Escape) {
+            close_settings(ui, st, false);
+            return true;
+        }
+        return false;
+    }
     if st.vault_mode_is_uninitialized() {
         return false;
     }
@@ -636,7 +665,7 @@ pub(crate) fn handle_global_host_key(
     }
 
     // 5b) 文件面板获得焦点时的面板级快捷键：Ctrl+F（在更早路由）、Esc、F2、Delete、F5。
-    if st.page == 1 && (st.file_panel_focused || st.file_panel_input_focused) {
+    if st.page == 1 && (st.file_panel_focused || st.file_panel_input_focused || st.file_path_input_focused) {
         if st.file_panel_input_focused || st.file_path_input_focused {
             if matches!(key, jsh_terminal_view::Key::Escape) {
                 if st.file_path_input_focused {
@@ -733,7 +762,7 @@ pub(crate) fn handle_global_host_key(
     if search_input_focused {
         return false;
     }
-    if st.home_search_focused {
+    if st.home_search_focused || st.file_panel_input_focused || st.file_path_input_focused {
         return false;
     }
 
@@ -1291,7 +1320,7 @@ pub(crate) fn open_terminal_ctx_menu(ui: &AppWindow, st: &mut Inner, x: f32, y: 
 }
 
 fn defer_ui_action(st: &mut Inner, action: impl FnOnce(&AppWindow) + 'static) {
-    st.pending_ui_action = Some(Box::new(action));
+    st.pending_ui_action.push_back(Box::new(action));
 }
 
 fn open_tab_ctx(ui: &AppWindow, st: &mut Inner, id: i32, x: f32, y: f32) {
@@ -1305,7 +1334,7 @@ fn open_tab_ctx(ui: &AppWindow, st: &mut Inner, id: i32, x: f32, y: f32) {
     let name = sess.name.clone();
     let proto = sess.protocol;
     let subtitle = format!("{} · {}", proto.as_str(), sess.user_host());
-    let addr = sess.address();
+    let host_ip = sess.host.clone();
     let top_count = st.top_level_session_count();
     let graphics = sess.graphics();
     let mut entries = vec![CtxEntry::item(format!("tab-close:{id}"), "关闭")
@@ -1331,7 +1360,7 @@ fn open_tab_ctx(ui: &AppWindow, st: &mut Inner, id: i32, x: f32, y: f32) {
     );
     entries.push(CtxEntry::sep());
     entries.push(
-        CtxEntry::item(format!("tab-copy-ip:{id}"), format!("复制IP地址（{addr}）")).icon("copy"),
+        CtxEntry::item(format!("tab-copy-ip:{id}"), format!("复制IP地址（{host_ip}）")).icon("copy"),
     );
     entries.push(
         CtxEntry::item(
@@ -1374,12 +1403,18 @@ fn open_file_ctx(ui: &AppWindow, st: &mut Inner, index: i32, x: f32, y: f32) {
     let Some(idx) = st.active_index() else {
         return;
     };
-    let Some(item) = st.sessions[idx].files.get(index.max(0) as usize).cloned() else {
+    // 合成根行（index < 0，如 @drives / 根目录）不是真实子项：使用当前目录菜单，
+    // 不能 index.max(0) 误指向第一个子项。
+    if index < 0 {
+        open_file_blank_ctx(ui, st, x, y);
+        return;
+    }
+    let Some(item) = st.sessions[idx].files.get(index as usize).cloned() else {
         return;
     };
     // 右键对象同时成为当前选中项，保证右键菜单的“到此处”/新建/上传目标
     // 与工具栏操作和列表视觉高亮完全一致。
-    if index >= 0 && st.sessions[idx].tree_selected != index {
+    if st.sessions[idx].tree_selected != index {
         st.sessions[idx].tree_selected = index;
         push_file_panel(ui, st);
     }
@@ -1711,9 +1746,9 @@ fn handle_tab_file_ctx(ui: &AppWindow, st: &mut Inner, kind: &str, rest: &str, i
             let Some(sess) = st.sessions.iter().find(|s| s.id == tid) else {
                 return;
             };
-            let addr = sess.address();
-            match copy_to_clipboard(&addr) {
-                Ok(()) => notify(ui, &st.toast_gen, format!("已复制 IP 地址：{addr}")),
+            let ip = sess.host.clone();
+            match copy_to_clipboard(&ip) {
+                Ok(()) => notify(ui, &st.toast_gen, format!("已复制 IP 地址：{ip}")),
                 Err(e) => notify(ui, &st.toast_gen, format!("复制 IP 地址失败：{e}")),
             }
         }
@@ -1777,7 +1812,8 @@ fn handle_tab_file_ctx(ui: &AppWindow, st: &mut Inner, kind: &str, rest: &str, i
         }
         "file-enter" => {
             if let Ok(i) = rest.parse::<i32>() {
-                defer_ui_action(st, move |ui| ui.invoke_file_selected(i));
+                // 进入目录/打开文件走双击激活路径：目录进入子目录，文件打开编辑器。
+                defer_ui_action(st, move |ui| ui.invoke_file_activated(i));
             }
         }
         "file-refresh" => {
@@ -1847,27 +1883,51 @@ fn handle_tab_file_ctx(ui: &AppWindow, st: &mut Inner, kind: &str, rest: &str, i
         }
         "file-cd" | "file-send-path" => {
             let Ok(i) = rest.parse::<i32>() else { return };
+            if i < 0 {
+                return;
+            }
             let Some(idx) = st.active_index() else { return };
             let Some(item) = st.sessions[idx].files.get(i as usize).cloned() else {
                 return;
             };
-            if terminal::active_session_terminal(st).is_none() {
+            // 校验焦点窗格终端属于当前文件面板所属会话，防止分屏/多标签协议错配。
+            let Some(focused_idx) = terminal::focused_terminal_session_index(st) else {
+                notify(ui, &st.toast_gen, "当前焦点窗格没有可用的终端");
+                return;
+            };
+            let expected_tab_id = st.sessions[idx].id;
+            if st.sessions[focused_idx].id != expected_tab_id {
+                notify(
+                    ui,
+                    &st.toast_gen,
+                    "当前焦点窗格属于其它会话，已阻止发送当前文件面板的路径；请先聚焦当前标签的终端窗格",
+                );
+                return;
+            }
+            if st.sessions[focused_idx].graphics() || st.sessions[focused_idx].terminal.is_none() {
                 notify(ui, &st.toast_gen, "当前焦点窗格没有可用的终端");
                 return;
             }
-            let line = if kind == "file-cd" {
-                if item.is_dir {
-                    format!("cd '{}'", item.path.replace('\'', "'\\''"))
-                } else {
-                    format!(
-                        "cd '{}'",
-                        parent_path(st.sessions[idx].protocol, &item.path).replace('\'', "'\\''")
-                    )
-                }
+            let protocol = st.sessions[focused_idx].protocol;
+            let target_path = if kind == "file-cd" && !item.is_dir {
+                parent_path(protocol, &item.path)
             } else {
-                format!("'{}' ", item.path.replace('\'', "'\\''"))
+                item.path.clone()
             };
-            terminal::send_line_to_active(ui, st, &line);
+            let local_windows_cmd = protocol == Protocol::Local && cfg!(windows);
+            let line = match build_file_shell_line(kind, protocol, &target_path, local_windows_cmd) {
+                Ok(line) => line,
+                Err(e) => {
+                    notify(ui, &st.toast_gen, format!("无法发送路径：{e}"));
+                    return;
+                }
+            };
+            if let Err(e) =
+                terminal::send_line_to_active_session(ui, st, expected_tab_id, &line)
+            {
+                notify(ui, &st.toast_gen, e);
+                return;
+            }
             if kind == "file-cd" {
                 restore_focus_if_workspace(st);
             }
@@ -1886,6 +1946,37 @@ fn handle_tab_file_ctx(ui: &AppWindow, st: &mut Inner, kind: &str, rest: &str, i
             let _ = id;
         }
     }
+}
+
+/// 本地 Windows（cmd.exe）路径：拒绝会触发变量/延迟展开或引号逃逸的字符。
+fn windows_cmd_path_is_safe(path: &str) -> bool {
+    !path.is_empty() && !path.chars().any(|c| c.is_control() || matches!(c, '"' | '%' | '!'))
+}
+
+/// 生成发往终端的路径行：本地 Windows 终端为 cmd.exe，须用双引号并拒绝
+/// `%`/`!`/`"`/控制字符；远端 SSH 与非 Windows 本地 shell 继续使用 POSIX 单引号转义。
+fn build_file_shell_line(
+    kind: &str,
+    protocol: Protocol,
+    path: &str,
+    local_windows_cmd: bool,
+) -> Result<String, String> {
+    if protocol == Protocol::Local && local_windows_cmd {
+        if !windows_cmd_path_is_safe(path) {
+            return Err("路径包含 cmd.exe 特殊字符（% ! \" 或控制字符），已拒绝发送".into());
+        }
+        return Ok(if kind == "file-cd" {
+            format!("cd /d \"{path}\"")
+        } else {
+            format!("\"{path}\" ")
+        });
+    }
+    let quoted = format!("'{}'", path.replace('\'', "'\\''"));
+    Ok(if kind == "file-cd" {
+        format!("cd {quoted}")
+    } else {
+        format!("{quoted} ")
+    })
 }
 
 /// 用系统文件管理器/默认程序打开本地路径。
@@ -2107,6 +2198,24 @@ pub(crate) fn paste_files_into_active(ui: &AppWindow, st: &mut Inner) {
     // 2) 应用内远端文件剪贴板 → 粘贴到本地目录（直接下载）
     if let Some(clip) = st.file_clip.clone() {
         if proto == Protocol::Local && clip.proto != Protocol::Local {
+            let dir_canon = match std::fs::canonicalize(&dir) {
+                Ok(p) if p.is_dir() => p,
+                Ok(_) => {
+                    notify(ui, &st.toast_gen, "粘贴目标不是目录");
+                    return;
+                }
+                Err(e) => {
+                    notify(ui, &st.toast_gen, format!("粘贴目标目录不可访问：{e}"));
+                    return;
+                }
+            };
+            let remote_name = match jsh_app_service::safe_local_entry_name(&clip.name) {
+                Ok(name) => name.to_string(),
+                Err(e) => {
+                    notify(ui, &st.toast_gen, format!("无法粘贴：{e}"));
+                    return;
+                }
+            };
             if clip.is_dir {
                 match clip.proto {
                     Protocol::Ftp | Protocol::Smb => {
@@ -2116,7 +2225,7 @@ pub(crate) fn paste_files_into_active(ui: &AppWindow, st: &mut Inner) {
                                 proto: clip.proto,
                                 sid: clip.sid,
                                 remote_path: clip.path,
-                                local_dir: dir.clone(),
+                                local_dir: dir_canon.to_string_lossy().to_string(),
                             },
                             Some(tab_id),
                             true,
@@ -2130,7 +2239,7 @@ pub(crate) fn paste_files_into_active(ui: &AppWindow, st: &mut Inner) {
                                 proto: clip.proto,
                                 sid: clip.sid,
                                 remote_path: clip.path,
-                                local_dir: dir.clone(),
+                                local_dir: dir_canon.to_string_lossy().to_string(),
                             },
                             Some(tab_id),
                             true,
@@ -2140,10 +2249,18 @@ pub(crate) fn paste_files_into_active(ui: &AppWindow, st: &mut Inner) {
                     _ => {}
                 }
             } else {
-                let local_dest = std::path::Path::new(&dir)
-                    .join(&clip.name)
-                    .to_string_lossy()
-                    .to_string();
+                let dest = dir_canon.join(&remote_name);
+                if !dest.starts_with(&dir_canon) || dest.parent() != Some(dir_canon.as_path()) {
+                    notify(ui, &st.toast_gen, "粘贴目标路径越界，已拒绝");
+                    return;
+                }
+                if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                    if meta.file_type().is_symlink() {
+                        notify(ui, &st.toast_gen, "粘贴目标为符号链接，已拒绝覆盖");
+                        return;
+                    }
+                }
+                let local_dest = dest.to_string_lossy().to_string();
                 spawn_file_job_ui(
                     st,
                     FileJob::Download {
@@ -2547,6 +2664,8 @@ fn handle_ctx_pick(ui: &AppWindow, st: &mut Inner, id: &str) {
 
 fn server_mod_action_label(action: &str) -> &'static str {
     match action {
+        "remove_current_login" => "去除本次登录",
+        "save_login" => "保存本次登录",
         "disable_lastlog" => "注释 pam_lastlog",
         "audit_exclude_self" => "auditd 排除当前账号",
         "restore" => "回滚审计面修改",
@@ -2577,10 +2696,13 @@ fn open_server_mod(ui: &AppWindow, st: &mut Inner) {
     st.server_mod_sid = Some(sid);
     st.server_mod_loaded = false;
     st.server_mod_busy = false;
-    st.server_mod_confirming = None;
     ui.set_sm_open(true);
+    ui.set_sm_busy(false);
     ui.set_sm_result("".into());
-    ui.set_sm_confirming("".into());
+    ui.set_sm_error("".into());
+    ui.set_sm_login_ip("".into());
+    ui.set_sm_login_time("".into());
+    ui.set_sm_target("".into());
     request_server_audit(ui, st);
 }
 
@@ -2601,36 +2723,80 @@ fn close_server_mod(ui: &AppWindow, st: &mut Inner) {
     st.server_mod_sid = None;
     st.server_mod_token = 0;
     st.server_mod_busy = false;
-    st.server_mod_confirming = None;
     st.server_mod_loaded = false;
+    if matches!(
+        st.confirm_action.as_ref(),
+        Some(ConfirmAction::ServerRemoveLogin)
+    ) {
+        close_confirm(ui, st);
+    }
     ui.set_sm_open(false);
-    ui.set_sm_confirming("".into());
+    ui.set_sm_busy(false);
+    ui.set_sm_loading(false);
 }
 
-/// 两段式确认：第一次点击进入确认（3 秒后自动失效），再次点击执行。
+/// 实际发起服务端动作（保存本次登录 / 去除本次登录 或兼容旧动作）。
+fn server_mod_execute_action(ui: &AppWindow, st: &mut Inner, action: &str) {
+    if st.server_mod_busy {
+        return;
+    }
+    let Some(sid) = st.server_mod_sid.clone() else {
+        return;
+    };
+    st.server_mod_busy = true;
+    ui.set_sm_busy(true);
+    ui.set_sm_result("".into());
+    ui.set_sm_error("".into());
+    let token = st.backend.next_token();
+    st.server_mod_token = token;
+    if action == "save_login" {
+        st.backend.spawn_server_save_login(token, sid);
+    } else {
+        st.backend
+            .spawn_server_modify(token, sid, action.to_string());
+    }
+}
+
+/// 对话框动作入口：
+/// - 「去除本次登录」弹出二次确认框，确认后执行远端清理；
+/// - 「保存」直接把本次登录写入本机日志（mandatory）。
 fn server_mod_action(ui: &AppWindow, st: &mut Inner, action: &str) {
     if st.server_mod_busy {
         return;
     }
-    match &st.server_mod_confirming {
-        Some((pending, at)) if pending == action && at.elapsed() < Duration::from_secs(3) => {
-            st.server_mod_confirming = None;
-            ui.set_sm_confirming("".into());
-            let Some(sid) = st.server_mod_sid.clone() else {
-                return;
+    match action {
+        "save_login" => server_mod_execute_action(ui, st, "save_login"),
+        "remove_current_login" => {
+            let ip = ui.get_sm_login_ip().to_string();
+            let time = ui.get_sm_login_time().to_string();
+            let ip_txt = if ip.trim().is_empty() {
+                "未知".to_string()
+            } else {
+                ip
             };
-            st.server_mod_busy = true;
-            ui.set_sm_busy(true);
-            ui.set_sm_result("".into());
-            let token = st.backend.next_token();
-            st.server_mod_token = token;
-            st.backend
-                .spawn_server_modify(token, sid, action.to_string());
+            let time_txt = if time.trim().is_empty() {
+                "未知".to_string()
+            } else {
+                time
+            };
+            st.confirm_action = Some(ConfirmAction::ServerRemoveLogin);
+            st.confirm_open = true;
+            ui.set_confirm_title("确认去除本次登录？".into());
+            ui.set_confirm_message(
+                format!(
+                    "将从目标机的 utmp / wtmp / btmp / lastlog / auth.log 中抹除本次登录记录（地址：{ip_txt}，时间：{time_txt}），不影响同账号的其它会话。此操作不可撤销，请确认该目标在授权演练范围内。"
+                )
+                .into(),
+            );
+            ui.set_confirm_label("确认去除".into());
+            ui.set_confirm_third_label("".into());
+            ui.set_confirm_third_primary(false);
+            ui.set_confirm_check_label("".into());
+            ui.set_confirm_checked(false);
+            ui.set_confirm_danger(true);
+            ui.set_confirm_open(true);
         }
-        _ => {
-            st.server_mod_confirming = Some((action.to_string(), Instant::now()));
-            ui.set_sm_confirming(action.into());
-        }
+        _ => {}
     }
 }
 
@@ -2640,13 +2806,9 @@ fn push_server_audit_ui(
     dto: &jsh_app_service::server_mod::SshAuditStatusDto,
 ) {
     let _ = st;
-    ui.set_sm_uid(dto.uid.map(|v| v.to_string()).unwrap_or_default().into());
-    ui.set_sm_username(dto.username.clone().into());
-    ui.set_sm_sudo(dto.sudo);
-    ui.set_sm_pam_present(dto.pam_sshd_present);
-    ui.set_sm_lastlog_active(dto.lastlog_active);
-    ui.set_sm_auditctl(dto.auditctl);
-    ui.set_sm_audit_exclude_self(dto.audit_exclude_self);
+    ui.set_sm_login_ip(dto.login_ip.clone().into());
+    ui.set_sm_login_time(dto.login_time.clone().into());
+    ui.set_sm_target(dto.target.clone().into());
 }
 
 fn push_vault(ui: &AppWindow, st: &Inner) {
@@ -2768,15 +2930,26 @@ fn apply_settings_search(ui: &AppWindow, query: &str) {
 }
 
 pub(crate) fn open_settings(ui: &AppWindow, st: &mut Inner, page: i32) {
-    if st.picker_open || st.command_open {
+    if st.picker_open
+        || st.command_open
+        || st.editor_open
+        || st.file_editor_open
+        || st.confirm_open
+        || st.prompt_open
+        || st.vault_mode_is_uninitialized()
+    {
         return;
     }
     close_ctx_menu(ui, st);
+    st.recording_shortcut = None;
     st.settings_draft = st.settings_saved.clone();
     st.ai_draft = st.ai_saved.clone();
     st.extra_draft = st.extra_saved.clone();
     st.ai_test_busy = false;
     st.ai_test_status.clear();
+    st.ai_fetched_models.clear();
+    st.term_theme_query.clear();
+    st.term_theme_filter = 0;
     reset_extra_ui_transient(st);
     st.bg_filter = 0;
     // 每次打开设置重置侧栏搜索。
@@ -2791,6 +2964,7 @@ pub(crate) fn open_settings(ui: &AppWindow, st: &mut Inner, page: i32) {
     refresh_mcp_runtime_on_open(st);
     apply_theme(ui, &st.settings_draft);
     push_settings(ui, st);
+    push_shortcut_ui(ui, st);
     push_vault(ui, st);
     ui.set_vault_pass("".into());
     push_workspace(ui, st);
@@ -2807,6 +2981,7 @@ fn close_settings(ui: &AppWindow, st: &mut Inner, save: bool) {
         st.ai_draft = st.ai_saved.clone();
         st.extra_draft = st.extra_saved.clone();
     }
+    st.recording_shortcut = None;
     st.ai_test_busy = false;
     reset_extra_ui_transient(st);
     st.settings_open = false;
@@ -2822,6 +2997,7 @@ fn close_settings(ui: &AppWindow, st: &mut Inner, save: bool) {
         terminal::request_focus(st);
     }
     push_settings(ui, st);
+    push_shortcut_ui(ui, st);
     ui.set_settings_open(false);
     push_workspace(ui, st);
     push_home(ui, st);
@@ -3100,4 +3276,40 @@ fn notify_styled(
         action_kind,
         ttl_ms,
     );
+}
+
+#[cfg(test)]
+mod file_shell_line_tests {
+    use super::*;
+
+    #[test]
+    fn local_windows_cmd_uses_double_quotes_and_rejects_special_chars() {
+        assert_eq!(
+            build_file_shell_line("file-cd", Protocol::Local, r"C:\Program Files\Joker", true)
+                .unwrap(),
+            r#"cd /d "C:\Program Files\Joker""#
+        );
+        assert_eq!(
+            build_file_shell_line("file-send-path", Protocol::Local, r"C:\a b\c.txt", true).unwrap(),
+            "\"C:\\a b\\c.txt\" "
+        );
+        for bad in ["C:\\%PATH%", "C:\\a!b", "C:\\a\"b", "C:\\a\nb", ""] {
+            assert!(
+                build_file_shell_line("file-cd", Protocol::Local, bad, true).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_and_posix_local_keep_single_quote_escaping() {
+        assert_eq!(
+            build_file_shell_line("file-cd", Protocol::Ssh, "/home/it's dir", true).unwrap(),
+            "cd '/home/it'\\''s dir'"
+        );
+        assert_eq!(
+            build_file_shell_line("file-send-path", Protocol::Local, "/tmp/a b", false).unwrap(),
+            "'/tmp/a b' "
+        );
+    }
 }

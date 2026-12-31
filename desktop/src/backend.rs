@@ -235,8 +235,11 @@ pub struct AiFormState {
     pub allow_read_terminal: bool,
     pub allow_write_terminal: bool,
     pub allow_list_sessions: bool,
+    pub allow_list_profiles: bool,
     pub allow_file_list: bool,
     pub allow_file_read: bool,
+    /// 允许调用的 MCP 工具名（逗号分隔；`*` = 全部；受限策略下留空 = 不调用 MCP）。
+    pub mcp_tool_names: String,
     pub require_confirm_write: bool,
     pub auto_tools_enabled: bool,
     pub max_rounds: String,
@@ -266,6 +269,8 @@ pub struct ExtraFormState {
     pub mcp_http_allow_local_fs: bool,
     pub mcp_allowed_tags: String,
     pub mcp_allowed_hosts: String,
+    /// MCP 本机文件工具的显式工作目录（空 = 默认系统临时目录下 `JokerShell_TmpData`）。
+    pub mcp_local_root: String,
 }
 
 /// Plain-data snapshot of `McpHttpStatus` sent through `UiEvent`.
@@ -285,6 +290,8 @@ pub struct McpHttpStatusView {
     pub allowed_tags: Vec<String>,
     pub allowed_hosts: Vec<String>,
     pub auth_requires_vault_passphrase: bool,
+    pub token_locked: bool,
+    pub token_error: Option<String>,
 }
 
 impl From<&McpHttpStatus> for McpHttpStatusView {
@@ -304,6 +311,8 @@ impl From<&McpHttpStatus> for McpHttpStatusView {
             allowed_tags: s.allowed_tags.clone(),
             allowed_hosts: s.allowed_hosts.clone(),
             auth_requires_vault_passphrase: s.auth_requires_vault_passphrase,
+            token_locked: s.token_locked,
+            token_error: s.token_error.clone(),
         }
     }
 }
@@ -362,6 +371,8 @@ pub struct SessionSnapshotEntry {
 pub enum UiEvent {
     /// Profile list changed (`Event::ProfileList` or lagged bus).
     ProfilesChanged,
+    /// Settings changed outside the UI thread (`Event::SettingsChanged`).
+    SettingsChanged,
     SessionReady {
         session_id: String,
         profile_id: Option<String>,
@@ -1061,20 +1072,21 @@ impl Backend {
         });
     }
 
-    /// 执行 SSH 服务端审计面修改动作（disable_lastlog / audit_exclude_self / restore）。
+    /// 执行 SSH 服务端审计面修改动作（remove_current_login 等）。
     pub fn spawn_server_modify(&self, token: u64, sid: String, action: String) {
         let service = self.service.clone();
         let events = self.events.clone();
         self.handle.spawn(async move {
             let act = action.clone();
+            // 去除本次登录在超大 wtmp/btmp 目标上可能需十余秒；给足 90 秒并避免误报超时。
             let result = match tokio::time::timeout(
-                Duration::from_secs(30),
+                Duration::from_secs(90),
                 service.ssh_server_modify(&sid, &act),
             )
             .await
             {
                 Ok(r) => r,
-                Err(_) => Err("修改超时（30 秒）".to_string()),
+                Err(_) => Err("修改超时（90 秒）".to_string()),
             };
             events
                 .lock()
@@ -1082,6 +1094,31 @@ impl Backend {
                 .push_back(UiEvent::ServerModifyDone {
                     token,
                     action,
+                    result,
+                });
+        });
+    }
+
+    /// 保存本次登录到本机日志（无条件 mandatory 写入 commands.log）。
+    pub fn spawn_server_save_login(&self, token: u64, sid: String) {
+        let service = self.service.clone();
+        let events = self.events.clone();
+        self.handle.spawn(async move {
+            let result = match tokio::time::timeout(
+                Duration::from_secs(10),
+                service.ssh_save_login_audit(&sid),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err("保存本次登录超时（10 秒）".to_string()),
+            };
+            events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(UiEvent::ServerModifyDone {
+                    token,
+                    action: "save_login".into(),
                     result,
                 });
         });
@@ -1472,6 +1509,7 @@ impl Backend {
         allow_local_fs: bool,
         allowed_tags: Vec<String>,
         allowed_hosts: Vec<String>,
+        local_root: String,
     ) {
         let service = self.service.clone();
         let events = self.events.clone();
@@ -1486,6 +1524,7 @@ impl Backend {
                     allow_local_fs,
                     allowed_tags,
                     allowed_hosts,
+                    &local_root,
                 ),
             )
             .await
@@ -1559,19 +1598,7 @@ impl Backend {
             let svc = service.clone();
             let joined = tokio::task::spawn_blocking(move || -> Result<(u64, String), String> {
                 let json = svc.vault_export(&passphrase)?;
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(|e| format!("创建导出目录失败 ({}): {e}", parent.display()))?;
-                    }
-                }
-                std::fs::write(&path, json.as_bytes())
-                    .map_err(|e| format!("写入导出文件失败 ({}): {e}", path.display()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                }
+                write_vault_export_file(&path, &json)?;
                 let bytes = json.len() as u64;
                 Ok((bytes, path.display().to_string()))
             })
@@ -1809,10 +1836,11 @@ impl Backend {
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         eprintln!("[backend] event bus lagged by {n}; requesting resync");
                         // 旧版 sessionReconcile：用运行时权威快照补齐可能丢失的会话事件。
-                        let sessions = service
-                            .runtime()
+                        let runtime = service.runtime();
+                        let sessions = runtime
                             .sessions_snapshot()
                             .into_iter()
+                            .filter(|s| !runtime.is_headless_session(s.id))
                             .map(|s| SessionSnapshotEntry {
                                 session_id: s.id.get().to_string(),
                                 profile_id: s.profile_id.get().to_string(),
@@ -2040,20 +2068,30 @@ fn map_event(
             session_id,
             state,
             detail,
-        } => Some(UiEvent::SudoState {
-            session_id: session_id.get().to_string(),
-            state: format!("{state:?}"),
-            detail,
-        }),
+        } => {
+            if rt.is_headless_session(session_id) {
+                return None;
+            }
+            Some(UiEvent::SudoState {
+                session_id: session_id.get().to_string(),
+                state: format!("{state:?}"),
+                detail,
+            })
+        }
         Event::AuthReport {
             session_id,
             method,
             detail,
-        } => Some(UiEvent::AuthReport {
-            session_id: session_id.get().to_string(),
-            method,
-            detail,
-        }),
+        } => {
+            if rt.is_headless_session(session_id) {
+                return None;
+            }
+            Some(UiEvent::AuthReport {
+                session_id: session_id.get().to_string(),
+                method,
+                detail,
+            })
+        }
         Event::TransferEvent {
             task_id,
             done,
@@ -2084,23 +2122,34 @@ fn map_event(
             error: None,
         }),
         Event::ProfileList { .. } => Some(UiEvent::ProfilesChanged),
-        Event::RdpClipboard { session_id, text } => Some(UiEvent::RdpClipboard {
-            session_id: session_id.get().to_string(),
-            text,
-        }),
+        Event::SettingsChanged => Some(UiEvent::SettingsChanged),
+        Event::RdpClipboard { session_id, text } => {
+            if rt.is_headless_session(session_id) {
+                return None;
+            }
+            Some(UiEvent::RdpClipboard {
+                session_id: session_id.get().to_string(),
+                text,
+            })
+        }
         Event::RdpFilesReceived {
             session_id,
             dir,
             files,
             copied,
             error,
-        } => Some(UiEvent::RdpFiles {
-            session_id: session_id.get().to_string(),
-            dir,
-            files,
-            copied,
-            error,
-        }),
+        } => {
+            if rt.is_headless_session(session_id) {
+                return None;
+            }
+            Some(UiEvent::RdpFiles {
+                session_id: session_id.get().to_string(),
+                dir,
+                files,
+                copied,
+                error,
+            })
+        }
         Event::Error { error, request_id } => {
             if let Some(req) = lock(dir_pending).remove(&request_id) {
                 let mut sess = lock(dir_sessions);
@@ -2433,7 +2482,7 @@ async fn run_file_job(service: &Arc<AppService>, job: &FileJob) -> Result<String
                 let name = local_file_name(local_path)?;
                 let remote = join_service_path(Protocol::Ftp, remote_dir, &name);
                 let out = service
-                    .ftp_upload_resume(sid, local_path, &remote, Some(true))
+                    .ftp_upload_resume(sid, local_path, &remote, Some(false))
                     .await?;
                 Ok(if out.already_complete || out.mode == "complete" {
                     format!(
@@ -2870,6 +2919,120 @@ fn fmt_bytes(bytes: u64) -> String {
     }
 }
 
+/// 安全写入本地导出文件：同目录临时文件（create_new + Unix 0600）→ write_all →
+/// sync_all → rename 覆盖目标；失败时清理临时文件，避免明文/半成品暴露。
+fn write_vault_export_file(path: &std::path::Path, json: &str) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| format!("创建导出目录失败 ({}): {e}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| format!("导出文件路径无效: {}", path.display()))?;
+    let mut temp_path: Option<std::path::PathBuf> = None;
+    let mut last_err: Option<std::io::Error> = None;
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..8 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{file_name}.tmp-{}-{nanos:032x}-{seq}",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(mut file) => {
+                let write_res = file
+                    .write_all(json.as_bytes())
+                    .and_then(|_| file.sync_all());
+                drop(file);
+                if let Err(e) = write_res {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(format!("写入导出文件失败 ({}): {e}", path.display()));
+                }
+                temp_path = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "创建临时导出文件失败 ({}): {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let temp_path = temp_path.ok_or_else(|| {
+        format!(
+            "创建临时导出文件失败 ({}): {}",
+            path.display(),
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "无法生成唯一临时文件名".into())
+        )
+    })?;
+    if let Err(e) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("写入导出文件失败 ({}): {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn safe_remote_dir_base(remote_root: &str, separators: &[char]) -> Result<String, String> {
+    let raw = remote_root
+        .trim_end_matches(separators)
+        .rsplit(separators)
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download");
+    jsh_app_service::safe_local_entry_name(raw)
+        .map(str::to_string)
+        .map_err(|e| format!("远端目录名非法（{raw:?}）：{e}"))
+}
+
+fn safe_remote_download_target(
+    local_dir: &std::path::Path,
+    entry_name: &str,
+) -> Result<std::path::PathBuf, String> {
+    let name = jsh_app_service::safe_local_entry_name(entry_name)
+        .map_err(|e| format!("远端条目名非法（{entry_name:?}）：{e}"))?;
+    let target = local_dir.join(name);
+    if !target.starts_with(local_dir) || target.parent() != Some(local_dir) {
+        return Err(format!("远端条目路径越界，已拒绝：{entry_name:?}"));
+    }
+    Ok(target)
+}
+
+/// 去掉 Windows canonicalize 产生的 `\\?\` verbatim 前缀，避免路径泄漏到 UI / 传输目标。
+fn strip_verbatim_path(path: &std::path::Path) -> std::path::PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return std::path::PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
 /// FTP 目录递归下载：递归列目录并在本机创建目录树，逐个文件下载。
 pub(crate) async fn download_dir_ftp(
     service: std::sync::Arc<AppService>,
@@ -2877,14 +3040,15 @@ pub(crate) async fn download_dir_ftp(
     remote_root: &str,
     local_dir: &str,
 ) -> Result<String, String> {
-    let base_name = remote_root
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("download");
-    let local_root = std::path::Path::new(local_dir).join(base_name);
-    let mut stack = vec![(remote_root.to_string(), local_root.clone())];
+    let base_name = safe_remote_dir_base(remote_root, &['/'])?;
+    std::fs::create_dir_all(local_dir)
+        .map_err(|e| format!("创建本地目录失败 {local_dir}: {e}"))?;
+    let canon_local = strip_verbatim_path(
+        &std::fs::canonicalize(local_dir)
+            .map_err(|e| format!("本地目录不可访问 {local_dir}: {e}"))?,
+    );
+    let local_root = canon_local.join(&base_name);
+    let mut stack = vec![(remote_root.to_string(), local_root)];
     let mut files = 0u64;
     while let Some((remote_dir, local_path)) = stack.pop() {
         std::fs::create_dir_all(&local_path)
@@ -2894,7 +3058,7 @@ pub(crate) async fn download_dir_ftp(
             if entry.name == "." || entry.name == ".." {
                 continue;
             }
-            let target = local_path.join(&entry.name);
+            let target = safe_remote_download_target(&local_path, &entry.name)?;
             if entry.is_dir {
                 stack.push((entry.path, target));
             } else {
@@ -2914,14 +3078,15 @@ pub(crate) async fn download_dir_smb(
     remote_root: &str,
     local_dir: &str,
 ) -> Result<String, String> {
-    let base_name = remote_root
-        .trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("download");
-    let local_root = std::path::Path::new(local_dir).join(base_name);
-    let mut stack = vec![(remote_root.to_string(), local_root.clone())];
+    let base_name = safe_remote_dir_base(remote_root, &['/', '\\'])?;
+    std::fs::create_dir_all(local_dir)
+        .map_err(|e| format!("创建本地目录失败 {local_dir}: {e}"))?;
+    let canon_local = strip_verbatim_path(
+        &std::fs::canonicalize(local_dir)
+            .map_err(|e| format!("本地目录不可访问 {local_dir}: {e}"))?,
+    );
+    let local_root = canon_local.join(&base_name);
+    let mut stack = vec![(remote_root.to_string(), local_root)];
     let mut files = 0u64;
     let mut bytes = 0u64;
     let mut skipped = 0u64;
@@ -2933,7 +3098,7 @@ pub(crate) async fn download_dir_smb(
             if entry.name == "." || entry.name == ".." {
                 continue;
             }
-            let target = local_path.join(&entry.name);
+            let target = safe_remote_download_target(&local_path, &entry.name)?;
             if entry.is_dir {
                 stack.push((entry.path, target));
             } else {
@@ -3266,6 +3431,26 @@ impl AiFormState {
         let has_key = !ai.api_key.trim().is_empty() || !provider_key.trim().is_empty();
         let actions = &ai.access_policy.allowed_actions;
         let has = |a: AiAction| actions.contains(&a);
+        // MCP 工具白名单：去重保序；出现 `*`（全部）时置顶。
+        let mut mcp_names: Vec<String> = Vec::new();
+        let mut has_wildcard = false;
+        for a in actions {
+            if let AiAction::CallTool(name) = a {
+                let t = name.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t == "*" {
+                    has_wildcard = true;
+                } else if !mcp_names.iter().any(|x| x == t) {
+                    mcp_names.push(t.to_string());
+                }
+            }
+        }
+        if has_wildcard {
+            mcp_names.insert(0, "*".to_string());
+        }
+        let mcp_tool_names = mcp_names.join(", ");
         let preset = if ai.prompt_preset.is_empty()
             || matches!(
                 ai.prompt_preset.as_str(),
@@ -3291,8 +3476,10 @@ impl AiFormState {
             allow_read_terminal: has(AiAction::ReadTerminal),
             allow_write_terminal: has(AiAction::WriteTerminal),
             allow_list_sessions: has(AiAction::ListSessions),
+            allow_list_profiles: has(AiAction::ListProfiles),
             allow_file_list: has(AiAction::FileList),
             allow_file_read: has(AiAction::FileRead),
+            mcp_tool_names,
             require_confirm_write: ai.access_policy.require_confirm_for_write,
             auto_tools_enabled: ai.auto_tools.enabled,
             max_rounds: ai.auto_tools.max_rounds.max(1).to_string(),
@@ -3385,33 +3572,50 @@ impl AiFormState {
                 allowed_hosts.push(t.to_string());
             }
         }
-        // Preserve any non-standard actions (e.g. CallTool) already in the base.
-        let mut allowed_actions: Vec<AiAction> = base
-            .access_policy
-            .allowed_actions
-            .iter()
-            .filter(|a| {
-                !matches!(
-                    a,
-                    AiAction::ReadTerminal
-                        | AiAction::WriteTerminal
-                        | AiAction::ListSessions
-                        | AiAction::FileList
-                        | AiAction::FileRead
-                )
-            })
-            .cloned()
+        // 受限动作完全由表单决定（不再从 base 隐式保留隐藏的 CallTool 条目）：
+        // 全部动作复选框未勾选且 MCP 工具名为空 = 不限（空列表 = 全部允许）。
+        let mcp_tokens: Vec<String> = self
+            .mcp_tool_names
+            .split([',', '，', '\n', ';'])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
             .collect();
-        let mut push_action = |cond: bool, action: AiAction| {
-            if cond {
-                allowed_actions.push(action);
+        let mut allowed_actions: Vec<AiAction> = Vec::new();
+        if self.allow_read_terminal
+            || self.allow_write_terminal
+            || self.allow_list_sessions
+            || self.allow_list_profiles
+            || self.allow_file_list
+            || self.allow_file_read
+            || !mcp_tokens.is_empty()
+        {
+            if self.allow_read_terminal {
+                allowed_actions.push(AiAction::ReadTerminal);
             }
-        };
-        push_action(self.allow_read_terminal, AiAction::ReadTerminal);
-        push_action(self.allow_write_terminal, AiAction::WriteTerminal);
-        push_action(self.allow_list_sessions, AiAction::ListSessions);
-        push_action(self.allow_file_list, AiAction::FileList);
-        push_action(self.allow_file_read, AiAction::FileRead);
+            if self.allow_write_terminal {
+                allowed_actions.push(AiAction::WriteTerminal);
+            }
+            if self.allow_list_sessions {
+                allowed_actions.push(AiAction::ListSessions);
+            }
+            if self.allow_list_profiles {
+                allowed_actions.push(AiAction::ListProfiles);
+            }
+            if self.allow_file_list {
+                allowed_actions.push(AiAction::FileList);
+            }
+            if self.allow_file_read {
+                allowed_actions.push(AiAction::FileRead);
+            }
+            let mut seen: Vec<String> = Vec::new();
+            for t in mcp_tokens {
+                if !seen.iter().any(|x| x == &t) {
+                    seen.push(t.clone());
+                    allowed_actions.push(AiAction::CallTool(t));
+                }
+            }
+        }
         out.access_policy = AiAccessPolicy {
             allowed_hosts,
             allowed_actions,
@@ -3449,6 +3653,29 @@ pub fn apply_ai_form_to_app(base: &AppSettings, form: &AiFormState) -> Result<Ap
     let mut out = base.clone();
     out.ai = form.apply_to(&base.ai)?;
     Ok(out)
+}
+
+/// 保险库锁定期间读取到的设置可能不含（或被脱敏的）AI 密钥字段；在用户未显式
+/// 修改/清除 Key 时，保留先前快照中的密钥占位/值，避免把空密钥保存成“清除密钥”。
+pub fn preserve_ai_secret_keys(target: &mut AiSettings, previous: &AiSettings) {
+    if target.api_key.trim().is_empty() && !previous.api_key.trim().is_empty() {
+        target.api_key = previous.api_key.clone();
+    }
+    match (&mut target.provider, &previous.provider) {
+        (
+            Some(AiProviderConfig::OpenAI(c)),
+            Some(AiProviderConfig::OpenAI(p)),
+        ) if c.api_key.trim().is_empty() && !p.api_key.trim().is_empty() => {
+            c.api_key = p.api_key.clone();
+        }
+        (
+            Some(AiProviderConfig::Anthropic(c)),
+            Some(AiProviderConfig::Anthropic(p)),
+        ) if c.api_key.trim().is_empty() && !p.api_key.trim().is_empty() => {
+            c.api_key = p.api_key.clone();
+        }
+        _ => {}
+    }
 }
 
 /// Validate that AI is enabled and the selected provider has the required fields.
@@ -3788,6 +4015,7 @@ impl ExtraFormState {
             mcp_http_allow_local_fs: a.mcp_http.allow_local_fs,
             mcp_allowed_tags: a.mcp_allowed_tags.join(", "),
             mcp_allowed_hosts: a.mcp_allowed_hosts.join(", "),
+            mcp_local_root: a.mcp_local_root.clone(),
         }
     }
 
@@ -3876,6 +4104,8 @@ impl ExtraFormState {
         };
         out.mcp_allowed_tags = parse_list_text(&self.mcp_allowed_tags);
         out.mcp_allowed_hosts = parse_list_text(&self.mcp_allowed_hosts);
+        out.mcp_local_root =
+            jsh_app_service::mcp_caps::validate_mcp_local_root(&self.mcp_local_root, Some(data_dir))?;
         Ok(out)
     }
 }
@@ -4005,5 +4235,119 @@ mod local_copy_tests {
         let bad = src.join("sub").join("nested");
         assert!(copy_dir_recursive(&src, &bad).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vault_export_writes_atomically_with_restrictive_mode() {
+        let root = std::env::temp_dir().join(format!("jsh_vault_export_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let target = root.join("nested").join("vault-export.json");
+        write_vault_export_file(&target, "{\"secret\":true}").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"secret\":true}");
+        // 覆盖已有文件也必须经过临时文件替换并保持 0600。
+        write_vault_export_file(&target, "{\"secret\":false}").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"secret\":false}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_download_target_rejects_traversal_names() {
+        let root = std::env::temp_dir().join(format!("jsh_remote_name_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(safe_remote_download_target(&root, "ok.txt").is_ok());
+        for bad in ["", ".", "..", "../evil", "a/b", "a\\b", "bad\nname"] {
+            assert!(
+                safe_remote_download_target(&root, bad).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+        #[cfg(windows)]
+        assert!(safe_remote_download_target(&root, "NUL").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod ai_policy_form_tests {
+    use super::*;
+
+    #[test]
+    fn ai_form_policy_roundtrip_list_profiles_and_mcp_tools() {
+        let base = AiSettings::default();
+        let mut form = AiFormState::from_ai(&base);
+        assert!(!form.allow_list_profiles);
+        assert!(form.mcp_tool_names.is_empty());
+        assert!(!form.allow_read_terminal && !form.allow_list_sessions);
+
+        form.allow_read_terminal = true;
+        form.allow_list_profiles = true;
+        form.mcp_tool_names = "mcp:search, lookup , mcp:search, *".into();
+        let out = form.apply_to(&base).unwrap();
+        let actions = &out.access_policy.allowed_actions;
+        assert!(actions.contains(&AiAction::ReadTerminal));
+        assert!(actions.contains(&AiAction::ListProfiles));
+        assert!(actions.contains(&AiAction::CallTool("mcp:search".into())));
+        assert!(actions.contains(&AiAction::CallTool("lookup".into())));
+        assert!(actions.contains(&AiAction::CallTool("*".into())));
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| matches!(a, AiAction::CallTool(_)))
+                .count(),
+            3
+        );
+
+        let back = AiFormState::from_ai(&out);
+        assert!(back.allow_list_profiles && back.allow_read_terminal);
+        assert_eq!(back.mcp_tool_names, "*, mcp:search, lookup");
+
+        // All checkboxes unchecked + empty MCP names = unrestricted (empty action list).
+        let mut unrestricted_form = form.clone();
+        unrestricted_form.allow_read_terminal = false;
+        unrestricted_form.allow_list_profiles = false;
+        unrestricted_form.mcp_tool_names = "  ".into();
+        let unrestricted = unrestricted_form.apply_to(&base).unwrap();
+        assert!(unrestricted.access_policy.allowed_actions.is_empty());
+        let back_unrestricted = AiFormState::from_ai(&unrestricted);
+        assert!(!back_unrestricted.allow_read_terminal);
+        assert!(!back_unrestricted.allow_list_profiles);
+        assert!(back_unrestricted.mcp_tool_names.is_empty());
+    }
+
+    #[test]
+    fn locked_secret_key_preservation_keeps_previous_placeholder() {
+        let mut previous = AiSettings::default();
+        previous.api_key = jsh_app_service::LOCKED_SECRET_PLACEHOLDER.to_string();
+        previous.provider = Some(AiProviderConfig::OpenAI(OpenAiConfig {
+            base_url: "https://example.test/v1".into(),
+            api_key: jsh_app_service::LOCKED_SECRET_PLACEHOLDER.to_string(),
+            model: "m".into(),
+        }));
+        let mut target = AiSettings::default();
+        target.provider = previous.provider.clone();
+        preserve_ai_secret_keys(&mut target, &previous);
+        assert_eq!(target.api_key, jsh_app_service::LOCKED_SECRET_PLACEHOLDER);
+        match target.provider {
+            Some(AiProviderConfig::OpenAI(c)) => {
+                assert_eq!(c.api_key, jsh_app_service::LOCKED_SECRET_PLACEHOLDER)
+            }
+            _ => panic!("expected OpenAI provider"),
+        }
+        let mut cleared = AiSettings::default();
+        preserve_ai_secret_keys(&mut cleared, &AiSettings::default());
+        assert!(cleared.api_key.is_empty());
     }
 }

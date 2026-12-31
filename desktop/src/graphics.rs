@@ -1560,7 +1560,14 @@ fn modal_open(st: &Inner) -> bool {
         || st.confirm_open
         || st.file_editor_open
         || st.command_open
+        || st.picker_open
+        || st.shortcuts_help_open
+        || st.server_mod_open
+        || st.update_modal_open
+        || st.vault_mode_is_uninitialized()
         || st.right_panel_input_focused
+        || st.file_panel_input_focused
+        || st.file_path_input_focused
 }
 
 fn active_graphics_info(

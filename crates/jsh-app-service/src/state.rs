@@ -20,6 +20,8 @@ pub struct AppState {
     pub vault: Option<Arc<jsh_store::Vault>>,
     /// 程序数据目录（exe 同级的 `data/`）：本地自动解锁密钥 `vault.key` 等文件的落点。
     pub data_dir: std::path::PathBuf,
+    /// 禁用 `vault.key` 持久化/自动解锁（选项或 `JSH_VAULT_NO_AUTOUNLOCK` 环境变量）。
+    pub no_vault_auto_unlock: bool,
     /// 当前活动会话（AI 上下文等按此路由）。
     pub active_sid: Arc<Mutex<Option<SessionId>>>,
     /// 全局审计日志（传输 / 命令行）。

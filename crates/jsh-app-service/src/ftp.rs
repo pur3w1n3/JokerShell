@@ -85,14 +85,14 @@ pub async fn ftp_session(
 
 /// 建立 FTP 会话并注册到 SessionManager，随后发出 SessionReady / 目录事件。
 pub async fn connect_ftp(state: &AppState, profile: &ConnectionProfile) -> Result<(), String> {
-    connect_ftp_with_headless(state, profile, false).await
+    connect_ftp_with_headless(state, profile, false).await.map(|_| ())
 }
 
 pub async fn connect_ftp_with_headless(
     state: &AppState,
     profile: &ConnectionProfile,
     headless: bool,
-) -> Result<(), String> {
+) -> Result<SessionId, String> {
     if profile.protocol != Protocol::Ftp {
         return Err("该连接不是 FTP 协议".to_string());
     }
@@ -151,15 +151,23 @@ pub async fn connect_ftp_with_headless(
             TabKind::FileManager,
         )
         .map_err(|e| e.to_string())?;
-    manager
-        .drive(sid, SessionEvent::AuthOk)
-        .map_err(|e| e.to_string())?;
-    manager
-        .drive(sid, SessionEvent::Ready)
-        .map_err(|e| e.to_string())?;
-    manager
-        .drive(sid, SessionEvent::Activate)
-        .map_err(|e| e.to_string())?;
+    if headless {
+        // 必须在任何事件发布前标记无头，避免 MCP 会话出现在操作员窗口。
+        state.runtime.mark_headless_session(sid);
+        state.runtime.set_mcp_active_session(Some(sid));
+    }
+    for ev in [
+        SessionEvent::AuthOk,
+        SessionEvent::Ready,
+        SessionEvent::Activate,
+    ] {
+        if let Err(e) = manager.drive(sid, ev) {
+            let _ = manager.close(sid);
+            state.runtime.clear_mcp_active_if_match(sid);
+            state.runtime.clear_headless_session(sid);
+            return Err(e.to_string());
+        }
+    }
     state
         .ftp_sessions
         .insert(sid, Arc::new(Mutex::new(session)));
@@ -171,9 +179,6 @@ pub async fn connect_ftp_with_headless(
         false,
     );
 
-    if headless {
-        state.runtime.mark_headless_session(sid);
-    }
     state.bus.publish(Event::SessionStateChanged {
         session_id: sid,
         state: SessionState::Active,
@@ -197,18 +202,30 @@ pub async fn connect_ftp_with_headless(
                         .map(|e| to_core_file_entry(&cwd, e))
                         .collect(),
                 }),
-                Err(e) => state.bus.publish(Event::Error {
-                    request_id: 0,
-                    error: e,
-                }),
+                Err(e) => {
+                    if headless {
+                        tracing::warn!("MCP 无头 FTP 会话初始列目录失败 sid={sid}: {e}");
+                    } else {
+                        state.bus.publish(Event::Error {
+                            request_id: 0,
+                            error: e,
+                        });
+                    }
+                }
             },
-            Err(e) => state.bus.publish(Event::Error {
-                request_id: 0,
-                error: e,
-            }),
+            Err(e) => {
+                if headless {
+                    tracing::warn!("MCP 无头 FTP 会话初始目录查询失败 sid={sid}: {e}");
+                } else {
+                    state.bus.publish(Event::Error {
+                        request_id: 0,
+                        error: e,
+                    });
+                }
+            }
         }
     }
-    Ok(())
+    Ok(sid)
 }
 
 /// 关闭 FTP 会话（QUIT）并同步会话状态。
@@ -229,10 +246,13 @@ pub async fn close_ftp(state: &AppState, sid: SessionId) -> Result<(), String> {
     let _ = state.runtime.session_manager().close(sid);
     // 与 SMB 对齐：在注销前完成强制退出留痕 + 审计清理（避免丢 files 索引）。
     state.audit.finish_session(sid);
+    state.runtime.clear_active_if_match(sid).await;
+    state.runtime.clear_mcp_active_if_match(sid);
     state.bus.publish(Event::SessionStateChanged {
         session_id: sid,
         state: SessionState::Disconnected,
     });
+    state.runtime.clear_headless_session(sid);
     Ok(())
 }
 
@@ -496,8 +516,9 @@ impl TreeMeter {
     }
 }
 
-/// FTP 单文件上传（旧入口）：复用流式续传实现，不再把整文件读进内存。
-/// 新 UI 使用 [`ftp_upload_resume`] 以获得续传结果提示。
+/// FTP 单文件上传（旧入口）：普通上传默认全量覆盖远端文件（resume=false），
+/// 不再把整文件读进内存。
+/// 新 UI 使用 [`ftp_upload_resume`] 以获得传输结果提示；显式传 `Some(true)` 才会续传。
 pub async fn ftp_upload(
     state: &AppState,
     sid: String,
@@ -505,7 +526,7 @@ pub async fn ftp_upload(
     remote_path: String,
 ) -> Result<(), String> {
     let sid = parse_sid(&sid)?;
-    ftp_upload_resume_impl(&state, sid, local_path, remote_path, true, None)
+    ftp_upload_resume_impl(&state, sid, local_path, remote_path, false, None)
         .await
         .map(|_| ())
 }
@@ -528,7 +549,7 @@ pub async fn ftp_download(
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FtpTreeTransferOptions {
-    /// 是否按远端/本地已有长度续传并跳过已完整文件（默认 true）。
+    /// 是否按远端/本地已有长度续传并跳过已完整文件（默认 false：普通传输全量覆盖）。
     pub resume: bool,
     /// true：把 local 目录名/远端目录名追加到目标父目录下（旧 UI 语义）；
     /// false（默认）：`remote_dir` / `local_dir` 作为精确根目录。
@@ -538,10 +559,15 @@ pub struct FtpTreeTransferOptions {
 impl Default for FtpTreeTransferOptions {
     fn default() -> Self {
         Self {
-            resume: true,
+            resume: false,
             into_parent: false,
         }
     }
+}
+
+/// 续传显式开启：仅 `Some(true)` 才启用，`None` 按普通覆盖传输处理。
+fn resume_enabled(resume: Option<bool>) -> bool {
+    resume.unwrap_or(false)
 }
 
 // ─── FTP 续传 / 目录递归传输（流式，不经 SFTP 传输队列）────────────────
@@ -688,7 +714,8 @@ fn settle_tree_transfer(
     }
 }
 
-/// 流式上传单个本地文件并尽力续传（APPE → REST+STOR → 全量）。
+/// 流式上传单个本地文件；`resume=Some(true)` 显式请求续传（APPE → REST+STOR → 全量），
+/// `None` / `Some(false)` 默认全量覆盖远端文件，不按旧长度跳过。
 pub async fn ftp_upload_resume(
     state: &AppState,
     sid: String,
@@ -702,7 +729,7 @@ pub async fn ftp_upload_resume(
         sid,
         local_path,
         remote_path,
-        resume.unwrap_or(true),
+        resume_enabled(resume),
         None,
     )
     .await
@@ -800,8 +827,9 @@ pub(crate) async fn ftp_upload_resume_impl(
     })
 }
 
-/// 流式下载到本地文件并尽力从已有长度续传；服务器不支持 REST 时回退全量，
-/// `restFallback=true` 由前端提示用户。目录请用 ftp_download_tree。
+/// 流式下载到本地文件：`resume=Some(true)` 显式请求尽力从已有长度续传（服务器不支持
+/// REST 时回退全量，`restFallback=true` 由前端提示用户）；`None` / `Some(false)`
+/// 默认全量覆盖本地文件。目录请用 ftp_download_tree。
 pub async fn ftp_download_resume(
     state: &AppState,
     sid: String,
@@ -815,7 +843,7 @@ pub async fn ftp_download_resume(
         sid,
         remote_path,
         local_path,
-        resume.unwrap_or(true),
+        resume_enabled(resume),
         None,
     )
     .await
@@ -1539,5 +1567,23 @@ mod tests {
         assert_eq!(m.update("/b", 5, 20), (15, 120));
         // 同一路径的进度推进覆盖旧值，不重复累加。
         assert_eq!(m.update("/a", 60, 100), (65, 120));
+    }
+
+    #[test]
+    fn ordinary_transfers_default_to_overwrite_not_resume() {
+        let options = FtpTreeTransferOptions::default();
+        assert!(!options.resume);
+        assert!(!options.into_parent);
+        let from_json: FtpTreeTransferOptions = serde_json::from_str("{}").unwrap();
+        assert!(!from_json.resume);
+        assert!(!from_json.into_parent);
+        let explicit: FtpTreeTransferOptions =
+            serde_json::from_str(r#"{"resume":true,"intoParent":true}"#).unwrap();
+        assert!(explicit.resume);
+        assert!(explicit.into_parent);
+
+        assert!(!resume_enabled(None));
+        assert!(!resume_enabled(Some(false)));
+        assert!(resume_enabled(Some(true)));
     }
 }

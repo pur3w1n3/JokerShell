@@ -12,6 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 #[derive(Default)]
 struct MockState {
     files: HashMap<String, Vec<u8>>,
+    mtimes: HashMap<String, SystemTime>,
     dirs: HashSet<String>,
     symlinks: HashMap<String, String>,
     supports_rest: bool,
@@ -50,7 +51,18 @@ impl MockState {
             self.add_dir(if parent.is_empty() { "/" } else { parent });
         }
         self.files.insert(path.to_string(), data.to_vec());
+        self.mtimes.insert(path.to_string(), SystemTime::now());
     }
+
+    fn touch(&mut self, path: &str) {
+        self.mtimes.insert(path.to_string(), SystemTime::now());
+    }
+}
+
+/// Format `SystemTime` as FTP MDTM `YYYYMMDDHHMMSS` (UTC).
+fn mdtm_timestamp(t: SystemTime) -> String {
+    let dt: chrono::DateTime<chrono::Utc> = t.into();
+    dt.format("%Y%m%d%H%M%S").to_string()
 }
 
 fn normalize(cwd: &str, arg: &str) -> String {
@@ -269,6 +281,22 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>) -> std::io
                     None => reply(&mut w, "550 no size").await,
                 }
             }
+            "MDTM" => {
+                let p = normalize(&cwd, &arg);
+                let mtime = {
+                    let st = state.lock().unwrap();
+                    st.files.get(&p).map(|_| {
+                        st.mtimes
+                            .get(&p)
+                            .copied()
+                            .unwrap_or_else(SystemTime::now)
+                    })
+                };
+                match mtime {
+                    Some(t) => reply(&mut w, &format!("213 {}", mdtm_timestamp(t))).await,
+                    None => reply(&mut w, "550 no such file").await,
+                }
+            }
             "REST" => {
                 let supports = state.lock().unwrap().supports_rest;
                 if supports {
@@ -330,10 +358,11 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>) -> std::io
                             merged.push(0);
                         }
                         merged.extend_from_slice(&incoming);
-                        st.files.insert(p, merged);
+                        st.files.insert(p.clone(), merged);
                     } else {
-                        st.files.insert(p, incoming);
+                        st.files.insert(p.clone(), incoming);
                     }
+                    st.touch(&p);
                 }
                 reply(&mut w, "226 transfer complete").await;
             }
@@ -353,7 +382,8 @@ async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>) -> std::io
                 let incoming = data_recv(pasv.take()).await;
                 {
                     let mut st = state.lock().unwrap();
-                    st.files.entry(p).or_default().extend_from_slice(&incoming);
+                    st.files.entry(p.clone()).or_default().extend_from_slice(&incoming);
+                    st.touch(&p);
                 }
                 reply(&mut w, "226 transfer complete").await;
             }
@@ -739,8 +769,9 @@ async fn ftp_tree_reports_success_skips_failures_and_parent_semantics() {
         .unwrap();
     assert!(report.failed.is_empty(), "{report:?}");
     assert_eq!(report.files, 2);
-    assert_eq!(report.already_complete, 1, "b.txt 已完整: {report:?}");
-    assert_eq!(report.bytes, 5, "只上传 a.txt");
+    // 默认传输为全量覆盖（不再隐式续传/跳过等长文件）。
+    assert_eq!(report.already_complete, 0, "默认全量覆盖: {report:?}");
+    assert_eq!(report.bytes, 11, "a.txt + b.txt 均全量上传");
 
     // 目录下载：含正常文件、子目录、非法远端条目名（跳过）与链接（跳过）。
     {
@@ -776,9 +807,10 @@ async fn ftp_tree_reports_success_skips_failures_and_parent_semantics() {
         .ftp_download_tree(&sid, "/remote", &local_root.to_string_lossy())
         .await
         .unwrap();
+    // 默认目录下载同样全量覆盖，不因本地等长跳过（避免漏同步已修改文件）。
     assert_eq!(report.files, 2, "{report:?}");
-    assert_eq!(report.already_complete, 2, "{report:?}");
-    assert_eq!(report.bytes, 0);
+    assert_eq!(report.already_complete, 0, "{report:?}");
+    assert_eq!(report.bytes, 10);
 
     // 下载到父目录：在 local_parent 下创建远端目录同名子目录。
     let parent = dir.join("parent_target");

@@ -52,3 +52,6 @@ vendor/*/target/
 
 # 本地测试环境记录（含凭证，绝不入库）
 tests/TEST-ENV.local.md
+
+# 文档目录不推送至远程仓库
+docs/

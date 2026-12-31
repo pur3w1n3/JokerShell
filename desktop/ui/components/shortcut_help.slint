@@ -58,7 +58,7 @@ component HelpSection inherits VerticalLayout {
         font-weight: 600;
         color: Theme.txt3;
     }
-    Rectangle {
+    if root.rows.length > 0 : Rectangle {
         height: help-list.height + 2px;
         border-radius: 8px;
         border-width: 1px;

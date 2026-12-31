@@ -5,7 +5,7 @@
 //! 这复刻了 wmiexec.py / wmiexec-pro 的认证链路：SMB2 SESSION_SETUP 内嵌 NTLMSSP，
 //! 密码或 hash 在这里被校验；成功后建立 IPC$ 会话，可进一步走 DCOM/WMI。
 
-use smb2::{ClientConfig, FileDownload, SmbClient, Tree};
+use smb2::{ClientConfig, FileDownload, FileWriter, SmbClient, Tree};
 use std::collections::HashMap;
 use tracing::info;
 
@@ -58,6 +58,42 @@ impl SmbDownload {
             Some(Ok(bytes)) => Some(Ok(bytes)),
             Some(Err(e)) => Some(Err(SmbError::Other(format!("读取文件失败: {e}")))),
         }
+    }
+}
+
+/// 流式上传句柄：调用方按块推送数据，内存占用与文件大小无关。
+pub struct SmbUpload {
+    inner: FileWriter,
+}
+
+impl SmbUpload {
+    /// 推送下一块数据（内部按 SMB 协商的 MaxWriteSize 拆分并流水线发送）。
+    pub async fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        self.inner
+            .write_chunk(data)
+            .await
+            .map_err(|e| SmbError::Other(format!("写入文件失败: {e}")))
+    }
+
+    /// 冲刷并关闭句柄，返回服务器确认写入的总字节数。
+    pub async fn finish(self) -> Result<u64> {
+        self.inner
+            .finish()
+            .await
+            .map_err(|e| SmbError::Other(format!("完成上传失败: {e}")))
+    }
+
+    /// 放弃未发送数据并关闭句柄（不 fsync），用于取消/错误路径。
+    pub async fn abort(self) -> Result<u64> {
+        self.inner
+            .abort()
+            .await
+            .map_err(|e| SmbError::Other(format!("中止上传失败: {e}")))
+    }
+
+    /// 服务器已确认写入的字节数。
+    pub fn bytes_written(&self) -> u64 {
+        self.inner.bytes_written()
     }
 }
 
@@ -260,6 +296,21 @@ impl SmbSession {
             .await
             .map_err(|e| SmbError::Other(format!("打开下载失败: {e}")))?;
         Ok(SmbDownload { inner })
+    }
+
+    /// 打开流式上传：先 CREATE/截断远端文件，随后按块写入，避免整文件入内存。
+    pub async fn open_upload(&mut self, share: &str, path: &str) -> Result<SmbUpload> {
+        self.connect_share(share).await?;
+        let tree = self
+            .trees
+            .get(share)
+            .ok_or_else(|| SmbError::Other("共享未连接".into()))?;
+        let writer = self
+            .client
+            .create_file_writer(tree, path)
+            .await
+            .map_err(|e| SmbError::Other(format!("打开上传失败: {e}")))?;
+        Ok(SmbUpload { inner: writer })
     }
 
     /// 删除文件、空目录或递归删除目录；链接只删链接本身。

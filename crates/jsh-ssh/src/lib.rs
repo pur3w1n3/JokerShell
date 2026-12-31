@@ -143,8 +143,9 @@ pub struct AgentIdentityInfo {
 /// SSH 服务端修改：目标侧登录审计面（pam_lastlog / auditd）的直接修改命令与解析。
 pub mod server_mod;
 pub use server_mod::{
-    audit_exclude_self_command, audit_status_command, disable_lastlog_command, parse_audit_exclude,
-    parse_audit_status, parse_disable_lastlog, parse_restore, restore_command, SshAuditStatus,
+    audit_exclude_self_command, audit_status_command, disable_lastlog_command, login_info_command,
+    parse_audit_exclude, parse_audit_status, parse_disable_lastlog, parse_login_ip, parse_restore,
+    restore_command, SshAuditStatus,
 };
 
 pub const PRIVACY_HARDENING_SCRIPT: &str = "export HISTFILE=/dev/null HISTSIZE=0 HISTFILESIZE=0 SAVEHIST=0 LESSHISTFILE=- MYSQL_HISTFILE=/dev/null PSQL_HISTORY=/dev/null NODE_REPL_HISTORY=/dev/null PYTHON_HISTORY=/dev/null SQLITE_HISTORY=/dev/null; set +o history 2>/dev/null; history -c 2>/dev/null";
@@ -579,7 +580,13 @@ async fn connect_jump(
             format!("SSH 握手超时（{} 秒）", SSH_HANDSHAKE_TIMEOUT.as_secs()),
         )
     })?
-    .map_err(|e| jump_error(index, jump, format!("SSH 握手失败: {e}")))?;
+    .map_err(|e| {
+        jump_error(
+            index,
+            jump,
+            handshake_error_detail(target.options.legacy_algorithms, &e),
+        )
+    })?;
     let cred = jump_credential(jump, index, resolver)?;
     let _auth_report = authenticate(&mut session, &jp, std::slice::from_ref(&cred))
         .await
@@ -1017,7 +1024,13 @@ impl SshSession {
                 true,
             )
         })?
-        .map_err(|e| DomainError::network("ssh", format!("连接失败: {e}"), true))?;
+        .map_err(|e| {
+            DomainError::network(
+                "ssh",
+                handshake_error_detail(profile.options.legacy_algorithms, &e),
+                true,
+            )
+        })?;
 
         let auth_report = authenticate(&mut session, profile, creds).await?;
 
@@ -1127,7 +1140,35 @@ impl SshSession {
     }
 
     /// 在 SSH 会话上执行一条远端命令并等待退出（用于 tar 压缩/解压等辅助操作）。
+    ///
+    /// 默认最多保留 [`DEFAULT_EXEC_OUTPUT_LIMIT`] 字节输出；超过上限不会硬失败，
+    /// 而是截断并在输出末尾附加明确提示（需要精确截断状态请使用
+    /// [`Self::exec_and_wait_with_limit`]）。输出按原始字节收齐后再一次性做
+    /// UTF-8 解码，跨 SSH 数据块拆分的多字节字符不会被错误替换。
     pub async fn exec_and_wait(&self, command: &str) -> Result<(i32, String)> {
+        let out = self
+            .exec_and_wait_with_limit(command, DEFAULT_EXEC_OUTPUT_LIMIT)
+            .await?;
+        let mut text = out.output;
+        if out.truncated {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "[jsh-ssh: 远端输出已截断，仅保留前 {} 字节，实际共 {} 字节]",
+                out.captured_bytes, out.total_bytes
+            ));
+        }
+        Ok((out.exit_code, text))
+    }
+
+    /// 同 [`Self::exec_and_wait`]，但可配置输出捕获上限并返回结构化的截断状态。
+    /// 超过上限后继续排空通道直到退出码/关闭，保证命令能正常结束且不泄露通道。
+    pub async fn exec_and_wait_with_limit(
+        &self,
+        command: &str,
+        max_output_bytes: usize,
+    ) -> Result<ExecOutput> {
         let handle = self.client_handle();
         let mut channel = handle
             .channel_open_session()
@@ -1137,20 +1178,19 @@ impl SshSession {
             .exec(true, command.as_bytes())
             .await
             .map_err(|e| DomainError::protocol("ssh", format!("发起 exec 失败: {e}")))?;
-        let mut output = String::new();
+        let mut raw: Vec<u8> = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut truncated = false;
         // 区分「命令返回 0」与「根本没收到退出码」：连接断开时旧实现默认 0，
         // 调用方会把失败当成功。
         let mut code: Option<i32> = None;
         loop {
-            match channel.wait().await {
-                Some(ChannelMsg::Data { data }) => {
-                    output.push_str(&String::from_utf8_lossy(&data));
-                }
-                Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    output.push_str(&String::from_utf8_lossy(&data));
-                }
+            let chunk = match channel.wait().await {
+                Some(ChannelMsg::Data { data }) => data,
+                Some(ChannelMsg::ExtendedData { data, .. }) => data,
                 Some(ChannelMsg::ExitStatus { exit_status }) => {
                     code = Some(exit_status as i32);
+                    continue;
                 }
                 Some(ChannelMsg::Close) => break,
                 None => {
@@ -1158,18 +1198,36 @@ impl SshSession {
                         "ssh",
                         format!(
                             "exec 通道在返回退出码前关闭（连接可能已断开），已收到 {} 字节输出",
-                            output.len()
+                            total_bytes
                         ),
                         true,
                     ));
                 }
-                _ => {}
+                _ => continue,
+            };
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if !truncated && !chunk.is_empty() {
+                let available = max_output_bytes.saturating_sub(raw.len());
+                if chunk.len() <= available {
+                    raw.extend_from_slice(&chunk);
+                } else {
+                    raw.extend_from_slice(&chunk[..available]);
+                    truncated = true;
+                }
             }
         }
         let code = code.ok_or_else(|| {
             DomainError::network("ssh", "exec 通道关闭但服务器未返回退出码", true)
         })?;
-        Ok((code, output))
+        let captured_bytes = raw.len();
+        let output = decode_exec_output(raw, truncated);
+        Ok(ExecOutput {
+            exit_code: code,
+            output,
+            truncated,
+            total_bytes,
+            captured_bytes,
+        })
     }
 
     /// 返回输出事件流接收端。
@@ -1238,6 +1296,54 @@ impl SshSession {
     }
 }
 
+/// `exec_and_wait` 默认输出捕获上限（64 MiB）：足够容纳 dmesg/编译日志等
+/// 较大输出，同时保留 OOM 防护；超出时截断并明确报告而非直接失败。
+pub const DEFAULT_EXEC_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
+
+/// [`SshSession::exec_and_wait_with_limit`] 的结构化结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub exit_code: i32,
+    /// 捕获到的输出（截断时最多 `captured_bytes` 字节；按 UTF-8 一次性解码）。
+    pub output: String,
+    /// 是否因超过上限而截断。
+    pub truncated: bool,
+    /// 远端实际输出的总字节数（含被丢弃的截断部分）。
+    pub total_bytes: usize,
+    /// 实际捕获的原始字节数。
+    pub captured_bytes: usize,
+}
+
+/// 原始字节收齐后只解码一次；若截断恰好切在多字节 UTF-8 字符中间，
+/// 丢弃末尾不完整的前缀，避免产生伪 `�`。
+fn decode_exec_output(mut bytes: Vec<u8>, truncated: bool) -> String {
+    if truncated && !bytes.is_empty() {
+        if let Err(err) = std::str::from_utf8(&bytes) {
+            if err.error_len().is_none() {
+                let valid = err.valid_up_to();
+                bytes.truncate(valid);
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// 将 SSH 握手/算法协商错误转成可操作提示：老服务器（仅支持 ssh-rsa/SHA-1 等）
+/// 没有共同算法时明确引导用户开启 legacyAlgorithms。
+fn handshake_error_detail(legacy: bool, err: &russh::Error) -> String {
+    match err {
+        russh::Error::NoCommonAlgo { kind, theirs, .. } => {
+            let hint = if legacy {
+                "已启用 legacyAlgorithms（包含 ssh-rsa 等遗留算法），但服务器仍与客户端没有共同算法；请检查服务器允许的算法或中间设备配置"
+            } else {
+                "服务器可能仅支持旧算法（如 ssh-rsa、SHA-1、CBC）；请在连接配置中开启 legacyAlgorithms（兼容旧算法）开关后重试，该选项会追加 ssh-rsa 等遗留算法"
+            };
+            format!("SSH 算法协商失败（{kind:?}，服务器提供: {theirs:?}）: {err}。{hint}")
+        }
+        _ => format!("连接失败: {err}"),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SshEvent {
     Data(Vec<u8>),
@@ -1293,6 +1399,24 @@ fn build_preferred(legacy: bool) -> russh::Preferred {
         mac::HMAC_SHA512,
         mac::HMAC_SHA256,
     ];
+    let mut key_list = vec![
+        Algorithm::Ed25519,
+        Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256,
+        },
+        Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP384,
+        },
+        Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP521,
+        },
+        Algorithm::Rsa {
+            hash: Some(HashAlg::Sha512),
+        },
+        Algorithm::Rsa {
+            hash: Some(HashAlg::Sha256),
+        },
+    ];
     if legacy {
         kex_list.extend([kex::DH_G14_SHA1, kex::DH_GEX_SHA1, kex::DH_G1_SHA1]);
         cipher_list.extend([
@@ -1302,29 +1426,12 @@ fn build_preferred(legacy: bool) -> russh::Preferred {
             cipher::TRIPLE_DES_CBC,
         ]);
         mac_list.extend([mac::HMAC_SHA1_ETM, mac::HMAC_SHA1]);
+        // ssh-rsa（SHA-1 签名）已不安全：仅 legacy 模式才宣告。
+        key_list.push(Algorithm::Rsa { hash: None });
     }
     russh::Preferred {
         kex: Cow::Owned(kex_list),
-        key: Cow::Owned(vec![
-            Algorithm::Ed25519,
-            Algorithm::Ecdsa {
-                curve: EcdsaCurve::NistP256,
-            },
-            Algorithm::Ecdsa {
-                curve: EcdsaCurve::NistP384,
-            },
-            Algorithm::Ecdsa {
-                curve: EcdsaCurve::NistP521,
-            },
-            Algorithm::Rsa {
-                hash: Some(HashAlg::Sha512),
-            },
-            Algorithm::Rsa {
-                hash: Some(HashAlg::Sha256),
-            },
-            // ssh-rsa（SHA-1 签名）：仅 legacy 服务器需要。
-            Algorithm::Rsa { hash: None },
-        ]),
+        key: Cow::Owned(key_list),
         host_key_certificates: Cow::Borrowed(&[]),
         cipher: Cow::Owned(cipher_list),
         mac: Cow::Owned(mac_list),
@@ -1930,6 +2037,26 @@ mod tests {
             .unwrap();
         let result = rt.block_on(SshSession::connect(&p, &cred, 80, 24));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn sha1_rsa_only_in_legacy_preferred() {
+        let modern = build_preferred(false);
+        assert!(
+            !modern
+                .key
+                .iter()
+                .any(|k| matches!(k, Algorithm::Rsa { hash: None })),
+            "默认算法列表不得宣告 ssh-rsa (SHA-1)"
+        );
+        let legacy = build_preferred(true);
+        assert!(
+            legacy
+                .key
+                .iter()
+                .any(|k| matches!(k, Algorithm::Rsa { hash: None })),
+            "legacy 模式才允许兜底 ssh-rsa (SHA-1)"
+        );
     }
 
     #[test]
@@ -2770,5 +2897,192 @@ koTyzVGduZR0l9ZnPMjEAAAABHRlc3QB
         target_srv.abort();
         jump2_srv.abort();
         jump1_srv.abort();
+    }
+
+    #[test]
+    fn decode_exec_output_keeps_split_multibyte_and_trims_truncated_tail() {
+        let bytes = "你好!".as_bytes().to_vec();
+        assert_eq!(decode_exec_output(bytes.clone(), false), "你好!");
+        // 截断发生在「你」的 3 字节序列中间：丢弃不完整尾部而不是生成伪替换符。
+        assert_eq!(decode_exec_output(bytes[..2].to_vec(), true), "");
+        assert_eq!(decode_exec_output(bytes[..4].to_vec(), true), "你");
+        // 非截断场景的真实非法字节仍按 lossy 替换，不丢后续内容。
+        assert_eq!(decode_exec_output(vec![0xff, b'a'], false), "\u{fffd}a");
+    }
+
+    #[test]
+    fn handshake_no_common_algo_mentions_legacy_toggle_and_ssh_rsa() {
+        let err = russh::Error::NoCommonAlgo {
+            kind: russh::AlgorithmKind::Key,
+            ours: vec!["ssh-ed25519".into()],
+            theirs: vec!["ssh-rsa".into()],
+        };
+        let modern = handshake_error_detail(false, &err);
+        assert!(modern.contains("legacyAlgorithms"), "{modern}");
+        assert!(modern.contains("ssh-rsa"), "{modern}");
+        let legacy = handshake_error_detail(true, &err);
+        assert!(legacy.contains("legacyAlgorithms"), "{legacy}");
+        assert!(legacy.contains("ssh-rsa"), "{legacy}");
+    }
+
+    #[derive(Clone)]
+    struct ExecTestSrv {
+        /// 0 = 分片 UTF-8，1 = 大量输出
+        mode: u8,
+    }
+    impl SrvServer for ExecTestSrv {
+        type Handler = Self;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+            self.clone()
+        }
+    }
+    impl SrvHandler for ExecTestSrv {
+        type Error = russh::Error;
+        async fn auth_password(
+            &mut self,
+            user: &str,
+            password: &str,
+        ) -> std::result::Result<SrvAuth, Self::Error> {
+            if user == "test" && password == "secret" {
+                Ok(SrvAuth::Accept)
+            } else {
+                Ok(SrvAuth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                })
+            }
+        }
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<russh::server::Msg>,
+            reply: SrvChannelOpenHandle,
+            _session: &mut SrvSession,
+        ) -> std::result::Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+        async fn pty_request(
+            &mut self,
+            channel: ChannelId,
+            _term: &str,
+            _col: u32,
+            _row: u32,
+            _px_w: u32,
+            _px_h: u32,
+            _modes: &[(russh::Pty, u32)],
+            session: &mut SrvSession,
+        ) -> std::result::Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            Ok(())
+        }
+        async fn shell_request(
+            &mut self,
+            channel: ChannelId,
+            session: &mut SrvSession,
+        ) -> std::result::Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            Ok(())
+        }
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            _data: &[u8],
+            session: &mut SrvSession,
+        ) -> std::result::Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            if self.mode == 0 {
+                // "你!" 的 UTF-8 字节故意拆成两个 SSH Data 包。
+                session.data(channel, bytes::Bytes::from_static(&[0xE4, 0xBD]))?;
+                session.data(channel, bytes::Bytes::from_static(&[0xA0, b'!']))?;
+                session.exit_status_request(channel, 7)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            } else {
+                let chunk = vec![b'A'; 512];
+                for _ in 0..4 {
+                    session.data(channel, bytes::Bytes::from(chunk.clone()))?;
+                }
+                session.exit_status_request(channel, 3)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            }
+            Ok(())
+        }
+    }
+
+    async fn start_exec_test_server(mode: u8) -> (u16, tokio::task::JoinHandle<()>) {
+        let cfg = Arc::new(russh::server::Config {
+            keys: vec![PrivateKey::from_openssh(TEST_HOST_KEY).unwrap()],
+            auth_rejection_time: std::time::Duration::ZERO,
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let mut server = ExecTestSrv { mode };
+            let _ = server.run_on_socket(cfg, &listener).await;
+        });
+        (port, handle)
+    }
+
+    async fn connect_exec_test(port: u16) -> SshSession {
+        let profile = ConnectionProfile::new("exec-test", Protocol::Ssh, "127.0.0.1", port);
+        let cred = Credential {
+            username: "test".into(),
+            secret: Secret::Password("secret".into()),
+        };
+        SshSession::connect(&profile, &cred, 80, 24)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn exec_and_wait_preserves_utf8_split_across_data_chunks() {
+        let (port, server) = start_exec_test_server(0).await;
+        let session = connect_exec_test(port).await;
+        let (code, out) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            session.exec_and_wait("echo utf8"),
+        )
+        .await
+        .expect("exec 超时")
+        .unwrap();
+        assert_eq!(code, 7);
+        assert_eq!(out, "你!", "跨数据块拆分的 UTF-8 不能被破坏: {out:?}");
+        let _ = session.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn exec_and_wait_truncates_instead_of_erroring() {
+        let (port, server) = start_exec_test_server(1).await;
+        let session = connect_exec_test(port).await;
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            session.exec_and_wait_with_limit("large output", 100),
+        )
+        .await
+        .expect("exec 超时")
+        .unwrap();
+        assert_eq!(out.exit_code, 3);
+        assert!(out.truncated);
+        assert_eq!(out.total_bytes, 2048);
+        assert_eq!(out.captured_bytes, 100);
+        assert_eq!(out.output.len(), 100);
+        assert!(out.output.bytes().all(|b| b == b'A'));
+
+        // 旧接口也应成功返回并带明确截断标记，而不是硬错误。
+        let (code, text) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            session.exec_and_wait("large output via legacy api"),
+        )
+        .await
+        .expect("exec 超时")
+        .unwrap();
+        assert_eq!(code, 3);
+        // 2048 小于默认 64MiB 上限，因此完整返回且无截断标记。
+        assert_eq!(text.len(), 2048);
+        let _ = session.close().await;
+        server.abort();
     }
 }

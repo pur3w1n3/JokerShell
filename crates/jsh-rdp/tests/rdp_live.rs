@@ -5,14 +5,21 @@
 //!   RDP_PASS                 密码（密码登录用）
 //!   RDP_HASH                 NT hash（hash 登录用，32 位十六进制）
 //! 可选：
-//!   RDP_PORT / RDP_DOMAIN / RDP_TLS_MIN（1.0/1.1/1.2；老 Win7 需 1.0）
+//!   RDP_PORT / RDP_DOMAIN
+//!   RDP_TLS_MIN（1.0/1.1/1.2/1.3；默认 1.2，老 Win7 必须显式设 1.0）
+//!   RDP_STRICT_TLS=1（严格校验证书；默认真机测试显式启用接受自签名证书选项）
+//!   RDP_ALLOW_STANDARD_SECURITY=1（允许降级 Standard RDP Security）
+//!   RDP_ALLOW_REMOTE_CLIPBOARD_FILES=1（允许远端文件剪贴板自动落盘）
 //!
 //! 缺少必填变量时测试会打印 SKIP 并直接返回（视为通过），不会去连默认地址。
+//! 自签/老系统连接现在通过 per-connection `RdpConnectOptions` 显式配置，
+//! 不再依赖进程级环境变量（见 [`live_options`]）。
 
 use std::time::Duration;
 
 use jsh_core::InputEvent;
-use jsh_rdp::client::{run_client, RdpClientParams, RdpEvent, RdpInput, RdpSecret};
+use jsh_rdp::client::{run_client_with_options, RdpClientParams, RdpEvent, RdpInput, RdpSecret};
+use jsh_rdp::{RdpConnectOptions, RdpTlsCertPolicy, RdpTlsMinVersion};
 use tokio::sync::mpsc;
 
 /// 读取必填环境变量；缺失或空白返回 None，测试据此跳过。
@@ -36,6 +43,33 @@ fn env_optional(key: &str) -> Option<String> {
 /// 主机、账号、密码、hash 绝不允许走这个函数。
 fn env_or(key: &str, default: &str) -> String {
     env_optional(key).unwrap_or_else(|| default.to_string())
+}
+
+fn env_flag(key: &str) -> bool {
+    std::env::var(key)
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false)
+}
+
+/// 真机测试的连接选项（显式 per-connection options，不依赖隐藏环境变量）：
+/// - 测试机多为自签名证书，默认启用 AcceptInvalid；`RDP_STRICT_TLS=1` 可恢复严格校验；
+/// - `RDP_TLS_MIN` 控制最低 TLS 版本（Win7 需显式 1.0）；
+/// - `RDP_ALLOW_STANDARD_SECURITY=1` / `RDP_ALLOW_REMOTE_CLIPBOARD_FILES=1` 映射到对应选项。
+fn live_options() -> RdpConnectOptions {
+    let mut options = RdpConnectOptions::default();
+    if !env_flag("RDP_STRICT_TLS") {
+        options.tls_cert_policy = RdpTlsCertPolicy::AcceptInvalid;
+    }
+    if let Some(min) = env_optional("RDP_TLS_MIN").and_then(|v| RdpTlsMinVersion::parse(&v)) {
+        options.min_tls_version = min;
+    }
+    if env_flag("RDP_ALLOW_STANDARD_SECURITY") {
+        options.allow_standard_security_fallback = true;
+    }
+    if env_flag("RDP_ALLOW_REMOTE_CLIPBOARD_FILES") {
+        options.clipboard.allow_remote_files = true;
+    }
+    options
 }
 
 /// 一次真机连接的目标信息（从环境变量读取，不提供任何默认值）。
@@ -122,7 +156,8 @@ async fn try_login(target: &RdpTarget, secret: RdpSecret, label: &str) -> Result
         "[{label}] 连接 {}:{} user={} ...",
         target.host, target.port, target.user
     );
-    let client = tokio::spawn(async move { run_client(params).await });
+    let client =
+        tokio::spawn(async move { run_client_with_options(params, live_options()).await });
 
     // 累积所有帧到完整 framebuffer：RDP 后续帧多为局部矩形，单帧不是全屏。
     let mut canvas = vec![0u8; 1024 * 768 * 4];
@@ -326,7 +361,8 @@ async fn rdp_live_mouse_click() {
         input_rx,
         event_tx,
     };
-    let client = tokio::spawn(async move { run_client(params).await });
+    let client =
+        tokio::spawn(async move { run_client_with_options(params, live_options()).await });
 
     let mut canvas = vec![0u8; w as usize * h as usize * 4];
     let blit = |rect: (u16, u16, u16, u16), stride: u16, rgba: &[u8], canvas: &mut Vec<u8>| {
@@ -697,7 +733,8 @@ async fn open_shared_desktop(
         input_rx,
         event_tx,
     };
-    let client = tokio::spawn(async move { run_client(params).await });
+    let client =
+        tokio::spawn(async move { run_client_with_options(params, live_options()).await });
     (
         client,
         input_tx,
@@ -956,7 +993,8 @@ async fn rdp_live_input_latency() {
         input_rx,
         event_tx,
     };
-    let client = tokio::spawn(async move { run_client(params).await });
+    let client =
+        tokio::spawn(async move { run_client_with_options(params, live_options()).await });
 
     // 等首帧（确认进入图形界面），再让桌面静止 3 秒。
     let got = tokio::time::timeout(Duration::from_secs(40), async {

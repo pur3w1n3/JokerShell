@@ -28,11 +28,13 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -76,6 +78,7 @@ DEB_DEPENDS = (
 )
 DEFAULT_MACOS_BUNDLE_ID = "com.jokershell.native.test"
 NOTARY_ENV = ("MACOS_NOTARY_APPLE_ID", "MACOS_NOTARY_TEAM_ID", "MACOS_NOTARY_PASSWORD")
+NOTARY_PROFILE_ENV = "MACOS_NOTARY_KEYCHAIN_PROFILE"
 
 # Data-directory wrappers (no write inside /usr or the signed .app bundle).
 LINUX_REAL_BINARY = "/usr/lib/jokershell-native/jokershell-native"
@@ -245,33 +248,53 @@ def collect_signing_config(no_sign: bool, platform_name: str) -> Dict[str, Any]:
     identity = os.environ.get("MACOS_SIGN_IDENTITY", "").strip()
     notary = {key: os.environ.get(key, "").strip() for key in NOTARY_ENV}
     present = [key for key in NOTARY_ENV if notary[key]]
+    profile = os.environ.get(NOTARY_PROFILE_ENV, "").strip()
     if not identity:
-        if present:
+        if present or profile:
+            extra = present + ([NOTARY_PROFILE_ENV] if profile else [])
             raise NativeError(
                 "macOS notarization secrets are set without MACOS_SIGN_IDENTITY: "
-                + ", ".join(present)
+                + ", ".join(extra)
             )
         cfg["note"] = (
             "MACOS_SIGN_IDENTITY not set; unsigned test-channel artifact "
             "(not for production or Gatekeeper-trusted distribution)"
         )
         return cfg
-    if present and len(present) != len(NOTARY_ENV):
-        missing = [key for key in NOTARY_ENV if not notary[key]]
-        raise NativeError(
-            "incomplete macOS notarization secrets; set all of "
-            + ", ".join(NOTARY_ENV)
-            + " or none; missing: "
-            + ", ".join(missing)
-        )
+    if profile:
+        notarize = True
+        notary_payload: Dict[str, Any] = {"keychain_profile": profile}
+    else:
+        if present and len(present) != len(NOTARY_ENV):
+            missing = [key for key in NOTARY_ENV if not notary[key]]
+            raise NativeError(
+                "incomplete macOS notarization secrets; set all of "
+                + ", ".join(NOTARY_ENV)
+                + " or none; missing: "
+                + ", ".join(missing)
+            )
+        notarize = bool(present)
+        notary_payload = notary
     cfg.update(
         sign_identity=identity,
-        notarize=bool(present),
-        notary=notary,
+        notarize=notarize,
+        notary=notary_payload,
         requested=True,
-        note="signed" + (" and notarized" if present else " (notarization secrets absent)"),
+        note="signed" + (" and notarized" if notarize else " (notarization secrets absent)"),
     )
     return cfg
+
+
+def signing_for_build_info(signing: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy signing config for build-info.json without leaking notary passwords."""
+    redacted: Dict[str, Any] = dict(signing)
+    notary = signing.get("notary")
+    if isinstance(notary, dict):
+        redacted["notary"] = {
+            key: ("<redacted>" if key == "MACOS_NOTARY_PASSWORD" else value)
+            for key, value in notary.items()
+        }
+    return redacted
 
 
 def find_optional_icon(arg_value: Optional[str], suffix: str) -> Optional[Path]:
@@ -356,6 +379,58 @@ def nsis_str(value: str) -> str:
     return '"' + str(value).replace("$", "$$").replace('"', '$\\"') + '"'
 
 
+WAIT_PID_ENV = "JOKERSHELL_WAIT_PID"
+STOP_IMAGE_ENV = "JOKERSHELL_STOP_IMAGE"
+STOP_DIR_ENV = "JOKERSHELL_STOP_DIR"
+NSIS_WAIT_PID_TICKS = 180  # 45s: wait for the updater's own PID to exit after user confirms quit.
+NSIS_WAIT_POLITE_TICKS = 24  # 6s: let an already-exiting app finish before taskkill.
+NSIS_WAIT_CLOSE_TICKS = 12  # 3s: wait after graceful taskkill before forced fallback.
+
+
+def nsis_scoped_stop_script() -> str:
+    """PowerShell helper that stops only processes whose executable lives in $INSTDIR.
+
+    Legacy 0.0.4 used a generic image name `app.exe`; matching by full directory
+    prevents killing unrelated third-party processes with the same name.
+    """
+    return "\n".join(
+        [
+            "$ErrorActionPreference = 'SilentlyContinue'",
+            "$dir = $env:JOKERSHELL_STOP_DIR",
+            "$name = $env:JOKERSHELL_STOP_IMAGE",
+            "if (-not $dir -or -not $name) { exit 0 }",
+            "$dir = $dir.TrimEnd('\\')",
+            "function Get-JshTargets {",
+            "  Get-Process | Where-Object {",
+            "    ($_.ProcessName + '.exe') -ieq $name -and $_.Path -and",
+            "    ([IO.Path]::GetDirectoryName($_.Path).TrimEnd('\\') -ieq $dir)",
+            "  }",
+            "}",
+            "$targets = @(Get-JshTargets)",
+            "foreach ($p in $targets) { try { [void]$p.CloseMainWindow() } catch {} }",
+            "if ($targets.Count -gt 0) { Start-Sleep -Milliseconds 1500 }",
+            "$targets = @(Get-JshTargets)",
+            "foreach ($p in $targets) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {} }",
+            "exit 0",
+        ]
+    )
+
+
+def nsis_scoped_stop_encoded_command() -> str:
+    return base64.b64encode(nsis_scoped_stop_script().encode("utf-16-le")).decode("ascii")
+
+
+SCOPED_STOP_MACRO = f"""
+!macro ScopedStopProcessBody
+  System::Call 'Kernel32::SetEnvironmentVariableW(t "{STOP_DIR_ENV}", t "$INSTDIR")'
+  System::Call 'Kernel32::SetEnvironmentVariableW(t "{STOP_IMAGE_ENV}", t "$StopImage")'
+  nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {nsis_scoped_stop_encoded_command()}'
+  Pop $0
+  Pop $1
+!macroend
+"""
+
+
 def nsis_script(
     version: str,
     out_path: Path,
@@ -377,12 +452,60 @@ SetCompressor /SOLID lzma
 Var IsUpdateMode
 Var IsPassiveMode
 Var ShouldRelaunch
+Var WaitPid
+Var LoopCount
+Var StopImage
+Var WaitTicks
 
 Name "JokerShell"
 OutFile {nsis_str(str(out_path))}
 InstallDir "$LOCALAPPDATA\\Programs\\JokerShell"
 InstallDirRegKey HKCU {nsis_str(app_key)} "InstallDir"
 RequestExecutionLevel user
+
+{SCOPED_STOP_MACRO}
+Function StopScopedProcess
+  !insertmacro ScopedStopProcessBody
+FunctionEnd
+
+Function un.StopScopedProcess
+  !insertmacro ScopedStopProcessBody
+FunctionEnd
+
+; 等待更新器传入的旧应用 PID 自然退出（最多 45 秒）。超时说明用户取消了退出或
+; 退出流程卡住：直接中止安装，绝不强制结束进程或覆盖安装。
+Function WaitForPidExit
+  StrCpy $LoopCount 0
+  wait_pid_loop:
+    nsExec::ExecToStack 'cmd /c tasklist /FI "PID eq $WaitPid" /FI "IMAGENAME eq JokerShell.exe" /NH /FO CSV | findstr /I /C:"JokerShell.exe" >nul'
+    Pop $0
+    Pop $1
+    StrCmp $0 "0" 0 wait_pid_done
+    IntOp $LoopCount $LoopCount + 1
+    IntCmp $LoopCount {NSIS_WAIT_PID_TICKS} wait_pid_timeout wait_pid_sleep wait_pid_timeout
+  wait_pid_sleep:
+    Sleep 250
+    Goto wait_pid_loop
+  wait_pid_timeout:
+    StrCpy $WaitPid "TIMEOUT"
+  wait_pid_done:
+FunctionEnd
+
+; 按镜像名等待进程自然退出，最多 $WaitTicks * 250ms。
+Function WaitForImageExit
+  StrCpy $LoopCount 0
+  wait_image_loop:
+    nsExec::ExecToStack 'cmd /c tasklist /FI "IMAGENAME eq $StopImage" /NH /FO CSV | findstr /I /C:"$StopImage" >nul'
+    Pop $0
+    Pop $1
+    StrCmp $0 "0" 0 wait_image_done
+    IntOp $LoopCount $LoopCount + 1
+    IntCmp $LoopCount $WaitTicks wait_image_done wait_image_sleep wait_image_done
+  wait_image_sleep:
+    Sleep 250
+    Goto wait_image_loop
+  wait_image_done:
+FunctionEnd
 
 Function .onInit
   SetShellVarContext current
@@ -402,6 +525,18 @@ Function .onInit
   ${{GetOptions}} $0 "/R" $1
   IfErrors +2 0
     StrCpy $ShouldRelaunch "1"
+  StrCpy $WaitPid ""
+  ReadEnvStr $WaitPid "{WAIT_PID_ENV}"
+  StrCmp $WaitPid "" init_wait_done 0
+  IntOp $0 $WaitPid + 0
+  StrCmp $0 $WaitPid init_wait_pid_valid 0
+    StrCpy $WaitPid ""
+    Goto init_wait_done
+  init_wait_pid_valid:
+    Call WaitForPidExit
+    StrCmp $WaitPid "TIMEOUT" 0 init_wait_done
+      Abort
+  init_wait_done:
 FunctionEnd
 
 Function SkipIfUpdateOrPassive
@@ -430,22 +565,24 @@ Section "JokerShell" SecMain
   SetShellVarContext current
   ; 原地覆盖安装：绝不先卸载旧版，完整保留用户数据目录。
   SetOverwrite on
-  ; 等待正在运行的旧进程优雅退出，若仍占锁则结束旧进程以便原地覆盖（兼容旧版 0.0.4 的 app.exe）。
-  Sleep 400
+  ; 先等待旧 JokerShell.exe 自然退出（最多 6 秒），避免打断正在保存/确认退出的应用；
+  ; 若仍占用文件，先礼貌请求关闭并再等 3 秒，最后才强制结束。
+  StrCpy $StopImage "JokerShell.exe"
+  StrCpy $WaitTicks {NSIS_WAIT_POLITE_TICKS}
+  Call WaitForImageExit
   nsExec::ExecToStack 'taskkill /IM JokerShell.exe /T'
   Pop $0
   Pop $1
-  nsExec::ExecToStack 'taskkill /IM app.exe /T'
-  Pop $0
-  Pop $1
-  Sleep 300
+  StrCpy $WaitTicks {NSIS_WAIT_CLOSE_TICKS}
+  Call WaitForImageExit
   nsExec::ExecToStack 'taskkill /F /IM JokerShell.exe /T'
   Pop $0
   Pop $1
-  nsExec::ExecToStack 'taskkill /F /IM app.exe /T'
-  Pop $0
-  Pop $1
   Sleep 200
+  ; 旧版 0.0.4 的 app.exe：仅结束安装目录内的旧进程（按可执行文件目录精确匹配），
+  ; 绝不按通用镜像名 app.exe 全机 taskkill，避免误杀其它软件进程。
+  StrCpy $StopImage "app.exe"
+  Call StopScopedProcess
 
   SetOutPath "$INSTDIR"
   ; 清理旧版 0.0.4 安装目录残留的 app.exe，统一保留 JokerShell.exe。
@@ -476,6 +613,12 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
+  ; 卸载前仅结束安装目录内正在运行的本产品进程（含旧版 app.exe），
+  ; 避免文件占用或误杀其它目录/第三方的同名进程。
+  StrCpy $StopImage "JokerShell.exe"
+  Call un.StopScopedProcess
+  StrCpy $StopImage "app.exe"
+  Call un.StopScopedProcess
 {delete_lines}
   Delete "$INSTDIR\\Uninstall.exe"
   RMDir "$INSTDIR"
@@ -653,19 +796,30 @@ def build_dmg(
         if not xcrun:
             raise NativeError("xcrun not found: notarization requires Xcode command line tools")
         notary = signing["notary"]
-        submit_cmd = [
-            xcrun,
-            "notarytool",
-            "submit",
-            str(out_path),
-            "--apple-id",
-            notary["MACOS_NOTARY_APPLE_ID"],
-            "--team-id",
-            notary["MACOS_NOTARY_TEAM_ID"],
-            "--password",
-            notary["MACOS_NOTARY_PASSWORD"],
-            "--wait",
-        ]
+        if notary.get("keychain_profile"):
+            submit_cmd = [
+                xcrun,
+                "notarytool",
+                "submit",
+                str(out_path),
+                "--keychain-profile",
+                notary["keychain_profile"],
+                "--wait",
+            ]
+        else:
+            submit_cmd = [
+                xcrun,
+                "notarytool",
+                "submit",
+                str(out_path),
+                "--apple-id",
+                notary["MACOS_NOTARY_APPLE_ID"],
+                "--team-id",
+                notary["MACOS_NOTARY_TEAM_ID"],
+                "--password",
+                notary["MACOS_NOTARY_PASSWORD"],
+                "--wait",
+            ]
         cp = subprocess.run(submit_cmd, cwd=str(REPO_ROOT), text=True, capture_output=True)
         if cp.returncode != 0:
             combined = ((cp.stdout or "") + "\n" + (cp.stderr or "")).strip()
@@ -927,7 +1081,7 @@ def cmd_package(args: argparse.Namespace) -> int:
             "installer": installer_info,
             "portable_binary_name": portable_binary_name(spec),
             "data_dir_policy": data_dir_policy(spec),
-            "macos_signing": signing,
+            "macos_signing": signing_for_build_info(signing),
             "docs_included": {
                 "license": "LICENSE",
                 "readme": "README.md",
@@ -1025,6 +1179,26 @@ def verify_checksum_file(path: Path) -> Tuple[List[Tuple[str, str]], List[str]]:
     return entries, errors
 
 
+def _archive_name_unsafe(name: str) -> bool:
+    """Reject absolute, drive-prefixed, traversal, and control/NUL archive paths."""
+    if not name or "\x00" in name:
+        return True
+    normalized = name.replace("\\", "/")
+    if normalized.startswith("/"):
+        return True
+    if len(name) >= 2 and name[1] == ":":
+        return True
+    parts = normalized.split("/")
+    if ".." in parts:
+        return True
+    return False
+
+
+def _zip_entry_is_symlink(info: zipfile.ZipInfo) -> bool:
+    mode = (info.external_attr >> 16) & 0xFFFF
+    return stat.S_ISLNK(mode)
+
+
 def _inspect_portable(spec: Any, archive_path: Path, binary_name: str) -> Tuple[List[str], List[str]]:
     errors: List[str] = []
     members: List[str] = []
@@ -1032,19 +1206,33 @@ def _inspect_portable(spec: Any, archive_path: Path, binary_name: str) -> Tuple[
     if spec.platform == "windows":
         try:
             with zipfile.ZipFile(archive_path) as archive:
-                members = [info.filename for info in archive.infolist() if not info.is_dir()]
+                for info in archive.infolist():
+                    if _archive_name_unsafe(info.filename):
+                        errors.append(f"portable archive contains unsafe path: {info.filename}")
+                    if _zip_entry_is_symlink(info):
+                        errors.append(f"portable archive contains symlink entry: {info.filename}")
+                        continue
+                    if not info.is_dir():
+                        members.append(info.filename)
         except (OSError, zipfile.BadZipFile) as exc:
             return [], [f"portable zip unreadable ({archive_path.name}): {exc}"]
     else:
         try:
             with tarfile.open(archive_path, "r:gz") as archive:
-                members = [member.name for member in archive.getmembers() if member.isfile()]
+                for member in archive.getmembers():
+                    if _archive_name_unsafe(member.name):
+                        errors.append(f"portable archive contains unsafe path: {member.name}")
+                    if member.issym() or member.islnk():
+                        errors.append(f"portable archive contains link entry: {member.name}")
+                        continue
+                    if member.isfile():
+                        members.append(member.name)
+                    elif not member.isdir():
+                        errors.append(
+                            f"portable archive contains unsupported entry type: {member.name}"
+                        )
         except (OSError, tarfile.TarError) as exc:
             return [], [f"portable tar.gz unreadable ({archive_path.name}): {exc}"]
-    for name in members:
-        parts = name.replace("\\", "/").split("/")
-        if name.startswith("/") or ".." in parts:
-            errors.append(f"portable archive contains unsafe path: {name}")
     missing = sorted(required - set(members))
     if missing:
         errors.append(f"portable archive missing required entries: {', '.join(missing)}")

@@ -1,11 +1,13 @@
 //! FTP/FTPS 会话：控制连接 + 被动数据连接。
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jsh_core::{DomainError, Result};
 use rustls_pki_types::ServerName;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader,
+};
 use tokio::net::TcpStream;
 
 use crate::config::FtpConfig;
@@ -185,6 +187,103 @@ fn validate_command(cmd: &str) -> Result<()> {
 const MAX_RESPONSE_LINES: usize = 1000;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
+/// 比较本地与远端 mtime 时允许的误差：FTP MDTM 通常只有秒级精度，
+/// 本地文件系统带亚秒精度，1 秒窗口覆盖秒级截断。
+const MTIME_TOLERANCE: Duration = Duration::from_secs(1);
+
+/// 解析 `MDTM` 回复中的 `YYYYMMDDHHMMSS[.sss]`（UTC）为 `SystemTime`。
+fn parse_mdtm_time(text: &str) -> Option<SystemTime> {
+    let token = text.split_whitespace().next()?;
+    let digits: Vec<u8> = token
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .collect();
+    if digits.len() < 14 {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<i64> {
+        std::str::from_utf8(&digits[range]).ok()?.parse().ok()
+    };
+    let year = num(0..4)?;
+    let month = num(4..6)?;
+    let day = num(6..8)?;
+    let hour = num(8..10)?;
+    let minute = num(10..12)?;
+    let second = num(12..14)?;
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    // Howard Hinnant 的 civil-from-days 逆运算：公历日期 → UNIX 天数。
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days
+        .checked_mul(86400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?;
+    if secs < 0 {
+        return None;
+    }
+    Some(UNIX_EPOCH + Duration::from_secs(secs as u64))
+}
+
+/// `actual` 是否不早于 `reference`（允许最多 [`MTIME_TOLERANCE`] 的秒级截断误差）。
+/// 上传用 remote 对比 local，下载用 local 对比 remote。
+fn mtime_not_older(actual: SystemTime, reference: SystemTime) -> bool {
+    match reference.duration_since(actual) {
+        Ok(older_by) => older_by <= MTIME_TOLERANCE,
+        Err(_) => true, // actual >= reference
+    }
+}
+
+fn limit_error(command: &str, limit: u64) -> DomainError {
+    DomainError::user(format!(
+        "{command} 接收数据超过配置上限 {limit} 字节（{} MiB）；如需更大列表或内存下载请调整 FtpConfig::max_listing_bytes / max_inmemory_transfer_bytes，大文件请使用 download_file_streaming",
+        limit / 1024 / 1024
+    ))
+}
+
+/// 按行读取控制回复，严格限制单行最大字节数：超限立即返回 `InvalidData`，
+/// 不会像无界 `read_line` 那样先把整行读进内存再检查。
+async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    let mut read = 0usize;
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok(read);
+        }
+        let (take, done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (buf.len(), false),
+        };
+        if read.saturating_add(take) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("FTP 回复单行超过 {max_bytes} 字节上限"),
+            ));
+        }
+        out.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+        read += take;
+        if done {
+            return Ok(read);
+        }
+    }
+}
+
 fn ensure_success(cmd: &str, resp: &FtpResponse, allowed: &[u16]) -> Result<()> {
     if allowed.contains(&resp.code) {
         Ok(())
@@ -334,36 +433,63 @@ impl FtpSession {
     /// 无论走哪条路径都统一返回 `FtpEntry`，上层无感。
     pub async fn list_dir(&mut self, path: Option<&str>) -> Result<Vec<FtpEntry>> {
         let arg = path.filter(|p| !p.is_empty());
+        let max_listing = self.config.max_listing_bytes;
 
         if self.supports_mlsd {
             let cmd = match arg {
                 Some(p) => format!("MLSD {}", command_arg(p)?),
                 None => "MLSD".to_string(),
             };
-            // FEAT 广告与实际能力不一致时回退 LIST，并关闭后续 MLSD 尝试，避免每次列目录白费一次数据连接。
-            if let Ok(bytes) = self.run_data_command(&cmd, None).await {
-                let text = String::from_utf8_lossy(&bytes);
-                return Ok(text.lines().filter_map(parse_mlsd_line).collect());
+            match self.start_data_command(&cmd).await? {
+                // 只有服务器明确拒绝 MLSD（例如 FEAT 广告与实际能力不一致）才回退 LIST，
+                // 并关闭后续 MLSD 尝试，避免每次列目录白费一次数据连接。
+                // 本地限长/超时/网络错误必须如实上抛，避免误导性地再试一次 LIST。
+                DataCommandStart::Rejected(_) => {
+                    self.supports_mlsd = false;
+                }
+                DataCommandStart::NoData => return Ok(Vec::new()),
+                DataCommandStart::Ready(data) => {
+                    let bytes = self
+                        .complete_data_command(data, &cmd, None, None, max_listing)
+                        .await?;
+                    let text = String::from_utf8_lossy(&bytes);
+                    return Ok(text.lines().filter_map(parse_mlsd_line).collect());
+                }
             }
-            self.supports_mlsd = false;
         }
 
         let cmd = match arg {
             Some(p) => format!("LIST {}", command_arg(p)?),
             None => "LIST".to_string(),
         };
-        let bytes = self.run_data_command(&cmd, None).await?;
-        let text = String::from_utf8_lossy(&bytes);
-        Ok(text
-            .lines()
-            .filter_map(|line| parse_unix_list_line(line).or_else(|| parse_dos_list_line(line)))
-            .collect())
+        match self.start_data_command(&cmd).await? {
+            DataCommandStart::NoData => Ok(Vec::new()),
+            DataCommandStart::Rejected(resp) => Err(proto_error(format!(
+                "{cmd} 失败[{}]: {}",
+                resp.code, resp.text
+            ))),
+            DataCommandStart::Ready(data) => {
+                let bytes = self
+                    .complete_data_command(data, &cmd, None, None, max_listing)
+                    .await?;
+                let text = String::from_utf8_lossy(&bytes);
+                Ok(text
+                    .lines()
+                    .filter_map(|line| {
+                        parse_unix_list_line(line).or_else(|| parse_dos_list_line(line))
+                    })
+                    .collect())
+            }
+        }
     }
 
-    /// 下载文件（RETR）。
+    /// 下载文件（RETR）。数据上限由 `FtpConfig::max_inmemory_transfer_bytes` 控制；
+    /// 大文件请使用直接落盘的 [`Self::download_file_streaming`]。
     pub async fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         let cmd = format!("RETR {}", command_arg(path)?);
-        self.run_data_command_progress(&cmd, None, None).await
+        let max_bytes = self.config.max_inmemory_transfer_bytes;
+        self.run_data_command_progress(&cmd, None, None, max_bytes)
+            .await
     }
 
     /// 下载文件（RETR），按 `max_bytes` 流式限长；超过上限立即中止数据连接并同步控制回复。
@@ -377,6 +503,8 @@ impl FtpSession {
 
     /// 下载文件并按块上报进度。总数通过 best-effort 的 `SIZE` 获取，不支持时为 0。
     /// 与 [`Self::read_file`] 共用同一数据连接实现，保持旧 API 完全兼容。
+    /// 该接口返回 `Vec<u8>`，受 `FtpConfig::max_inmemory_transfer_bytes` 限制；
+    /// 大文件请使用 [`Self::download_file_streaming`] 边下边落盘。
     pub async fn read_file_stream(
         &mut self,
         path: &str,
@@ -384,15 +512,17 @@ impl FtpSession {
     ) -> Result<Vec<u8>> {
         let size = self.file_size(path).await.unwrap_or(0);
         let cmd = format!("RETR {}", command_arg(path)?);
+        let max_bytes = self.config.max_inmemory_transfer_bytes;
         let mut progress = |done: u64, _total: u64| on_progress(done, size);
-        self.run_data_command_progress(&cmd, None, Some(&mut progress))
+        self.run_data_command_progress(&cmd, None, Some(&mut progress), max_bytes)
             .await
     }
 
     /// 上传文件（STOR）。
     pub async fn write_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
         let cmd = format!("STOR {}", command_arg(path)?);
-        self.run_data_command_progress(&cmd, Some(data), None)
+        let max_bytes = self.config.max_inmemory_transfer_bytes;
+        self.run_data_command_progress(&cmd, Some(data), None, max_bytes)
             .await?;
         Ok(())
     }
@@ -405,7 +535,8 @@ impl FtpSession {
         on_progress: ProgressCb<'_>,
     ) -> Result<()> {
         let cmd = format!("STOR {}", command_arg(path)?);
-        self.run_data_command_progress(&cmd, Some(data), Some(on_progress))
+        let max_bytes = self.config.max_inmemory_transfer_bytes;
+        self.run_data_command_progress(&cmd, Some(data), Some(on_progress), max_bytes)
             .await?;
         Ok(())
     }
@@ -416,6 +547,18 @@ impl FtpSession {
         let resp = self.command(&format!("SIZE {arg}")).await.ok()?;
         if resp.code == 213 {
             resp.text.trim().parse::<u64>().ok()
+        } else {
+            None
+        }
+    }
+
+    /// 尽力查询远端文件修改时间（MDTM 命令，UTC）。不支持或无法解析返回 None。
+    /// 用于续传时确认「同长度就真的相同」，避免服务器不支持时误判已完成。
+    pub async fn file_mtime(&mut self, path: &str) -> Option<SystemTime> {
+        let arg = command_arg(path).ok()?;
+        let resp = self.command(&format!("MDTM {arg}")).await.ok()?;
+        if resp.code == 213 {
+            parse_mdtm_time(&resp.text)
         } else {
             None
         }
@@ -440,13 +583,14 @@ impl FtpSession {
     ) -> Result<DownloadOutcome> {
         let size = self.file_size(path).await.unwrap_or(0);
         let cmd = format!("RETR {}", command_arg(path)?);
+        let max_bytes = self.config.max_inmemory_transfer_bytes;
         if offset > 0 {
             let resp = self.command(&format!("REST {offset}")).await?;
             if resp.code == 350 {
                 let mut progress =
                     |done: u64, _total: u64| on_progress(offset + done, size.max(offset + done));
                 let data = self
-                    .run_data_command_progress(&cmd, None, Some(&mut progress))
+                    .run_data_command_progress(&cmd, None, Some(&mut progress), max_bytes)
                     .await?;
                 return Ok(DownloadOutcome {
                     data,
@@ -456,7 +600,7 @@ impl FtpSession {
             }
             let mut progress = |done: u64, _total: u64| on_progress(done, size);
             let data = self
-                .run_data_command_progress(&cmd, None, Some(&mut progress))
+                .run_data_command_progress(&cmd, None, Some(&mut progress), max_bytes)
                 .await?;
             return Ok(DownloadOutcome {
                 data,
@@ -466,7 +610,7 @@ impl FtpSession {
         }
         let mut progress = |done: u64, _total: u64| on_progress(done, size);
         let data = self
-            .run_data_command_progress(&cmd, None, Some(&mut progress))
+            .run_data_command_progress(&cmd, None, Some(&mut progress), max_bytes)
             .await?;
         Ok(DownloadOutcome {
             data,
@@ -476,7 +620,11 @@ impl FtpSession {
     }
 
     /// 上传文件并尽力续传：远端已存在且更短时优先 APPE，其次 REST + STOR，
-    /// 都不可用则从头覆盖。远端与本地等长时直接跳过。
+    /// 都不可用则从头覆盖。
+    ///
+    /// 内存数据没有可比较的本地 mtime/hash，因此远端长度等于数据长度时
+    /// **不会**直接判为 `AlreadyComplete`（同长度内容可能已被修改），而是全量覆盖。
+    /// 需要按 mtime 跳过未变化文件请使用 [`Self::upload_file_streaming`]。
     pub async fn write_file_resume(
         &mut self,
         path: &str,
@@ -485,15 +633,8 @@ impl FtpSession {
     ) -> Result<UploadOutcome> {
         let total = data.len() as u64;
         let remote = self.file_size(path).await;
-        if total > 0 && remote == Some(total) {
-            on_progress(total, total);
-            return Ok(UploadOutcome {
-                mode: UploadResumeMode::AlreadyComplete,
-                uploaded_from: total,
-                bytes: 0,
-            });
-        }
         let offset = remote.filter(|&r| r < total).unwrap_or(0);
+        let max_bytes = self.config.max_inmemory_transfer_bytes;
         if offset > 0 {
             let remaining = &data[offset as usize..];
             if self
@@ -518,7 +659,7 @@ impl FtpSession {
             }
         }
         let cmd = format!("STOR {}", command_arg(path)?);
-        self.run_data_command_progress(&cmd, Some(data), Some(on_progress))
+        self.run_data_command_progress(&cmd, Some(data), Some(on_progress), max_bytes)
             .await?;
         Ok(UploadOutcome {
             mode: UploadResumeMode::Full,
@@ -578,14 +719,23 @@ impl FtpSession {
         };
         if let Some(remote_len) = remote_size {
             if remote_len == total {
-                on_progress(total, total);
-                return Ok(UploadOutcome {
-                    mode: UploadResumeMode::AlreadyComplete,
-                    uploaded_from: remote_len,
-                    bytes: 0,
-                });
-            }
-            if remote_len < total {
+                // 长度相同不代表内容相同：必须用 mtime 确认是同一版本；
+                // 服务器不支持 MDTM 或本地取不到 mtime 时无法验证，按未完成全量重传。
+                let local_mtime = meta.modified().ok();
+                let remote_mtime = self.file_mtime(remote).await;
+                let verified = match (local_mtime, remote_mtime) {
+                    (Some(local), Some(remote)) => mtime_not_older(remote, local),
+                    _ => false,
+                };
+                if verified {
+                    on_progress(total, total);
+                    return Ok(UploadOutcome {
+                        mode: UploadResumeMode::AlreadyComplete,
+                        uploaded_from: remote_len,
+                        bytes: 0,
+                    });
+                }
+            } else if remote_len < total {
                 // 优先 APPE（不依赖 REST），失败再走 REST + SIZE 方案。
                 if self
                     .append_file(local, remote, remote_len, total, &mut *on_progress, cancel)
@@ -653,26 +803,41 @@ impl FtpSession {
         on_progress: ProgressCb<'_>,
         cancel: CancelCheck<'_>,
     ) -> Result<DownloadFileOutcome> {
-        let size = self.file_size(remote).await.unwrap_or(0);
-        let local_len = tokio::fs::metadata(local)
+        let remote_size = self.file_size(remote).await;
+        let size = remote_size.unwrap_or(0);
+        let local_meta = tokio::fs::metadata(local)
             .await
             .ok()
-            .filter(|m| m.is_file())
-            .map(|m| m.len())
-            .unwrap_or(0);
+            .filter(|m| m.is_file());
+        let local_len = local_meta.as_ref().map(|m| m.len()).unwrap_or(0);
         if resume && size > 0 && local_len == size {
-            on_progress(size, size);
-            return Ok(DownloadFileOutcome {
-                resumed_from: local_len,
-                rest_fallback: false,
-                bytes: 0,
-            });
+            // 同长度未必同内容：仅在 mtime 可比较且一致时跳过下载；
+            // 无法验证（服务器无 MDTM / 本地无 mtime）或 mtime 不同都全量重下覆盖。
+            let local_mtime = local_meta.as_ref().and_then(|m| m.modified().ok());
+            let remote_mtime = self.file_mtime(remote).await;
+            let verified = match (local_mtime, remote_mtime) {
+                (Some(local), Some(remote)) => mtime_not_older(local, remote),
+                _ => false,
+            };
+            if verified {
+                on_progress(size, size);
+                return Ok(DownloadFileOutcome {
+                    resumed_from: local_len,
+                    rest_fallback: false,
+                    bytes: 0,
+                });
+            }
         }
-        // 服务器不返回 SIZE 时 size == 0：仍按本地长度尝试 REST 续传，
-        // 不能静默把已有半成品截断后全量重下（那会丢掉可续传的数据）。
-        // REST 被拒绝时下面的回退逻辑会截断并全量下载，行为仍然安全。
-        let offset = if resume && local_len > 0 && (size == 0 || local_len < size) {
-            local_len
+        // 只有「远端长度未知」时才盲信本地半成品长度尝试 REST 续传；
+        // 远端 SIZE 已知且不大于本地（包括空文件）时必须全量覆盖，避免残留旧内容。
+        let offset = if resume && local_len > 0 {
+            match remote_size {
+                Some(sz) if sz > 0 && local_len < sz => local_len,
+                Some(_) => 0,
+                // 服务器不返回 SIZE 时仍按本地长度尝试 REST 续传，
+                // 不能静默把已有半成品截断后全量重下（那会丢掉可续传的数据）。
+                None => local_len,
+            }
         } else {
             0
         };
@@ -691,11 +856,25 @@ impl FtpSession {
         let data = match self.start_data_command(&cmd).await? {
             DataCommandStart::Ready(data) => data,
             DataCommandStart::NoData => {
+                // 服务器未打开数据连接却回复 2xx（如空文件/零长度传输）：
+                // 仍须按续传语义落盘，不能保留旧的同名本地文件造成“成功但内容陈旧”。
+                let opened = if start > 0 {
+                    tokio::fs::OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .open(local)
+                        .await
+                } else {
+                    tokio::fs::File::create(local).await
+                };
+                if let Err(e) = opened {
+                    return Err(DomainError::user(format!("创建本地文件失败: {e}")));
+                }
                 return Ok(DownloadFileOutcome {
                     resumed_from: start,
                     rest_fallback,
                     bytes: 0,
-                })
+                });
             }
             DataCommandStart::Rejected(resp) => {
                 return Err(proto_error(format!(
@@ -984,8 +1163,8 @@ impl FtpSession {
         if self.closed {
             return Ok(());
         }
-        self.closed = true;
         let resp = self.command("QUIT").await?;
+        self.closed = true;
         let _ = self.control.shutdown().await;
         ensure_success("QUIT", &resp, &[221])
     }
@@ -993,7 +1172,19 @@ impl FtpSession {
     // ─── 内部实现 ────────────────────────────────────────────────────────
 
     /// 读取一条（可能多行的）控制连接回复。
+    ///
+    /// 任何读取/解析错误（超时、超长行、字节/行数上限、非法格式、EOF）都意味着
+    /// 控制流里可能残留未消费字节；必须立即关闭控制连接，避免下一条命令
+    /// 把旧回复残留当作自己的响应而错位。
     async fn read_response(&mut self) -> Result<FtpResponse> {
+        let result = self.read_response_inner().await;
+        if result.is_err() {
+            self.invalidate_control().await;
+        }
+        result
+    }
+
+    async fn read_response_inner(&mut self) -> Result<FtpResponse> {
         // 整体截止时间 + 行数/字节上限：恶意服务端持续发送无终止行的多行回复时，
         // 旧实现每行都刷新超时，循环永不结束且 lines 无界增长。
         let deadline = tokio::time::Instant::now() + self.timeout;
@@ -1009,18 +1200,29 @@ impl FtpSession {
             if left.is_zero() {
                 return Err(timeout_error());
             }
-            let mut line = String::new();
-            let n = tokio::time::timeout(left.min(self.timeout), self.control.read_line(&mut line))
-                .await
-                .map_err(|_| timeout_error())?
-                .map_err(net_error)?;
+            let remaining_budget = MAX_RESPONSE_BYTES.saturating_sub(total_bytes);
+            if remaining_budget == 0 {
+                return Err(proto_error("FTP 回复字节数超过上限"));
+            }
+            let mut raw_line = Vec::new();
+            let n = tokio::time::timeout(
+                left.min(self.timeout),
+                read_line_bounded(&mut self.control, &mut raw_line, remaining_budget),
+            )
+            .await
+            .map_err(|_| timeout_error())?
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    proto_error(e.to_string())
+                } else {
+                    net_error(e)
+                }
+            })?;
             if n == 0 {
                 return Err(proto_error("控制连接在回复中途关闭"));
             }
             total_bytes = total_bytes.saturating_add(n);
-            if total_bytes > MAX_RESPONSE_BYTES {
-                return Err(proto_error("FTP 回复字节数超过上限"));
-            }
+            let line = String::from_utf8_lossy(&raw_line);
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if first {
                 let (this_code, sep, this_text) = parse_ftp_line(trimmed)
@@ -1049,19 +1251,30 @@ impl FtpSession {
 
     /// 发送命令（不记录 PASS 明文）并读取回复。
     async fn command(&mut self, cmd: &str) -> Result<FtpResponse> {
+        // 控制流此前已失效（读取错误/超时/超限后主动关闭）：明确失败，绝不在
+        // 可能已错位的连接上继续发送/解析。
+        if self.closed {
+            return Err(proto_error("FTP 控制连接已失效，请重新连接"));
+        }
         // 统一出口校验：即使调用方忘记过滤参数，也不能把 CRLF 写进控制流。
         validate_command(cmd)?;
         if !cmd.to_ascii_lowercase().starts_with("pass ") {
             tracing::debug!("FTP > {cmd}");
         }
-        tokio::time::timeout(self.timeout, async {
+        let write_res = tokio::time::timeout(self.timeout, async {
             self.control.write_all(cmd.as_bytes()).await?;
             self.control.write_all(b"\r\n").await?;
             self.control.flush().await
         })
-        .await
-        .map_err(|_| timeout_error())?
-        .map_err(net_error)?;
+        .await;
+        let write_res = match write_res {
+            Ok(res) => res.map_err(net_error),
+            Err(_) => Err(timeout_error()),
+        };
+        if let Err(e) = write_res {
+            self.invalidate_control().await;
+            return Err(e);
+        }
 
         let resp = self.read_response().await?;
         tracing::debug!("FTP < {} {}", resp.code, resp.text);
@@ -1596,29 +1809,16 @@ impl FtpSession {
         )))
     }
 
-    /// 打开被动数据连接、执行命令、传输数据并读取最终回复（无进度回调）。
-    async fn run_data_command(&mut self, command: &str, payload: Option<&[u8]>) -> Result<Vec<u8>> {
-        self.run_data_command_progress(command, payload, None).await
-    }
-
-    /// 与 [`Self::run_data_command`] 相同，但在读写每个数据块后调用 `on_progress`。
-    async fn run_data_command_progress(
+    /// 在已就绪的数据连接上完成可选的负载上传、接收数据并读取最终回复。
+    /// 接收方向严格限制在 `max_bytes` 内，超限立即中止数据连接并同步最终回复。
+    async fn complete_data_command(
         &mut self,
+        mut data: FtpStream,
         command: &str,
         payload: Option<&[u8]>,
         mut on_progress: Option<ProgressCb<'_>>,
+        max_bytes: u64,
     ) -> Result<Vec<u8>> {
-        let mut data = match self.start_data_command(command).await? {
-            DataCommandStart::Ready(data) => data,
-            DataCommandStart::NoData => return Ok(Vec::new()),
-            DataCommandStart::Rejected(resp) => {
-                return Err(proto_error(format!(
-                    "{command} 失败[{}]: {}",
-                    resp.code, resp.text
-                )))
-            }
-        };
-
         if let Some(bytes) = payload {
             let total = bytes.len() as u64;
             let mut sent = 0u64;
@@ -1660,6 +1860,10 @@ impl FtpSession {
             match tokio::time::timeout(self.timeout, data.read(&mut chunk)).await {
                 Ok(Ok(0)) => break Ok(()),
                 Ok(Ok(n)) => {
+                    if (buf.len() as u64).saturating_add(n as u64) > max_bytes {
+                        self.abort_data_transfer(data).await;
+                        return Err(limit_error(command, max_bytes));
+                    }
                     buf.extend_from_slice(&chunk[..n]);
                     // RETR/LIST 的数据总长在传输前未知，total 传 0。
                     if let Some(cb) = on_progress.as_mut() {
@@ -1679,6 +1883,28 @@ impl FtpSession {
 
         self.finish_data_response(command).await?;
         Ok(buf)
+    }
+
+    /// 打开被动数据连接、执行命令、传输数据并读取最终回复。
+    /// 接收方向严格限制在 `max_bytes` 内，超限立即中止数据连接并同步最终回复。
+    async fn run_data_command_progress(
+        &mut self,
+        command: &str,
+        payload: Option<&[u8]>,
+        on_progress: Option<ProgressCb<'_>>,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>> {
+        match self.start_data_command(command).await? {
+            DataCommandStart::Ready(data) => {
+                self.complete_data_command(data, command, payload, on_progress, max_bytes)
+                    .await
+            }
+            DataCommandStart::NoData => Ok(Vec::new()),
+            DataCommandStart::Rejected(resp) => Err(proto_error(format!(
+                "{command} 失败[{}]: {}",
+                resp.code, resp.text
+            ))),
+        }
     }
 
     /// 流式下载并按 `max_bytes` 限制：超限立即中止数据连接并同步最终回复。
@@ -1740,6 +1966,44 @@ mod tests {
             !cfg!(windows),
             "Windows 必须拒绝盘符相对名"
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_rejects_oversized_line_early() {
+        let data = vec![b'A'; 128];
+        let mut reader = BufReader::new(&data[..]);
+        let mut out = Vec::new();
+        let err = read_line_bounded(&mut reader, &mut out, 32)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let data = b"220 hello\r\n";
+        let mut reader = BufReader::new(&data[..]);
+        let mut out = Vec::new();
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut out, 32).await.unwrap(),
+            11
+        );
+        assert_eq!(&out, b"220 hello\r\n");
+    }
+
+    #[test]
+    fn mdtm_parser_parses_utc_and_rejects_invalid() {
+        let parsed = parse_mdtm_time("20231020131500").unwrap();
+        assert_eq!(
+            parsed.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            1_697_807_700
+        );
+        let with_fraction = parse_mdtm_time("20231020131500.123").unwrap();
+        assert_eq!(
+            with_fraction.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            1_697_807_700
+        );
+        assert!(parse_mdtm_time("not-a-date").is_none());
+        assert!(parse_mdtm_time("20231301000000").is_none());
+        assert!(parse_mdtm_time("20230101240000").is_none());
+        assert!(parse_mdtm_time("19691231235959").is_none());
     }
 
     #[test]

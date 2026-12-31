@@ -8,10 +8,44 @@ use jsh_core::{DomainError, Result};
 use std::path::{Component, Path, PathBuf};
 use tar::{Archive, Builder, Header};
 
-/// 单归档允许的最大条目数（防止条目炸弹）。
-const MAX_ENTRIES: usize = 10_000;
-/// 单归档允许的最大解压总字节数（防止解压炸弹）。
-const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+/// 归档打包/解包限制。
+///
+/// 默认值面向合法的大型/深层目录树（百万条目、1 TiB 总量、4096 层目录），
+/// 同时保留对归档炸弹/失控目录树的 DoS 保护；调用方可按需覆盖。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveLimits {
+    pub max_entries: usize,
+    pub max_total_bytes: u64,
+    pub max_pack_entries: usize,
+    pub max_pack_depth: usize,
+    pub max_pack_bytes: u64,
+}
+
+impl Default for ArchiveLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 1_000_000,
+            max_total_bytes: 1u64 << 40,
+            max_pack_entries: 1_000_000,
+            max_pack_depth: 4096,
+            max_pack_bytes: 1u64 << 40,
+        }
+    }
+}
+
+/// Windows NTFS 备用数据流（`name:stream`）与盘符相对路径：仅 Windows 上危险。
+/// Unix 文件名中的冒号（时间戳、systemd/docker 日志等）完全合法，不能拒绝。
+fn unsafe_colon_component(part: &std::ffi::OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        part.to_string_lossy().contains(':')
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = part;
+        false
+    }
+}
 
 /// 校验归档条目路径（以及符号/硬链接目标）：拒绝绝对路径、`..`、盘符前缀。
 /// 纯函数，便于单测覆盖各种穿越写法。
@@ -19,11 +53,10 @@ fn validate_entry_path(path: &Path, link_name: Option<&Path>) -> Result<()> {
     fn unsafe_path(p: &Path) -> bool {
         p.as_os_str().is_empty()
             || p.is_absolute()
-            || p.components().any(|c| {
-                matches!(
-                    c,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
+            || p.components().any(|c| match c {
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => true,
+                Component::Normal(part) => unsafe_colon_component(part),
+                _ => false,
             })
     }
     if unsafe_path(path) {
@@ -42,8 +75,12 @@ fn validate_entry_path(path: &Path, link_name: Option<&Path>) -> Result<()> {
 }
 
 /// 逐级创建父目录后，用 canonicalize 校验解析结果仍在 dest_root 内，
-/// 防止经由已存在的符号链接跳出目标目录。
-fn ensure_parent_within(dest_root: &Path, parent: &Path) -> Result<()> {
+/// 防止经由已存在的符号链接跳出目标目录。记录本次创建的目录便于失败清理。
+fn ensure_parent_within(
+    dest_root: &Path,
+    parent: &Path,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Result<()> {
     let mut current = dest_root.to_path_buf();
     for comp in parent.components() {
         match comp {
@@ -52,8 +89,12 @@ fn ensure_parent_within(dest_root: &Path, parent: &Path) -> Result<()> {
             // 路径已在第一遍扫描中校验，这里只做防御性拒绝。
             _ => return Err(DomainError::user("归档包含不安全路径，已拒绝解包")),
         }
+        let existed = current.exists();
         std::fs::create_dir_all(&current)
             .map_err(|e| DomainError::storage(format!("创建解包目录失败: {e}")))?;
+        if !existed {
+            created_dirs.push(current.clone());
+        }
         let root_canon = std::fs::canonicalize(dest_root)
             .map_err(|e| DomainError::storage(format!("解析解包根目录失败: {e}")))?;
         let cur_canon = std::fs::canonicalize(&current)
@@ -65,33 +106,35 @@ fn ensure_parent_within(dest_root: &Path, parent: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 打包条目数 / 目录深度 / 总字节上限（防止打包阶段被超大目录或链接环拖垮）。
-const MAX_PACK_ENTRIES: usize = 10_000;
-const MAX_PACK_DEPTH: usize = 64;
-const MAX_PACK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-
 struct PackStats {
     entries: usize,
     bytes: u64,
 }
 
-/// 递归追加目录内容：不跟随符号链接，跳过输出归档自身，并限制条目/深度/总大小。
-fn append_dir_recursive(
-    builder: &mut Builder<GzEncoder<std::fs::File>>,
+struct PackItem {
+    path: PathBuf,
+    archive_path: PathBuf,
+    depth: usize,
+    is_dir: bool,
+}
+
+/// 读取一个目录的条目并按字典序压栈（逆序压入以保证出栈顺序稳定）。
+/// 不跟随符号链接，跳过输出归档自身，并检查条目/深度/总大小限制。
+fn push_dir_children(
     dir: &Path,
     archive_prefix: &Path,
+    child_dir_depth: usize,
     output_canon: Option<&Path>,
-    depth: usize,
+    limits: &ArchiveLimits,
     stats: &mut PackStats,
+    stack: &mut Vec<PackItem>,
 ) -> Result<()> {
-    if depth > MAX_PACK_DEPTH {
-        return Err(DomainError::user("打包目录层级过深，已拒绝"));
-    }
     let mut entries = std::fs::read_dir(dir)
         .map_err(|e| DomainError::storage(format!("读取目录失败: {e}")))?
         .collect::<std::io::Result<Vec<_>>>()
         .map_err(|e| DomainError::storage(format!("读取目录项失败: {e}")))?;
     entries.sort_by_key(|e| e.file_name());
+    let mut items = Vec::with_capacity(entries.len());
     for entry in entries {
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path)
@@ -106,32 +149,72 @@ fn append_dir_recursive(
             }
         }
         stats.entries += 1;
-        if stats.entries > MAX_PACK_ENTRIES {
+        if stats.entries > limits.max_pack_entries {
             return Err(DomainError::user("打包条目过多，已拒绝"));
         }
-        let archive_path = archive_prefix.join(entry.file_name());
-        if meta.file_type().is_dir() {
+        let is_dir = meta.file_type().is_dir();
+        if is_dir && child_dir_depth > limits.max_pack_depth {
+            return Err(DomainError::user("打包目录层级过深，已拒绝"));
+        }
+        if meta.file_type().is_file() {
+            stats.bytes = stats.bytes.saturating_add(meta.len());
+            if stats.bytes > limits.max_pack_bytes {
+                return Err(DomainError::user("打包文件总大小超过上限，已拒绝"));
+            }
+        }
+        items.push(PackItem {
+            path,
+            archive_path: archive_prefix.join(entry.file_name()),
+            depth: child_dir_depth,
+            is_dir,
+        });
+    }
+    for item in items.into_iter().rev() {
+        stack.push(item);
+    }
+    Ok(())
+}
+
+/// 迭代追加目录内容（避免深层目录递归栈溢出）：不跟随符号链接，跳过输出归档自身。
+fn append_dir_iterative(
+    builder: &mut Builder<GzEncoder<std::fs::File>>,
+    root_dir: &Path,
+    root_archive_prefix: &Path,
+    output_canon: Option<&Path>,
+    limits: &ArchiveLimits,
+    stats: &mut PackStats,
+) -> Result<()> {
+    if limits.max_pack_depth < 1 {
+        return Err(DomainError::user("打包目录层级过深，已拒绝"));
+    }
+    let mut stack = Vec::new();
+    push_dir_children(
+        root_dir,
+        root_archive_prefix,
+        2,
+        output_canon,
+        limits,
+        stats,
+        &mut stack,
+    )?;
+    while let Some(item) = stack.pop() {
+        if item.is_dir {
             builder
-                .append_dir(&archive_path, &path)
+                .append_dir(&item.archive_path, &item.path)
                 .map_err(|e| DomainError::storage(format!("打包目录失败: {e}")))?;
-            append_dir_recursive(
-                builder,
-                &path,
-                &archive_path,
+            push_dir_children(
+                &item.path,
+                &item.archive_path,
+                item.depth + 1,
                 output_canon,
-                depth + 1,
+                limits,
                 stats,
+                &mut stack,
             )?;
         } else {
-            if meta.file_type().is_file() {
-                stats.bytes = stats.bytes.saturating_add(meta.len());
-                if stats.bytes > MAX_PACK_BYTES {
-                    return Err(DomainError::user("打包文件总大小超过上限，已拒绝"));
-                }
-            }
             // follow_symlinks(false)：符号链接按链接条目写入，绝不读取/打包目标内容。
             builder
-                .append_path_with_name(&path, &archive_path)
+                .append_path_with_name(&item.path, &item.archive_path)
                 .map_err(|e| DomainError::storage(format!("写入归档失败: {e}")))?;
         }
     }
@@ -140,6 +223,20 @@ fn append_dir_recursive(
 
 /// 把本地路径（文件或目录）打包为 .tar.gz。符号链接不跟随；跳过输出归档自身。
 pub fn pack_targz(source: &str, output: &str) -> Result<u64> {
+    pack_targz_with_limits(source, output, ArchiveLimits::default())
+}
+
+/// 同 [`pack_targz`]，但允许自定义条目/深度/总大小限制。
+/// 打包失败时会删除写了一半的输出归档，避免留下损坏的半成品。
+pub fn pack_targz_with_limits(source: &str, output: &str, limits: ArchiveLimits) -> Result<u64> {
+    let result = pack_targz_inner(source, output, &limits);
+    if result.is_err() {
+        let _ = std::fs::remove_file(output);
+    }
+    result
+}
+
+fn pack_targz_inner(source: &str, output: &str, limits: &ArchiveLimits) -> Result<u64> {
     let src = Path::new(source);
     if !src.exists() {
         return Err(DomainError::user(format!("路径不存在: {source}")));
@@ -164,15 +261,18 @@ pub fn pack_targz(source: &str, output: &str) -> Result<u64> {
             entries: 1,
             bytes: 0,
         };
-        append_dir_recursive(
+        append_dir_iterative(
             &mut builder,
             src,
             Path::new(&base),
             output_canon.as_deref(),
-            1,
+            limits,
             &mut stats,
         )?;
     } else if root_meta.file_type().is_file() {
+        if root_meta.len() > limits.max_pack_bytes {
+            return Err(DomainError::user("打包文件总大小超过上限，已拒绝"));
+        }
         let mut f = std::fs::File::open(src)
             .map_err(|e| DomainError::storage(format!("打开文件失败: {e}")))?;
         let mut header = Header::new_gnu();
@@ -204,7 +304,17 @@ pub fn pack_targz(source: &str, output: &str) -> Result<u64> {
 /// 全通过后才在第二遍实际落盘，避免已写入的符号链接影响后续条目校验。
 /// 落盘使用 `Entry::unpack_in`（库内做路径规范化校验），并在写入前逐级
 /// create_dir_all + canonicalize 校验，兼容没有显式目录条目的归档。
+/// 第二遍中途失败时清理已写入的部分文件/目录，并在错误中报告已写入条目数。
 pub fn unpack_targz(archive: &str, dest: &str) -> Result<usize> {
+    unpack_targz_with_limits(archive, dest, ArchiveLimits::default())
+}
+
+/// 同 [`unpack_targz`]，但允许自定义条目数/总大小限制。
+pub fn unpack_targz_with_limits(
+    archive: &str,
+    dest: &str,
+    limits: ArchiveLimits,
+) -> Result<usize> {
     let dest_root = PathBuf::from(dest);
     std::fs::create_dir_all(&dest_root)
         .map_err(|e| DomainError::storage(format!("创建目标目录失败: {e}")))?;
@@ -221,7 +331,7 @@ pub fn unpack_targz(archive: &str, dest: &str) -> Result<usize> {
         .map_err(|e| DomainError::storage(format!("读取归档条目失败: {e}")))?
     {
         let entry = entry.map_err(|e| DomainError::storage(format!("解析归档条目失败: {e}")))?;
-        if count >= MAX_ENTRIES {
+        if count >= limits.max_entries {
             return Err(DomainError::user("归档条目过多，已拒绝解包"));
         }
         let path = entry
@@ -234,17 +344,95 @@ pub fn unpack_targz(archive: &str, dest: &str) -> Result<usize> {
             .map(|c| c.into_owned());
         validate_entry_path(&path, link_name.as_deref())?;
         total_bytes = total_bytes.saturating_add(entry.size());
-        if total_bytes > MAX_TOTAL_BYTES {
+        if total_bytes > limits.max_total_bytes {
             return Err(DomainError::user("归档解压总大小超过上限，已拒绝解包"));
         }
         count += 1;
     }
 
-    // ── 第二遍：实际解包 ─────────────────────────────────────────────────
-    let file = std::fs::File::open(archive)
+    // ── 第二遍：实际解包（失败时清理已写入部分）─────────────────────────
+    let mut written_entries: Vec<WrittenEntry> = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    match unpack_entries(
+        archive,
+        &dest_root,
+        &limits,
+        &mut written_entries,
+        &mut created_dirs,
+    ) {
+        Ok(written) => Ok(written),
+        Err(e) => {
+            let partial = written_entries.len();
+            cleanup_partial_extraction(&dest_root, &written_entries, &created_dirs);
+            Err(annotate_partial_cleanup(e, partial))
+        }
+    }
+}
+
+struct WrittenEntry {
+    /// 相对 dest_root 的归档条目路径（已经过 validate_entry_path 校验）。
+    path: PathBuf,
+}
+
+fn cleanup_partial_extraction(
+    dest_root: &Path,
+    wrote: &[WrittenEntry],
+    created_dirs: &[PathBuf],
+) {
+    // 逆序清理：文件/符号链接先删，最后尝试删除本次创建的空目录。
+    for entry in wrote.iter().rev() {
+        let full = dest_root.join(&entry.path);
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_dir() && !ft.is_symlink() {
+            let _ = std::fs::remove_dir(&full);
+        } else {
+            let _ = std::fs::remove_file(&full);
+        }
+    }
+    for dir in created_dirs.iter().rev() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+fn annotate_partial_cleanup(err: DomainError, partial: usize) -> DomainError {
+    if partial == 0 {
+        return err;
+    }
+    let suffix = format!("（解包失败前已写入 {partial} 个条目，已清理部分文件）");
+    match err {
+        DomainError::UserError { message } => DomainError::user(format!("{message}{suffix}")),
+        DomainError::ProtocolError { backend, detail } => {
+            DomainError::protocol(backend, format!("{detail}{suffix}"))
+        }
+        DomainError::StorageError { detail } => {
+            DomainError::storage(format!("{detail}{suffix}"))
+        }
+        DomainError::NetworkError {
+            kind,
+            detail,
+            retryable,
+        } => DomainError::network(kind, format!("{detail}{suffix}"), retryable),
+        DomainError::AuthError { reason } => DomainError::auth(format!("{reason}{suffix}")),
+        DomainError::Cancelled => DomainError::Cancelled,
+    }
+}
+
+fn unpack_entries(
+    archive_path: &str,
+    dest_root: &Path,
+    limits: &ArchiveLimits,
+    written_entries: &mut Vec<WrittenEntry>,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Result<usize> {
+    let file = std::fs::File::open(archive_path)
         .map_err(|e| DomainError::storage(format!("打开归档失败: {e}")))?;
     let decoder = GzDecoder::new(file);
     let mut archive = Archive::new(decoder);
+    let mut written = 0usize;
+    let mut written_bytes = 0u64;
     for entry in archive
         .entries()
         .map_err(|e| DomainError::storage(format!("读取归档条目失败: {e}")))?
@@ -255,17 +443,32 @@ pub fn unpack_targz(archive: &str, dest: &str) -> Result<usize> {
             .path()
             .map_err(|e| DomainError::storage(format!("无效归档路径: {e}")))?
             .into_owned();
+        let link_name = entry
+            .link_name()
+            .map_err(|e| DomainError::storage(format!("无效归档链接目标: {e}")))?
+            .map(|c| c.into_owned());
+        // 第二遍写入前重新校验（防止两遍扫描之间归档被替换/篡改的 TOCTOU）。
+        validate_entry_path(&path, link_name.as_deref())?;
+        if written >= limits.max_entries {
+            return Err(DomainError::user("归档条目过多，已拒绝解包"));
+        }
+        written_bytes = written_bytes.saturating_add(entry.size());
+        if written_bytes > limits.max_total_bytes {
+            return Err(DomainError::user("归档解压总大小超过上限，已拒绝解包"));
+        }
         if let Some(parent) = path.parent() {
-            ensure_parent_within(&dest_root, parent)?;
+            ensure_parent_within(dest_root, parent, created_dirs)?;
         }
         let unpacked = entry
-            .unpack_in(&dest_root)
+            .unpack_in(dest_root)
             .map_err(|e| DomainError::storage(format!("解包失败: {e}")))?;
         if !unpacked {
             return Err(DomainError::user("归档包含不安全路径，已拒绝解包"));
         }
+        written_entries.push(WrittenEntry { path: path.clone() });
+        written += 1;
     }
-    Ok(count)
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -338,6 +541,148 @@ mod tests {
         assert!(validate_entry_path(Path::new("a/../b"), None).is_err());
         assert!(validate_entry_path(Path::new("a/b"), Some(Path::new("/etc"))).is_err());
         assert!(validate_entry_path(Path::new("a/b"), Some(Path::new("../../etc"))).is_err());
+        // 冒号：Windows 上是 NTFS ADS / 盘符相对路径，必须拒绝；Unix 上是合法文件名。
+        #[cfg(windows)]
+        {
+            assert!(validate_entry_path(Path::new("a/file.txt:ads"), None).is_err());
+            assert!(validate_entry_path(Path::new("file:stream"), None).is_err());
+            assert!(
+                validate_entry_path(Path::new("a/b"), Some(Path::new("target:stream"))).is_err()
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(validate_entry_path(Path::new("a/file.txt:ads"), None).is_ok());
+            assert!(validate_entry_path(Path::new("file:stream"), None).is_ok());
+            assert!(
+                validate_entry_path(Path::new("a/b"), Some(Path::new("target:stream"))).is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn default_limits_are_generous() {
+        let l = ArchiveLimits::default();
+        assert!(l.max_entries >= 100_000);
+        assert!(l.max_total_bytes >= 64u64 << 30);
+        assert!(l.max_pack_entries >= 100_000);
+        assert!(l.max_pack_depth >= 1024);
+        assert!(l.max_pack_bytes >= 64u64 << 30);
+    }
+
+    #[test]
+    fn unpack_limits_are_configurable_and_fail_before_partial_write() {
+        let bytes = build_targz(vec![
+            (file_header(1), "a.txt".into(), b"a".to_vec()),
+            (file_header(1), "b.txt".into(), b"b".to_vec()),
+        ]);
+        let archive = write_archive("limits-entries", &bytes);
+        let out = dest("limits-entries");
+        let limits = ArchiveLimits {
+            max_entries: 1,
+            ..ArchiveLimits::default()
+        };
+        let err = unpack_targz_with_limits(
+            archive.to_str().unwrap(),
+            out.to_str().unwrap(),
+            limits,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("条目过多"), "{err}");
+        // 第一遍校验失败不写入任何文件。
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+
+        let limits = ArchiveLimits {
+            max_total_bytes: 1,
+            ..ArchiveLimits::default()
+        };
+        let err = unpack_targz_with_limits(
+            archive.to_str().unwrap(),
+            out.to_str().unwrap(),
+            limits,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("总大小"), "{err}");
+
+        let _ = std::fs::remove_file(&archive);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn failed_extraction_cleans_up_partial_files_and_reports_count() {
+        // 归档先写入 first.txt，随后写 a/b.txt；目标目录预先放置同名文件 a，
+        // 第二遍创建父目录时失败，已写入的 first.txt 必须被清理并报告增量。
+        let bytes = build_targz(vec![
+            (file_header(5), "first.txt".into(), b"first".to_vec()),
+            (file_header(3), "a/b.txt".into(), b"bad".to_vec()),
+        ]);
+        let archive = write_archive("partial-cleanup", &bytes);
+        let out = dest("partial-cleanup");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("a"), b"pre-existing-file").unwrap();
+        let err = unpack_targz(archive.to_str().unwrap(), out.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("已写入 1 个条目"), "{err}");
+        assert!(err.contains("已清理"), "{err}");
+        assert!(
+            !out.join("first.txt").exists(),
+            "失败后不应残留已解包的部分文件: {err}"
+        );
+        assert_eq!(
+            std::fs::read(out.join("a")).unwrap(),
+            b"pre-existing-file",
+            "不得破坏目标目录已有文件"
+        );
+        let _ = std::fs::remove_file(&archive);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn pack_depth_limit_is_configurable() {
+        let out = dest("pack-depth");
+        let src = out.join("source");
+        std::fs::create_dir_all(src.join("a/b")).unwrap();
+        std::fs::write(src.join("a/b/file.txt"), b"x").unwrap();
+        let archive = out.join("limit.tar.gz");
+        // 默认限制（4096）允许；收紧到 2 层则拒绝，且不留下半成品归档。
+        let tight = ArchiveLimits {
+            max_pack_depth: 2,
+            ..ArchiveLimits::default()
+        };
+        let err = pack_targz_with_limits(src.to_str().unwrap(), archive.to_str().unwrap(), tight)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("层级过深"), "{err}");
+        assert!(!archive.exists(), "失败的打包不应留下半成品归档");
+        let size = pack_targz_with_limits(
+            src.to_str().unwrap(),
+            archive.to_str().unwrap(),
+            ArchiveLimits::default(),
+        )
+        .unwrap();
+        assert!(size > 0);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_colon_filename_roundtrips() {
+        let out = dest("colon-roundtrip");
+        let src = out.join("source");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("app:2024-01-01:12:00.log"), b"ok").unwrap();
+        let archive = out.join("colon.tar.gz");
+        pack_targz(src.to_str().unwrap(), archive.to_str().unwrap()).unwrap();
+        let restored = out.join("restored");
+        unpack_targz(archive.to_str().unwrap(), restored.to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read(restored.join("source/app:2024-01-01:12:00.log")).unwrap(),
+            b"ok"
+        );
+        let _ = std::fs::remove_dir_all(&out);
     }
 
     #[test]

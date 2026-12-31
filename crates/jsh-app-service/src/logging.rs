@@ -137,20 +137,59 @@ impl<'a> MakeWriter<'a> for SharedFile {
     }
 }
 
+/// 创建目录并在 Unix 上收紧为 0700（日志/审计等私有目录）。
+/// 供 service 初始化数据目录/日志目录复用；忽略已存在目录的既有内容。
+pub fn secure_dir_all(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)?;
+    }
+    Ok(())
+}
+
+/// 追加打开文件：Unix 上创建瞬间即 0600，打开后也收紧已存在文件的权限。
+fn append_options() -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts
+}
+
+#[cfg(unix)]
+fn enforce_file_0600(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn enforce_file_0600(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 fn open_append(path: &Path) -> io::Result<File> {
-    OpenOptions::new().create(true).append(true).open(path)
+    let file = append_options().open(path)?;
+    enforce_file_0600(path)?;
+    Ok(file)
 }
 
 /// panic hook 专用的 error 日志路径（构造失败返回 None，hook 里静默跳过）。
 fn error_file_path_for_hook(log_dir: &Path, date: &str) -> Option<std::path::PathBuf> {
     let p = log_dir.join(format!("error-{date}.log"));
-    if p.exists()
-        || OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&p)
-            .is_ok()
-    {
+    if p.exists() || append_options().open(&p).is_ok() {
+        let _ = enforce_file_0600(&p);
         Some(p)
     } else {
         None
@@ -170,7 +209,7 @@ pub fn init(data_dir: &Path) -> LevelFilter {
     };
 
     let log_dir = data_dir.join("logs");
-    let _ = std::fs::create_dir_all(&log_dir);
+    let _ = secure_dir_all(&log_dir);
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
     // 日志文件打不开时降级到 stderr-only，不要在初始化阶段 panic。
     let main_file = open_append(&log_dir.join(format!("jokershell-{date}.log")))
@@ -238,7 +277,7 @@ pub fn init(data_dir: &Path) -> LevelFilter {
         );
         // 直接写文件，不经过任何锁/tracing；失败也静默，绝不 panic。
         if let Some(p) = &panic_log_path {
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+            if let Ok(mut f) = append_options().open(p) {
                 let _ = f.write_all(line.as_bytes());
                 let _ = f.flush();
             }
@@ -247,4 +286,66 @@ pub fn init(data_dir: &Path) -> LevelFilter {
     }));
 
     filter
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "jsh-logging-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn secure_dir_all_creates_private_dir() {
+        let dir = temp_dir("secure");
+        let nested = dir.join("a").join("logs");
+        secure_dir_all(&nested).unwrap();
+        assert!(nested.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&nested)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_append_enforces_private_file_mode() {
+        let dir = temp_dir("append");
+        let path = dir.join("test.log");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&path, b"existing\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let mut f = open_append(&path).unwrap();
+        f.write_all(b"line\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "既有日志文件权限应被收紧为 0600");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

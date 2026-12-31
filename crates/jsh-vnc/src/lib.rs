@@ -6,7 +6,11 @@ pub mod codec;
 
 use jsh_core::{DomainError, Result};
 
-pub use client::{Framebuffer, VncClient, VncWriter};
+pub use client::{Framebuffer, VncCancelHandle, VncClient, VncWriter};
+
+/// 剪贴板文本上限（字节）：接收 ServerCutText 与发送 ClientCutText 共用。
+/// 超出上限的服务器剪贴板消息会被完整排空后忽略，避免内存耗尽与流错位。
+pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 /// RFB 协议版本。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,24 +162,84 @@ pub struct VncCredentials {
     pub password: Option<String>,
 }
 
-/// TLS 服务器证书校验策略（默认 `AcceptAny`：VNC 服务器普遍使用自签证书）。
+/// TLS 服务器证书校验策略（默认 `SystemRoots`：校验系统根证书与主机名）。
+/// 自签证书服务器应显式使用 `Pinned`（建议）或显式选择 `AcceptAny`。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum VncTlsPolicy {
-    /// 接受任意证书，不校验证书链与主机名（向后兼容默认值）。
-    #[default]
+    /// 接受任意证书，不校验证书链与主机名（仅显式 opt-in 时使用）。
     AcceptAny,
     /// 系统根证书校验（加载系统根失败时回退 webpki 内置根），同时校验主机名。
+    #[default]
     SystemRoots,
     /// 证书固定：只信任给定的 DER 编码证书，同时由 rustls 校验主机名。
     Pinned(Vec<Vec<u8>>),
 }
 
-/// 依据服务器提供的安全类型列表与客户端凭证，选择可用且最安全的认证方式：
-/// 有用户名+密码 → VeNCrypt；仅密码 → VNC Auth，若服务器只提供 VeNCrypt
-/// 则走其 Vnc(DES) 子类型；无凭证 → None（若只有 VeNCrypt 可选，
-/// 则走其匿名 TLS 子类型）；
-/// TLS(18) 作为 VeNCrypt 的前置升级路径。VeNCrypt 内部子类型由
-/// [`choose_vencrypt_subtype`] 根据凭证进一步选择。
+impl VncTlsPolicy {
+    /// 解析连接配置里的 `vnc_tls_policy` 字符串。
+    ///
+    /// - `""`（旧版本持久化配置缺少该字段时的 serde 默认值）→ `AcceptAny`，
+    ///   保持旧自签证书服务器可用；
+    /// - `"acceptAny"` 及下划线/连字符变体 → `AcceptAny`；
+    /// - `"systemRoots"` 及变体（以及其他未知值）→ `SystemRoots`（严格校验）。
+    ///
+    /// `Pinned` 需要 DER 证书数据，不能从字符串构造，需直接传入枚举值。
+    pub fn from_config_str(value: &str) -> Self {
+        match value.trim() {
+            "" | "acceptAny" | "accept_any" | "accept-any" => Self::AcceptAny,
+            _ => Self::SystemRoots,
+        }
+    }
+}
+
+/// 依据服务器提供的安全类型列表与客户端凭证，返回按优先级排列的候选安全类型。
+///
+/// - 有凭证（用户名/密码）：`VeNCrypt > Tls > VncAuth > None`
+///   - 仅在没有 TLS/VeNCrypt 且提供密码时才使用明文 DES 的 VncAuth；
+///   - `None` 仅作为最后兜底（例如 RFB 3.3 服务器单方面选择 None、或旧设备只开放无密码访问），
+///     不再因为“已保存凭证”而硬性拒绝连接；客户端会在日志中给出降级警告。
+/// - 无凭证：`VeNCrypt`（匿名 TLS 子类型）> `Tls > None`。
+/// - 仅返回服务器实际提供、且客户端可执行的类型（例如无密码不会列 VncAuth）。
+///
+/// 调用方（握手）按此顺序逐个尝试；某个类型的协商/子类型/TLS 失败时重新连接
+/// 并尝试下一个候选，而不是直接失败。
+pub fn security_candidates(supported: &[u8], creds: &VncCredentials) -> Vec<SecurityType> {
+    let has_user = !creds.username.as_deref().unwrap_or("").is_empty();
+    let has_pass = !creds.password.as_deref().unwrap_or("").is_empty();
+    let has_creds = has_user || has_pass;
+    let mut types: Vec<SecurityType> = supported
+        .iter()
+        .filter_map(|&b| SecurityType::from_u8(b))
+        .collect();
+    types.sort();
+    types.dedup();
+
+    let order: &[SecurityType] = if has_creds {
+        if has_pass {
+            &[
+                SecurityType::VeNCrypt,
+                SecurityType::Tls,
+                SecurityType::VncAuth,
+                SecurityType::None,
+            ]
+        } else {
+            // 只有用户名没有密码：VncAuth 不可用，仍可尝试匿名 TLS 或 None。
+            &[SecurityType::VeNCrypt, SecurityType::Tls, SecurityType::None]
+        }
+    } else {
+        &[SecurityType::VeNCrypt, SecurityType::Tls, SecurityType::None]
+    };
+    order
+        .iter()
+        .copied()
+        .filter(|t| types.contains(t))
+        .collect()
+}
+
+/// 依据服务器提供的安全类型列表与客户端凭证，选择可用且最安全的认证方式
+/// （即 [`security_candidates`] 的首个候选）。
+///
+/// VeNCrypt 内部子类型由 [`choose_vencrypt_subtype`] 根据凭证进一步选择。
 pub fn choose_security(supported: &[u8], creds: &VncCredentials) -> Result<SecurityType> {
     let has_user = !creds.username.as_deref().unwrap_or("").is_empty();
     let has_pass = !creds.password.as_deref().unwrap_or("").is_empty();
@@ -187,40 +251,25 @@ pub fn choose_security(supported: &[u8], creds: &VncCredentials) -> Result<Secur
     types.dedup();
     let offered = format!("{types:?}");
 
-    if has_user && has_pass && types.contains(&SecurityType::VeNCrypt) {
-        return Ok(SecurityType::VeNCrypt);
-    }
-    if has_pass && types.contains(&SecurityType::VncAuth) {
-        return Ok(SecurityType::VncAuth);
-    }
-    if has_pass && types.contains(&SecurityType::VeNCrypt) {
-        // VeNCrypt 的 TlsVnc/X509Vnc 子类型只需密码（DES 挑战应答），无需用户名。
-        return Ok(SecurityType::VeNCrypt);
-    }
-    if types.contains(&SecurityType::None) {
-        return Ok(SecurityType::None);
-    }
-    if !has_user && !has_pass && types.contains(&SecurityType::VeNCrypt) {
-        // 匿名接入：VeNCrypt 的 TlsNone/X509None 子类型不需要凭证。
-        return Ok(SecurityType::VeNCrypt);
-    }
-    if has_pass && types.contains(&SecurityType::Tls) {
-        // TLS 升级后服务器会重新提供安全类型列表（可能含 VNC Auth / VeNCrypt）。
-        return Ok(SecurityType::Tls);
-    }
-    Err(DomainError::protocol(
-        "vnc",
-        format!(
-            "服务器安全类型 {offered} 与提供的凭证不匹配（用户名: {has_user}, 密码: {has_pass}）"
-        ),
-    ))
+    security_candidates(supported, creds)
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            DomainError::protocol(
+                "vnc",
+                format!(
+                    "服务器安全类型 {offered} 与提供的凭证不匹配（用户名: {has_user}, 密码: {has_pass}）"
+                ),
+            )
+        })
 }
 
 /// 依据凭证与服务器提供的 VeNCrypt 子类型列表，选出最安全的可用子类型。
 ///
-/// 优先级（对称地先 X509、再 TLS、最后明文通道）：
-/// - 用户名 + 密码：`X509Plain > TlsPlain > Plain > X509Vnc > TlsVnc`
-///   —— 前三者把凭据作为字符串明文发送（通道可加密），后两者走 DES 挑战应答；
+/// 优先级（先加密通道、最后才回退无 TLS 的 Plain 明文）：
+/// - 用户名 + 密码：`X509Plain > TlsPlain > X509Vnc > TlsVnc > Plain`
+///   —— Plain 家族把凭据作为字符串发送，只有在前两者都不可用时才考虑；
+///   Vnc 家族走 DES 挑战应答，但至少有 TLS 保护；
 /// - 仅密码：`X509Vnc > TlsVnc` —— VNC Auth 不需要用户名；
 /// - 无凭证：`X509None > TlsNone` —— 匿名 TLS，不做任何凭证交换。
 pub fn choose_vencrypt_subtype(offered: &[u32], creds: &VncCredentials) -> Result<VeNCryptSubtype> {
@@ -231,7 +280,7 @@ pub fn choose_vencrypt_subtype(offered: &[u32], creds: &VncCredentials) -> Resul
     let has = |s: S| offered.contains(&(s as u32));
 
     let chosen = if has_user && has_pass {
-        [S::X509Plain, S::TlsPlain, S::Plain, S::X509Vnc, S::TlsVnc]
+        [S::X509Plain, S::TlsPlain, S::X509Vnc, S::TlsVnc, S::Plain]
             .into_iter()
             .find(|&s| has(s))
     } else if has_pass {
@@ -431,26 +480,59 @@ mod tests {
             password: Some("secret".into()),
         };
         let none = VncCredentials::default();
-        // 有用户名+密码 → 优先 VeNCrypt
+        // 有用户名+密码 → 优先 VeNCrypt（即使同时提供 None）
         assert_eq!(
             choose_security(&[1, 2, 19], &user_pw).unwrap(),
             SecurityType::VeNCrypt
         );
-        // 仅密码 → VNC Auth；若服务器只提供 VeNCrypt，则走其 Vnc 子类型
+        // 仅密码 → 优先 VeNCrypt，其次 TLS，绝不在有 TLS 时选 DES VncAuth
+        assert_eq!(choose_security(&[19], &pw).unwrap(), SecurityType::VeNCrypt);
+        assert_eq!(
+            choose_security(&[2, 19], &pw).unwrap(),
+            SecurityType::VeNCrypt
+        );
+        assert_eq!(choose_security(&[2, 18, 19], &pw).unwrap(), SecurityType::VeNCrypt);
+        assert_eq!(choose_security(&[2, 18], &pw).unwrap(), SecurityType::Tls);
+        // 只有无 TLS 的 VNC Auth 时，带密码仍可使用（但不会选 None）
         assert_eq!(
             choose_security(&[1, 2], &pw).unwrap(),
             SecurityType::VncAuth
         );
+        // 有凭证但服务器只提供 None → 作为最后兜底仍允许连接（旧设备兼容），
+        // 但候选顺序中永远排在最后。
+        assert_eq!(choose_security(&[1], &pw).unwrap(), SecurityType::None);
+        assert_eq!(choose_security(&[1], &user_pw).unwrap(), SecurityType::None);
         assert_eq!(
-            choose_security(&[2, 19], &pw).unwrap(),
-            SecurityType::VncAuth
+            security_candidates(&[1, 2, 18, 19], &pw),
+            vec![
+                SecurityType::VeNCrypt,
+                SecurityType::Tls,
+                SecurityType::VncAuth,
+                SecurityType::None
+            ]
         );
-        assert_eq!(choose_security(&[19], &pw).unwrap(), SecurityType::VeNCrypt);
-        // 无凭证 → None（若同时提供 VeNCrypt，仍优先 None）
+        assert_eq!(
+            security_candidates(&[1, 2, 18, 19], &user_pw),
+            vec![
+                SecurityType::VeNCrypt,
+                SecurityType::Tls,
+                SecurityType::VncAuth,
+                SecurityType::None
+            ]
+        );
+        // 无凭证：优先 VeNCrypt，其次 TLS，最后才 None
+        assert_eq!(
+            choose_security(&[1, 2, 19], &none).unwrap(),
+            SecurityType::VeNCrypt
+        );
+        assert_eq!(
+            choose_security(&[1, 18], &none).unwrap(),
+            SecurityType::Tls
+        );
         assert_eq!(choose_security(&[1, 2], &none).unwrap(), SecurityType::None);
         assert_eq!(
             choose_security(&[1, 19], &none).unwrap(),
-            SecurityType::None
+            SecurityType::VeNCrypt
         );
         // 只提供 VeNCrypt 且无凭证 → 走匿名 TLS 子类型
         assert_eq!(
@@ -459,8 +541,20 @@ mod tests {
         );
         // 服务器只给 TLS 时作为前置升级路径（升级后重新列表）
         assert_eq!(choose_security(&[18], &pw).unwrap(), SecurityType::Tls);
-        // 凭证与服务器能力不匹配 → 明确报错
+        assert_eq!(choose_security(&[18], &none).unwrap(), SecurityType::Tls);
+        // 凭证与服务器能力不匹配 → 明确报错（例如只有 VncAuth 但未提供密码）
         assert!(choose_security(&[99], &pw).is_err());
+        assert!(choose_security(&[2], &none).is_err());
+        assert!(choose_security(&[2], &VncCredentials {
+            username: Some("only-user".into()),
+            password: None,
+        })
+        .is_err());
+        // 候选顺序：无凭证时无 VncAuth 候选
+        assert_eq!(
+            security_candidates(&[1, 2, 18, 19], &none),
+            vec![SecurityType::VeNCrypt, SecurityType::Tls, SecurityType::None]
+        );
     }
 
     #[test]
@@ -482,6 +576,24 @@ mod tests {
         assert_eq!(
             choose_vencrypt_subtype(&[256, 259, 262], &user_pw).unwrap(),
             S::X509Plain
+        );
+        // TLS+Vnc 家族优先于无 TLS 的 Plain 明文凭证。
+        assert_eq!(
+            choose_vencrypt_subtype(&[256, 258, 261], &user_pw).unwrap(),
+            S::X509Vnc
+        );
+        assert_eq!(
+            choose_vencrypt_subtype(&[256, 258], &user_pw).unwrap(),
+            S::TlsVnc
+        );
+        // 只有 Plain（无任何加密通道）才回退 Plain。
+        assert_eq!(
+            choose_vencrypt_subtype(&[256], &user_pw).unwrap(),
+            S::Plain
+        );
+        assert_eq!(
+            choose_vencrypt_subtype(&[256, 259], &user_pw).unwrap(),
+            S::TlsPlain
         );
         // 凭据齐全但服务器只提供 DES 家族（曾经的缺口）。
         assert_eq!(
@@ -518,14 +630,28 @@ mod tests {
     }
 
     #[test]
-    fn tls_policy_default_is_backward_compatible() {
-        // 默认值必须是 AcceptAny，老调用方（含 app）无需改动。
-        assert_eq!(VncTlsPolicy::default(), VncTlsPolicy::AcceptAny);
+    fn tls_policy_default_is_secure() {
+        // 默认必须严格校验系统根证书与主机名，不能静默接受任意证书。
+        assert_eq!(VncTlsPolicy::default(), VncTlsPolicy::SystemRoots);
         assert_ne!(VncTlsPolicy::AcceptAny, VncTlsPolicy::SystemRoots);
         assert!(matches!(
             VncTlsPolicy::Pinned(vec![vec![1, 2, 3]]),
             VncTlsPolicy::Pinned(ref v) if v.len() == 1
         ));
+        // 配置映射：旧配置空串保持兼容（AcceptAny）；显式 systemRoots 才严格校验。
+        assert_eq!(VncTlsPolicy::from_config_str(""), VncTlsPolicy::AcceptAny);
+        assert_eq!(
+            VncTlsPolicy::from_config_str("acceptAny"),
+            VncTlsPolicy::AcceptAny
+        );
+        assert_eq!(
+            VncTlsPolicy::from_config_str("systemRoots"),
+            VncTlsPolicy::SystemRoots
+        );
+        assert_eq!(
+            VncTlsPolicy::from_config_str("unknown"),
+            VncTlsPolicy::SystemRoots
+        );
     }
 
     #[test]

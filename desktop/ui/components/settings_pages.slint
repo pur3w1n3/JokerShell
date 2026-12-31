@@ -208,6 +208,7 @@ export component SettingsOtherPages inherits VerticalLayout {
     in-out property <string> ai-max-tokens: "4096";
     in-out property <string> ai-system-prompt: "";
     in-out property <string> ai-allowed-hosts: "";
+    in-out property <string> ai-mcp-tool-names: "";
     in-out property <string> ai-max-rounds: "8";
     in-out property <string> ai-max-calls: "16";
     // Mirrors for graphics / MCP / security text fields.
@@ -225,6 +226,7 @@ export component SettingsOtherPages inherits VerticalLayout {
     in-out property <string> mcp-call-args-mirror: "{}";
     in-out property <string> http-host-mirror: "127.0.0.1";
     in-out property <string> http-port-mirror: "18923";
+    in-out property <string> http-local-root-mirror: "";
     in-out property <string> http-tags-mirror: "";
     in-out property <string> http-hosts-mirror: "";
     in-out property <string> mcp-scope-query-mirror: "";
@@ -241,6 +243,7 @@ export component SettingsOtherPages inherits VerticalLayout {
         root.ai-max-tokens = root.ai-form.max-tokens;
         root.ai-system-prompt = root.ai-form.system-prompt;
         root.ai-allowed-hosts = root.ai-form.allowed-hosts;
+        root.ai-mcp-tool-names = root.ai-form.mcp-tool-names;
         root.ai-max-rounds = root.ai-form.max-rounds;
         root.ai-max-calls = root.ai-form.max-calls;
     }
@@ -259,6 +262,7 @@ export component SettingsOtherPages inherits VerticalLayout {
         root.mcp-call-args-mirror = root.mcp-form.call-args;
         root.http-host-mirror = root.mcp-form.http-host;
         root.http-port-mirror = root.mcp-form.http-port;
+        root.http-local-root-mirror = root.mcp-form.http-local-root;
         root.http-tags-mirror = root.mcp-form.http-allowed-tags;
         root.http-hosts-mirror = root.mcp-form.http-allowed-hosts;
         root.mcp-scope-query-mirror = root.mcp-form.scope-query;
@@ -728,7 +732,6 @@ export component SettingsOtherPages inherits VerticalLayout {
 
             Text { text: "供应商协议"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
             HorizontalLayout {
-                alignment: start;
                 width: parent.width;
                 spacing: 6px;
                 cross-axis-alignment: center;
@@ -911,7 +914,6 @@ export component SettingsOtherPages inherits VerticalLayout {
 
             Text { text: "思考强度（Thinking / Reasoning Effort）"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
             HorizontalLayout {
-                alignment: start;
                 width: parent.width;
                 spacing: 6px;
                 cross-axis-alignment: center;
@@ -956,7 +958,6 @@ export component SettingsOtherPages inherits VerticalLayout {
             }
 
             HorizontalLayout {
-                alignment: start;
                 width: parent.width;
                 spacing: 8px;
                 cross-axis-alignment: center;
@@ -1031,6 +1032,11 @@ export component SettingsOtherPages inherits VerticalLayout {
                     clicked => { root.ai-toggle("action_list_sessions", !root.ai-form.allow-list-sessions); }
                 }
                 CheckRow {
+                    label: "列连接配置";
+                    checked: root.ai-form.allow-list-profiles;
+                    clicked => { root.ai-toggle("action_list_profiles", !root.ai-form.allow-list-profiles); }
+                }
+                CheckRow {
                     label: "列文件";
                     checked: root.ai-form.allow-file-list;
                     clicked => { root.ai-toggle("action_file_list", !root.ai-form.allow-file-list); }
@@ -1040,6 +1046,16 @@ export component SettingsOtherPages inherits VerticalLayout {
                     checked: root.ai-form.allow-file-read;
                     clicked => { root.ai-toggle("action_file_read", !root.ai-form.allow-file-read); }
                 }
+            }
+            Text { text: "允许的 MCP 工具（逗号分隔；* = 全部；受限策略下留空 = 不调用 MCP）"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+            TextField {
+                horizontal-stretch: 1;
+                height: 30px;
+                mono: true;
+                font-size: 12;
+                placeholder: "* 或 server:tool, tool_name";
+                text <=> root.ai-mcp-tool-names;
+                edited(t) => { root.ai-field-edited("mcp_tool_names", t); }
             }
             CheckRow {
                 label: "写操作需确认（写终端等动作由后端弹出确认框，不静默执行）";
@@ -1145,6 +1161,10 @@ export component SettingsOtherPages inherits VerticalLayout {
                 Chip { label: "VS Code"; active: root.mcp-form.client-kind == 3; clicked => { root.extra-action("mcp:config-mode", "0"); root.extra-action("mcp:client-kind", "3"); } }
                 Chip { label: "通用 JSON"; active: root.mcp-form.client-kind == 4; clicked => { root.extra-action("mcp:config-mode", "0"); root.extra-action("mcp:client-kind", "4"); } }
                 Chip { label: "复制配置"; clicked => { root.extra-action("mcp:copy-config", ""); } }
+                if root.mcp-form.http-has-token && root.mcp-form.http-visible-token == "" : Chip {
+                    label: "查看历史 Token";
+                    clicked => { if (!root.mcp-form.http-busy) { root.extra-action("mcp-http:reveal", ""); } }
+                }
             }
             Rectangle {
                 width: parent.width;
@@ -1311,9 +1331,29 @@ export component SettingsOtherPages inherits VerticalLayout {
             }
             Text { text: root.grant-desc(root.mcp-form.http-grant-level); font-size: 10.5px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
             CheckRow {
-                label: "允许访问默认授权目录（调用 MCP 的目录）外的本机路径（local-fs；应用 data/ 与日志始终拒绝）";
+                label: "允许访问默认授权目录（MCP 工作目录）外的本机路径（local-fs；应用 data/ 与日志始终拒绝）";
                 checked: root.mcp-form.http-allow-local-fs;
                 clicked => { root.extra-action("mcp-http:toggle-local-fs", ""); }
+            }
+            VerticalLayout {
+                alignment: start;
+                width: parent.width;
+                spacing: 3px;
+                Text {
+                    text: "MCP 本机文件默认工作目录（相对路径以此为基准；留空 = 系统临时目录下 JokerShell_TmpData，绝不落到安装目录；内置 HTTP 服务无法通过 roots/list 感知客户端 workspace，建议在此显式指定项目目录）";
+                    font-size: 10px * Theme.text-scale;
+                    color: Theme.txt3;
+                    wrap: word-wrap;
+                }
+                TextField {
+                    horizontal-stretch: 1;
+                    height: 29px;
+                    mono: true;
+                    font-size: 11.5;
+                    text <=> root.http-local-root-mirror;
+                    placeholder: "绝对路径，例如 E:/work（留空使用系统临时目录/JokerShell_TmpData）";
+                    edited(t) => { root.extra-edit("mcp-http:local-root", t); }
+                }
             }
             Text { text: "方式一：授权标签（逗号或换行分隔；留空=不限，用于生成 --mcp-allow tag:<分组>）"; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; }
             TextArea {
@@ -1424,8 +1464,9 @@ export component SettingsOtherPages inherits VerticalLayout {
                         if root.mcp-form.http-visible-token != "" : Chip { label: "复制 Token"; clicked => { root.extra-action("mcp-http:copy-token", ""); } }
                         if root.mcp-form.http-visible-token != "" : Chip { label: "隐藏"; clicked => { root.extra-action("mcp-http:hide-token", ""); } }
                     }
-                    if root.mcp-form.http-has-token : Text { text: "已保存 Token（掩码）：" + root.mcp-form.http-token-mask; font-family: "Consolas"; font-size: 10.5px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
-                    if !root.mcp-form.http-has-token : Text { text: "尚未生成 Token；首次启动 HTTP 服务或轮换 Token 时自动生成并加密保存到凭证保险库。"; font-size: 10px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
+                    if root.mcp-form.http-token-locked : Text { text: "保险库已锁定，无法读取 Token" + (root.mcp-form.http-token-error == "" ? "" : "（" + root.mcp-form.http-token-error + "）") + "；解锁后可用。"; font-size: 10px * Theme.text-scale; color: Theme.warn; wrap: word-wrap; }
+                    if root.mcp-form.http-has-token && !root.mcp-form.http-token-locked : Text { text: "已保存 Token（掩码）：" + root.mcp-form.http-token-mask; font-family: "Consolas"; font-size: 10.5px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
+                    if !root.mcp-form.http-has-token && !root.mcp-form.http-token-locked : Text { text: "尚未生成 Token；首次启动 HTTP 服务或轮换 Token 时自动生成并加密保存到凭证保险库。"; font-size: 10px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
                     if root.mcp-form.http-visible-token != "" : Rectangle {
                         width: parent.width;
                         height: vis-token.height + 14px;
@@ -1523,7 +1564,6 @@ export component SettingsOtherPages inherits VerticalLayout {
             spacing: 8px;
 
             HorizontalLayout {
-                alignment: start;
                 cross-axis-alignment: center;
                 spacing: 8px;
                 Text { text: "本机加密保险库"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
@@ -1652,7 +1692,6 @@ export component SettingsOtherPages inherits VerticalLayout {
             }
 
             if root.vault-mode == "vault" && root.vault-unlocked : HorizontalLayout {
-                alignment: start;
                 cross-axis-alignment: center;
                 spacing: 8px;
                 Chip {
@@ -2155,20 +2194,39 @@ export component SettingsOtherPages inherits VerticalLayout {
             spacing: 7px;
             HorizontalLayout {
                 alignment: start;
-                spacing: 12px;
+                spacing: 14px;
                 cross-axis-alignment: center;
-                // 关于页吉祥物：原版 Mascot state="cheer" size=64
-                Mascot {
-                    state: "cheer";
-                    size: 64px;
+                BrandBadge {
+                    size: 58px;
                 }
                 VerticalLayout {
-                    alignment: start;
-                    spacing: 3px;
-                    Text { text: "JokerShell"; font-size: 16px * Theme.text-scale; font-weight: 700; color: Theme.txt1; }
-                    Text { text: "版本 " + root.about-form.version + " · 原生桌面预览"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
-                    Text { text: root.about-form.build-info; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
-                    Text { text: "面向运维的远程连接工作台"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                    alignment: center;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        cross-axis-alignment: center;
+                        Text { text: "JokerShell"; font-size: 17px * Theme.text-scale; font-weight: 700; color: Theme.txt1; }
+                        Rectangle {
+                            height: 20px;
+                            width: ver-pill.width + 14px;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.accent.with-alpha(0.45);
+                            background: Theme.accent-dim;
+                            ver-pill := Text {
+                                x: 7px;
+                                y: (parent.height - self.height) / 2;
+                                text: root.about-form.version;
+                                font-family: "Consolas";
+                                font-size: 10.5px * Theme.text-scale;
+                                font-weight: 600;
+                                color: Theme.accent;
+                            }
+                        }
+                    }
+                    Text { text: "本地优先、跨平台的远程连接工作台与 AI 运维助手"; font-size: 11.5px * Theme.text-scale; color: Theme.txt2; }
+                    Text { text: root.about-form.build-info; font-family: "Consolas"; font-size: 10.5px * Theme.text-scale; color: Theme.txt3; }
                 }
             }
             Rectangle { height: 3px; }
@@ -2260,7 +2318,7 @@ export component SettingsOtherPages inherits VerticalLayout {
                         height: arch.preferred-height;
                         x: 10px; y: 10px; width: parent.width - 20px; spacing: 4px;
                         Text { text: "技术架构"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
-                        Text { text: "Rust 异步核心（tokio + EventBus）+ 共享应用服务 + Slint 原生桌面；终端由 slint-term 驱动，图形由 jsh-frame-view 驱动。"; font-size: 10.5px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
+                        Text { text: "Rust 异步核心（Tokio + EventBus）+ 共享应用服务 + Slint 原生桌面；终端由 jsh-terminal-view 驱动，图形由 jsh-frame-view 驱动。"; font-size: 10.5px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
                     }
                 }
                 Rectangle {
@@ -2275,7 +2333,7 @@ export component SettingsOtherPages inherits VerticalLayout {
                         height: proto-sum.preferred-height;
                         x: 10px; y: 10px; width: parent.width - 20px; spacing: 4px;
                         Text { text: "多协议支持"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
-                        Text { text: "SSH / SFTP、RDP（TLS + CredSSP NLA）、VNC（RFB / VeNCrypt）、FTP / FTPS、SMB、Telnet 与本机终端。"; font-size: 10.5px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
+                        Text { text: "SSH / SFTP、容器与 Kubernetes、RDP（TLS + CredSSP NLA）、VNC（RFB / VeNCrypt）、FTP / FTPS、SMB / WMI、Telnet、串口与本机终端。"; font-size: 10.5px * Theme.text-scale; color: Theme.txt2; wrap: word-wrap; }
                     }
                 }
             }

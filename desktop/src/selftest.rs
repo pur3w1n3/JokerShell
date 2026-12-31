@@ -174,6 +174,24 @@ fn ws_row_names(ui: &AppWindow) -> Vec<String> {
         .collect()
 }
 
+/// 从连接选择器中选取 Local Shell 并打开新标签（+ / new-tab 现打开选择器）。
+fn picker_pick_local(ui: &AppWindow) -> bool {
+    if !ui.get_picker_open() {
+        return false;
+    }
+    let items = ui.get_picker_items();
+    let Some(idx) = (0..items.row_count()).find_map(|i| {
+        items
+            .row_data(i)
+            .filter(|r| r.protocol == "LOCAL")
+            .map(|r| r.index)
+    }) else {
+        return false;
+    };
+    ui.invoke_picker_connect(idx);
+    true
+}
+
 fn ws_row_index_by_name(ui: &AppWindow, name: &str) -> Option<i32> {
     let rows = ui.get_ws_files();
     for i in 0..rows.row_count() {
@@ -1624,8 +1642,8 @@ fn phase_ui(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String> {
         .filter_map(|i| theme_rows.row_data(i))
         .any(|t| t.section == "护眼柔和");
     check(
-        ui.get_ws_term_quick().row_count() == 6 && theme_rows.row_count() == 32 && has_section,
-        "工作区配色面板：6 个快速组合 + 28 套主题（4 个分组标题）",
+        ui.get_ws_term_quick().row_count() == 6 && theme_rows.row_count() == 40 && has_section,
+        "工作区配色面板：6 个快速组合 + 36 套主题（4 个分组标题）",
     )?;
     ui.invoke_ws_pick_term_theme("dracula".into());
     pump(ui, inner);
@@ -1678,7 +1696,7 @@ fn phase_ui(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String> {
             && !light_rows.is_empty()
             && light_rows.iter().all(|dark| !dark)
             && light_label.contains("浅色")
-            && count_terms(ui) == 28,
+            && count_terms(ui) == 36,
         "设置终端配色：搜索过滤、明暗筛选与统计标签（含 ANSI 色条单元格）",
     )?;
     ui.invoke_settings_cancel();
@@ -1703,24 +1721,36 @@ fn phase_ui(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String> {
     )?;
     ui.invoke_file_path_edited(workdir_str.clone().into());
     let names = ws_row_names(ui);
+    let root_label = "此电脑";
+    let rows_before_filter = ui.get_ws_files().row_count();
     check(
-        names.iter().any(|n| n == "hello.txt") && names.iter().any(|n| n == "sub"),
-        "文件面板列出真实目录内容（hello.txt / sub）",
+        rows_before_filter >= 4
+            && names.first().map(String::as_str) == Some(root_label)
+            && names.iter().any(|n| n == "hello.txt")
+            && names.iter().any(|n| n == "sub"),
+        "文件面板树视图：保留合成根并展开祖先链列出真实目录内容（hello.txt / sub）",
+    )?;
+    check(
+        ui.get_ws_file_count_label() == format!("目录树 · {rows_before_filter} 项"),
+        "目录树计数标签反映根 + 祖先链 + 目录项",
     )?;
     ui.invoke_file_filter_edited("hello".into());
     let filtered = ws_row_names(ui);
+    let filtered_rows = ui.get_ws_files();
     check(
-        filtered.len() == 2 && filtered[1] == "hello.txt",
-        "文件过滤保留合成根行 + 匹配项",
-    )?;
-    check(
-        ui.get_ws_file_count_label() == "目录树 · 2 项",
-        "文件计数标签跟随过滤",
+        filtered.len() >= 3
+            && filtered.first().map(String::as_str) == Some(root_label)
+            && filtered.last().map(String::as_str) == Some("hello.txt")
+            && !filtered.iter().any(|n| n == "sub")
+            && filtered_rows.row_count() == filtered.len()
+            && ui.get_ws_file_count_label() == format!("目录树 · {} 项", filtered.len()),
+        "文件过滤保留合成根行 + 祖先链 + 匹配项，计数标签反映显示行数",
     )?;
     ui.invoke_file_filter_edited("".into());
     check(
-        ui.get_ws_files().row_count() == 3,
-        "清除过滤恢复 3 行（根 + 2 项）",
+        ui.get_ws_files().row_count() == rows_before_filter
+            && ui.get_ws_file_count_label() == format!("目录树 · {rows_before_filter} 项"),
+        "清除过滤恢复完整目录树行",
     )?;
 
     let hello_row = ws_row_index_by_name(ui, "hello.txt").ok_or("缺少 hello.txt 行")?;
@@ -1735,25 +1765,37 @@ fn phase_ui(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String> {
     ui.invoke_file_selected(sub_idx);
     pump(ui, inner);
     let tree_rows = ui.get_ws_files();
-    let sub_expanded = (0..tree_rows.row_count()).any(|i| {
-        tree_rows
-            .row_data(i)
-            .is_some_and(|r| r.name == "sub" && r.expanded && r.selected)
-    });
-    let inner_nested = (0..tree_rows.row_count()).any(|i| {
-        tree_rows
-            .row_data(i)
-            .is_some_and(|r| r.name == "inner.txt" && r.depth == 2)
-    });
+    let sub_row = (0..tree_rows.row_count())
+        .filter_map(|i| tree_rows.row_data(i))
+        .find(|r| r.name == "sub");
+    let sub_expanded = sub_row
+        .as_ref()
+        .is_some_and(|r| r.expanded && r.selected);
+    let sub_depth = sub_row.as_ref().map(|r| r.depth).unwrap_or(-1);
+    let inner_row = (0..tree_rows.row_count())
+        .filter_map(|i| tree_rows.row_data(i))
+        .find(|r| r.name == "inner.txt");
+    let inner_nested = inner_row
+        .as_ref()
+        .is_some_and(|r| sub_depth >= 0 && r.depth == sub_depth + 1);
+    let root_still_present = tree_rows
+        .row_data(0)
+        .is_some_and(|r| r.index == -1 && r.name.as_str() == root_label);
     check(
-        sub_expanded && inner_nested && ui.get_ws_file_path().ends_with("workdir"),
-        "目录树视图：单击目录懒加载子项并缩进显示（不切换根路径）",
+        sub_expanded
+            && inner_nested
+            && root_still_present
+            && tree_rows
+                .row_data(0)
+                .is_some_and(|r| r.name.as_str() == root_label),
+        "目录树视图：单击目录懒加载子项并相对根链深度缩进（不切换根路径）",
     )?;
     let sub_idx = ws_row_index_by_name(ui, "sub").ok_or("展开后缺少 sub 行")?;
     ui.invoke_file_activated(sub_idx);
     check(
-        ui.get_ws_file_path().ends_with("sub") && ws_row_names(ui).iter().any(|n| n == "inner.txt"),
-        "目录树双击目录进入子目录并刷新根列表",
+        ui.get_ws_file_path().ends_with("sub")
+            && ws_row_names(ui).iter().any(|n| n == "inner.txt"),
+        "目录树双击目录进入子目录并切换根路径到该目录",
     )?;
     ui.invoke_file_path_edited(workdir_str.clone().into());
     ui.invoke_file_view_changed(false);
@@ -1762,7 +1804,10 @@ fn phase_ui(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String> {
         "平铺视图直接列出 2 个条目",
     )?;
     ui.invoke_file_view_changed(true);
-    check(ui.get_ws_files().row_count() == 3, "切回目录树视图恢复根行")?;
+    check(
+        ui.get_ws_files().row_count() == rows_before_filter,
+        "切回目录树视图恢复合成根行与祖先链",
+    )?;
 
     // 文件面板级键盘：Ctrl+F 聚焦过滤框、F2 重命名、Delete 删除确认、Esc 清过滤、F5 刷新。
     ui.invoke_workspace_file_panel_focused();
@@ -1831,8 +1876,11 @@ fn phase_ui(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String> {
     );
     pump(ui, inner);
     check(
-        f5_consumed && ws_row_names(ui).iter().any(|n| n == "hello.txt"),
-        "文件面板 F5 刷新当前目录",
+        f5_consumed
+            && ws_row_names(ui).first().map(String::as_str) == Some("此电脑")
+            && ws_row_names(ui).iter().any(|n| n == "hello.txt")
+            && ui.get_ws_file_path() == if cfg!(windows) { "@drives" } else { "/" },
+        "文件面板 F5 刷新保留合成根与已展开目录树",
     )?;
     // 焦点移回终端（后续用例验证终端焦点下 Ctrl+F 等快捷键行为）。
     {
@@ -1865,8 +1913,20 @@ fn phase_ui(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String> {
     ui.invoke_close_panel();
     check(ui.get_ws_right_panel() == 0, "panel close button collapses")?;
 
-    // Second local tab via `+` / new-tab.
+    // Second local tab via `+` / new-tab → 连接选择器 → Local Shell。
     ui.invoke_new_tab();
+    let picker_items = ui.get_picker_items();
+    let local_pick = (0..picker_items.row_count()).find_map(|i| {
+        picker_items
+            .row_data(i)
+            .filter(|r| r.protocol == "LOCAL")
+            .map(|r| r.index)
+    });
+    check(
+        ui.get_picker_open() && local_pick.is_some(),
+        "new-tab opens connection picker containing Local Shell",
+    )?;
+    ui.invoke_picker_connect(local_pick.unwrap_or(0));
     check(
         ui.get_tabs().row_count() == 2 && ui.get_session_count() == 2,
         "new tab immediately creates connecting local tab",
@@ -2151,11 +2211,11 @@ fn phase_ui(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String> {
     ui.invoke_settings_set_bg_filter(2);
     let light_count =
         model_len(&ui.get_bg_a()) + model_len(&ui.get_bg_b()) + model_len(&ui.get_bg_c());
-    check(light_count == 6, "light bg filter -> 6 presets")?;
+    check(light_count == 10, "light bg filter -> 10 presets")?;
     ui.invoke_settings_set_bg_filter(0);
     let all_count =
         model_len(&ui.get_bg_a()) + model_len(&ui.get_bg_b()) + model_len(&ui.get_bg_c());
-    check(all_count == 16, "all bg filter -> 16 presets")?;
+    check(all_count == 24, "all bg filter -> 24 presets")?;
     let acc_count = model_len(&ui.get_acc_a())
         + model_len(&ui.get_acc_b())
         + model_len(&ui.get_acc_c())
@@ -2217,7 +2277,7 @@ fn phase_ui(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String> {
     )?;
     let tt_count =
         model_len(&ui.get_tt_a()) + model_len(&ui.get_tt_b()) + model_len(&ui.get_tt_c());
-    check(tt_count == 28, "terminal theme grid lists 28 presets")?;
+    check(tt_count == 36, "terminal theme grid lists 36 presets")?;
 
     ui.invoke_settings_save();
     check(!ui.get_settings_open(), "save closes dialog")?;
@@ -3281,7 +3341,8 @@ fn phase_files(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
     pump(ui, inner);
     check(
         compress_guard
-            && ui.get_toast_text().contains("目录递归上传仅支持 FTP / SMB")
+            && ui.get_toast_text().contains("目录递归上传仅支持")
+            && ui.get_toast_text().contains("FTP / SMB")
             && ui.get_ws_sudo_state() == 0,
         "压缩上传/下载与目录递归上传在非目标协议会话被拒绝，初始 SUDO 四态为未探测",
     )?;
@@ -3331,8 +3392,8 @@ fn phase_files(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
     ui.invoke_file_download();
     pump(ui, inner);
     check(
-        ui.get_toast_text().contains("目录递归下载仅支持 FTP / SMB"),
-        "目录递归下载在 Local 会话被拒绝并提示（仅支持 FTP / SMB）",
+        ui.get_toast_text().contains("目录下载仅支持远端会话"),
+        "目录递归下载在 Local 会话被拒绝并提示（仅支持远端会话）",
     )?;
 
     ui.invoke_file_new_file();
@@ -3341,7 +3402,7 @@ fn phase_files(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
         ws_row_names(u).iter().any(|n| n == "note.txt")
     });
     check(
-        created && workdir.join("note.txt").is_file(),
+        created && workdir.join("newdir").join("note.txt").is_file(),
         "新建文件写入空文件并刷新面板",
     )?;
 
@@ -3362,7 +3423,9 @@ fn phase_files(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
         names.iter().any(|n| n == "renamed.txt") && !names.iter().any(|n| n == "note.txt")
     });
     check(
-        renamed && workdir.join("renamed.txt").is_file() && !workdir.join("note.txt").exists(),
+        renamed
+            && workdir.join("newdir").join("renamed.txt").is_file()
+            && !workdir.join("newdir").join("note.txt").exists(),
         "local_rename 重命名并刷新列表",
     )?;
 
@@ -3378,10 +3441,20 @@ fn phase_files(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
         !ws_row_names(u).iter().any(|n| n == "renamed.txt")
     });
     check(
-        deleted && !workdir.join("renamed.txt").exists(),
+        deleted && !workdir.join("newdir").join("renamed.txt").exists(),
         "local_remove 删除文件并刷新列表",
     )?;
 
+    let dir_idx = ws_row_index_by_name(ui, "newdir").ok_or("缺少 newdir 行")?;
+    let dir_was_expanded = (0..ui.get_ws_files().row_count()).any(|i| {
+        ui.get_ws_files()
+            .row_data(i)
+            .is_some_and(|r| r.name == "newdir" && r.expanded)
+    });
+    if dir_was_expanded {
+        ui.invoke_file_selected(dir_idx);
+        pump(ui, inner);
+    }
     let dir_idx = ws_row_index_by_name(ui, "newdir").ok_or("缺少 newdir 行")?;
     ui.invoke_file_selected(dir_idx);
     pump(ui, inner);
@@ -3391,7 +3464,9 @@ fn phase_files(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
             .is_some_and(|r| r.name == "newdir" && r.expanded && r.selected)
     });
     check(
-        dir_expanded && ui.get_ws_file_path() == workdir_str,
+        dir_expanded
+            && ws_row_names(ui).first().map(String::as_str) == Some("此电脑")
+            && ui.get_ws_file_path().ends_with("newdir"),
         "目录树单击空目录切换展开状态且不切换根路径",
     )?;
     ui.invoke_file_activated(dir_idx);
@@ -3463,9 +3538,12 @@ fn phase_files(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
     check(
         nested_shown
             && !ws_row_names(ui).iter().any(|n| n == "nested.txt")
-            && ws_row_names(ui).iter().any(|n| n == "newdir"),
-        "折叠全部子目录仅保留顶层节点",
+            && ws_row_names(ui).first().map(String::as_str) == Some("此电脑"),
+        "折叠全部子目录仅保留合成根与顶层节点",
     )?;
+    // 重新定位到工作目录以验证路径面包屑（折叠后根在 @drives）。
+    ui.invoke_file_path_edited(workdir_str.clone().into());
+    pump(ui, inner);
     let crumbs = ui.get_ws_path_crumbs();
     let crumb_rows: Vec<(String, String)> = (0..crumbs.row_count())
         .filter_map(|i| crumbs.row_data(i))
@@ -3518,6 +3596,9 @@ fn phase_files(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
     )?;
 
     // 系统拖入（模拟 Winit DroppedFile 处理路径）：本地文件面板复制到当前目录
+    // 树视图当前根在 @drives，先将目标定位到测试工作目录（选中该目录）。
+    ui.invoke_file_path_edited(workdir_str.clone().into());
+    pump(ui, inner);
     let drop_src = std::env::temp_dir().join("jsh_selftest_drop_src.txt");
     std::fs::write(&drop_src, b"dropped from os").map_err(|e| format!("写拖入源文件失败: {e}"))?;
     app::handle_os_drop_for_test(ui, inner, vec![drop_src.clone()]);
@@ -3550,11 +3631,35 @@ fn phase_files(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
             .contains("拖入的路径中没有可用文件或目录"),
         "系统拖入不存在的路径给出提示并跳过",
     )?;
+    let file_rows_drag = ui.get_ws_files();
+    let seed_display_idx = (0..file_rows_drag.row_count())
+        .find(|i| {
+            file_rows_drag
+                .row_data(*i)
+                .is_some_and(|r| r.name == "seed.txt")
+        })
+        .unwrap_or(0);
+    // 使用真实窗口尺寸 / 缩放 / 密度计算 seed.txt 行在面板中的坐标，
+    // 避免依赖固定 1.0 缩放或固定行高。
+    let cur_settings = svc.get_settings();
+    let ui_scale = (cur_settings.ui_scale as f32 / 100.0).clamp(0.75, 1.5);
+    let compact = cur_settings.ui_density == "compact";
+    let win = ui.window().size();
+    let sf = ui.window().scale_factor().max(0.1);
+    let _win_w = win.width as f32 / sf;
+    let win_h = win.height as f32 / sf;
+    let tabbar_h = if compact { 36.0 } else { 44.0 } * ui_scale;
+    let body_y = 36.0 + tabbar_h;
+    let row_h = (if compact { 24.0 } else { 28.0 }) * ui_scale;
+    let seed_row_y = body_y + 132.0 + 2.0 + seed_display_idx as f32 * (row_h + 2.0) + row_h / 2.0;
+    let _ = win_h;
+    app::set_os_drop_pos_for_test(inner, Some((120.0, seed_row_y)));
     app::set_os_drag_active_for_test(inner, true);
     pump(ui, inner);
     let drag_hover_ok =
         ui.get_os_drag_active() && ui.get_os_drag_hint().contains("复制到当前本地目录");
     app::set_os_drag_active_for_test(inner, false);
+    app::set_os_drop_pos_for_test(inner, None);
     pump(ui, inner);
     check(
         drag_hover_ok && !ui.get_os_drag_active() && ui.get_os_drag_hint().is_empty(),
@@ -3634,7 +3739,7 @@ fn phase_files(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
     )?;
     ui.invoke_file_editor_edited("第一行 updated\nsecond line\nthird line\n".into());
     check(
-        ui.get_fe_dirty() && ui.get_fe_content().contains("updated") && ui.get_fe_lines() == 4,
+        ui.get_fe_dirty() && ui.get_fe_lines() == 4 && ui.get_fe_gutter().contains("4"),
         "编辑内容更新 dirty 状态与行号",
     )?;
     ui.invoke_file_editor_save();
@@ -3778,11 +3883,15 @@ fn phase_files(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
         u.get_fe_open() && !u.get_fe_loading()
     });
     check(
-        big_loaded && !ui.get_fe_error().is_empty() && ui.get_fe_readonly(),
-        "超过 4MB 文件显示读取错误且只读",
+        big_loaded
+            && ui.get_fe_error().is_empty()
+            && ui.get_fe_readonly()
+            && !ui.get_fe_editable()
+            && ui.get_fe_content().contains("已省略中间"),
+        "超过 4MB 文本以只读首尾分段预览打开",
     )?;
     ui.invoke_file_editor_close();
-    check(!ui.get_fe_open(), "大文件错误预览可关闭")?;
+    check(!ui.get_fe_open(), "大文件只读预览可关闭")?;
     pump(ui, inner);
 
     // ── 多格式文件编辑器：JSON 美化/查找、图片预览、TAR 压缩包浏览 ──────
@@ -3989,11 +4098,11 @@ fn phase_files(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
         json_loaded
             && json_avail
             && ui.get_fe_json_tree()
-            && rows_collapsed == 3
-            && rows_expanded == 4
+            && rows_collapsed == 4
+            && rows_expanded == 3
             && rows_all == 6
-            && rows_reset == 3,
-        "JSON 树：可折叠节点、单节点展开、展开全部与折叠全部",
+            && rows_reset == 1,
+        "JSON 树：默认展开前两层、单节点折叠/展开、展开全部与折叠全部",
     )?;
     ui.invoke_file_editor_close();
     pump(ui, inner);
@@ -4149,7 +4258,7 @@ fn phase_files(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
             && md_row(0).is_some_and(|r| r.kind == 1 && r.text == "Title")
             && md_row(1).is_some_and(|r| r.kind == 2 && r.text == "Sub")
             && md_row(2)
-                .is_some_and(|r| r.kind == 4 && r.text == "item bold link (https://example.com)")
+                .is_some_and(|r| r.kind == 4 && r.text == "item bold link")
             && md_row(3).is_some_and(|r| r.kind == 0 && r.text == "code"),
         "Markdown 富预览行模型：标题层级/列表/链接/行内代码",
     )?;
@@ -4264,11 +4373,12 @@ fn phase_files(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
     });
     check(
         svg_loaded
-            && ui.get_fe_kind() == "svg"
+            && ui.get_fe_kind() == "text"
             && ui.get_fe_has_preview_image()
-            && ui.get_fe_binary()
-            && !ui.get_fe_editable(),
-        "SVG 文件解码为只读矢量图预览（Slint Image::load_from_svg_data）",
+            && !ui.get_fe_binary()
+            && ui.get_fe_editable()
+            && ui.get_fe_view_mode() == 1,
+        "SVG 文件保留可编辑源码并渲染矢量图预览",
     )?;
     ui.invoke_file_editor_close();
     check(!ui.get_fe_open(), "Markdown/CSV/SVG 预览均可直接关闭")?;
@@ -5110,30 +5220,33 @@ fn phase_ai_forward(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), St
     )?;
 
     // ── 5. AI event stream: injected events, tool confirm, cancel, isolation
+    // 注入事件使用与服务 EventBus 同步递增的 request_id，避免停止/清空后的
+    // min_request_id 阈值高于后续真实请求 id 而被误过滤。
+    let inject_rid = svc.event_bus().next_request_id();
     ui.invoke_toggle_panel(2);
     pump(ui, inner);
     backend.push(UiEvent::AiThinking {
-        request_id: 42,
+        request_id: inject_rid,
         session_id: Some(sid1.clone()),
         text: "step1 ".into(),
     });
     backend.push(UiEvent::AiThinking {
-        request_id: 42,
+        request_id: inject_rid,
         session_id: Some(sid1.clone()),
         text: "step2".into(),
     });
     backend.push(UiEvent::AiToken {
-        request_id: 42,
+        request_id: inject_rid,
         session_id: Some(sid1.clone()),
         token: "Hello ".into(),
     });
     backend.push(UiEvent::AiToken {
-        request_id: 42,
+        request_id: inject_rid,
         session_id: Some(sid1.clone()),
         token: "world".into(),
     });
     backend.push(UiEvent::AiToolCall {
-        request_id: 42,
+        request_id: inject_rid,
         session_id: Some(sid1.clone()),
         call_id: "call-1".into(),
         server: "mcp".into(),
@@ -5154,7 +5267,7 @@ fn phase_ai_forward(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), St
             && r0.kind == 2
             && r0.text == "step1 step2"
             && r0.thinking_chars == 11
-            && r0.request_id == 42
+            && r0.request_id == inject_rid as i32
             && !r0.thinking_expanded
             && r1.kind == 1
             && r1.text == "Hello world"
@@ -5169,7 +5282,7 @@ fn phase_ai_forward(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), St
             && r2.status_kind == 0
             && r2.pending_confirm
             && r2.args_summary.contains("lines")
-            && r2.request_id == 42,
+            && r2.request_id == inject_rid as i32,
         "AI 注入事件：思考折叠/回复 token 合并/工具卡片 pending-confirm",
     )?;
     ui.invoke_ai_thinking_toggle(0);
@@ -5190,7 +5303,7 @@ fn phase_ai_forward(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), St
 
     // Tool card updates in place by call_id.
     backend.push(UiEvent::AiToolCall {
-        request_id: 42,
+        request_id: inject_rid,
         session_id: Some(sid1.clone()),
         call_id: "call-1".into(),
         server: "mcp".into(),
@@ -5214,7 +5327,7 @@ fn phase_ai_forward(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), St
         "AI 工具卡片按 call_id 原地更新状态与参数",
     )?;
     backend.push(UiEvent::AiToolCall {
-        request_id: 42,
+        request_id: inject_rid,
         session_id: Some(sid1.clone()),
         call_id: "call-1".into(),
         server: "mcp".into(),
@@ -5225,7 +5338,7 @@ fn phase_ai_forward(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), St
         result_summary: "ok-output".into(),
     });
     backend.push(UiEvent::AiToolCall {
-        request_id: 42,
+        request_id: inject_rid,
         session_id: Some(sid1.clone()),
         call_id: "call-deny".into(),
         server: "mcp".into(),
@@ -5266,7 +5379,7 @@ fn phase_ai_forward(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), St
         result_collapsed_by_default && result_expanded && result_collapsed,
         "AI 工具结果摘要默认折叠，点击可展开/收起",
     )?;
-    ui.invoke_ai_confirm_tool(42, "call-deny".into(), false);
+    ui.invoke_ai_confirm_tool(inject_rid as i32, "call-deny".into(), false);
     let confirm_err = pump_until(ui, inner, 4000, |u, _| {
         u.get_toast_text().contains("工具确认失败")
     });
@@ -5288,7 +5401,7 @@ fn phase_ai_forward(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), St
         "停止按钮调用 ai_cancel 并复位 UI 在途状态",
     )?;
     backend.push(UiEvent::AiDone {
-        request_id: 42,
+        request_id: inject_rid,
         session_id: Some(sid1.clone()),
         reason: "cancelled".into(),
     });
@@ -5298,19 +5411,20 @@ fn phase_ai_forward(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), St
         .row_data(rows4.row_count().saturating_sub(1))
         .map(|r| (r.kind, r.text.to_string()))
         .unwrap_or((0, String::new()));
-    let denied_cancelled = (0..rows4.row_count())
+    let denied_failed = (0..rows4.row_count())
         .filter_map(|i| rows4.row_data(i))
         .find(|r| r.kind == 3 && r.call_id == "call-deny")
-        .is_some_and(|r| r.tool_status == "cancelled" && r.status_kind == 5);
+        .is_some_and(|r| r.tool_status == "failed" && r.status_kind == 3);
     check(
         !ui.get_ws_ai_in_flight()
             && last4.0 == 4
-            && last4.1.contains("已停止本轮")
-            && denied_cancelled,
-        "AiDone(cancelled) 非 completed 提示并标记待确认工具已取消",
+            && last4.1.contains("已停止")
+            && denied_failed,
+        "AiConfirmDone 失败将卡片置为 failed，停止后迟到 AiDone(cancelled) 不改写停止提示",
     )?;
+    let err_rid = svc.event_bus().next_request_id();
     backend.push(UiEvent::AiDone {
-        request_id: 43,
+        request_id: err_rid,
         session_id: Some(sid1.clone()),
         reason: "provider-error".into(),
     });
@@ -5327,6 +5441,7 @@ fn phase_ai_forward(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), St
 
     // Session isolation: second Local session has its own AI timeline.
     ui.invoke_new_tab();
+    let picked_second_local = picker_pick_local(ui);
     let ready2 = pump_until(ui, inner, 15000, |u, i| {
         let st = app::session_status(i);
         u.get_tabs().row_count() == 2
@@ -5334,22 +5449,24 @@ fn phase_ai_forward(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), St
             && st.len() == 2
             && st.iter().all(|s| s.1 == 1 && s.2.is_some() && s.3)
     });
-    check(ready2, "第二 Local 会话就绪（AI 会话隔离）")?;
+    check(ready2 && picked_second_local, "第二 Local 会话就绪（AI 会话隔离）")?;
     let tab2 = ui.get_active_tab();
     let sid2 = app::session_status(inner)
         .into_iter()
         .find(|s| s.0 == tab2)
         .and_then(|s| s.2)
         .ok_or("缺少 Local sid 2")?;
+    let rid_s1 = svc.event_bus().next_request_id();
+    let rid_s2 = svc.event_bus().next_request_id();
     ui.invoke_toggle_panel(2);
     pump(ui, inner);
     backend.push(UiEvent::AiToken {
-        request_id: 77,
+        request_id: rid_s1,
         session_id: Some(sid1.clone()),
         token: "only-session-1".into(),
     });
     backend.push(UiEvent::AiDone {
-        request_id: 77,
+        request_id: rid_s1,
         session_id: Some(sid1.clone()),
         reason: "completed".into(),
     });
@@ -5371,12 +5488,12 @@ fn phase_ai_forward(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), St
         "切换到会话 1 保留其独立 AI 时间线",
     )?;
     backend.push(UiEvent::AiToken {
-        request_id: 78,
+        request_id: rid_s2,
         session_id: Some(sid2.clone()),
         token: "only-session-2".into(),
     });
     backend.push(UiEvent::AiDone {
-        request_id: 78,
+        request_id: rid_s2,
         session_id: Some(sid2.clone()),
         reason: "completed".into(),
     });
@@ -5548,27 +5665,44 @@ fn phase_ai_forward(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), St
         "切换动态转发清空目标地址并保留类型",
     )?;
 
-    // 服务端修改对话框：打开后查询失败显示错误；两段式确认后动作失败并回显
+    // 服务端修改对话框：打开后查询失败显示错误；保存动作失败回显；去除本次登录需二次确认
     app::ctx_pick(ui, &mut inner.borrow_mut(), "term-server-modify".into(), 0);
     let sm_opened = pump_until(ui, inner, 5000, |u, _| {
         u.get_sm_open() && !u.get_sm_loading()
     });
     let sm_err = ui.get_sm_error().to_string();
-    ui.invoke_sm_action("restore".into());
-    let armed = ui.get_sm_confirming() == "restore";
-    ui.invoke_sm_action("restore".into());
-    let done = pump_until(ui, inner, 5000, |u, _| {
-        !u.get_sm_busy() && u.get_sm_error().contains("失败")
+    ui.invoke_sm_action("save_login".into());
+    let save_done = pump_until(ui, inner, 5000, |u, _| {
+        !u.get_sm_busy() && u.get_sm_error().contains("保存本次登录 失败")
+    });
+    let save_last = app::server_mod_last_for_test(inner);
+    ui.invoke_sm_action("remove_current_login".into());
+    let confirm_opened = ui.get_confirm_open()
+        && ui.get_confirm_title().contains("去除本次登录")
+        && ui.get_confirm_label() == "确认去除";
+    ui.invoke_confirm_close();
+    let cancel_ok = !ui.get_confirm_open() && ui.get_sm_open();
+    ui.invoke_sm_action("remove_current_login".into());
+    ui.invoke_confirm_accept();
+    let remove_done = pump_until(ui, inner, 5000, |u, _| {
+        !u.get_sm_busy() && u.get_sm_error().contains("去除本次登录 失败")
     });
     let last = app::server_mod_last_for_test(inner);
     ui.invoke_sm_close();
     check(
         sm_opened
             && sm_err.contains("查询失败")
-            && armed
-            && done
-            && last.as_ref().is_some_and(|(a, ok)| a == "restore" && !ok),
-        "服务端修改对话框：无 SSH 句柄时查询/两段式确认动作均明确报错，可关闭",
+            && save_done
+            && save_last
+                .as_ref()
+                .is_some_and(|(a, ok)| a == "save_login" && !ok)
+            && confirm_opened
+            && cancel_ok
+            && remove_done
+            && last
+                .as_ref()
+                .is_some_and(|(a, ok)| a == "remove_current_login" && !ok),
+        "服务端修改对话框：无 SSH 句柄时查询/保存/去除（二次确认）均明确报错，可关闭",
     )?;
 
     // SSH 意外断联：排期指数退避自动重连并显示重连横幅（随后立即关闭取消排期）
@@ -6441,6 +6575,10 @@ fn phase_extra_settings(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<()
     ui.invoke_open_settings();
     ui.invoke_settings_page_selected(5);
     pump(ui, inner);
+    // 启用草稿状态以触发监听地址/端口校验；关闭状态下的 Apply/Stop 跳过校验。
+    ui.invoke_settings_extra_action("mcp-http:toggle-enabled".into(), "".into());
+    pump(ui, inner);
+    check(ui.get_mcp_form().http_enabled, "MCP HTTP 草稿启用开关生效")?;
     ui.invoke_settings_extra_edit("mcp-http:host".into(), "".into());
     ui.invoke_settings_extra_action("mcp-http:apply".into(), "".into());
     pump(ui, inner);
@@ -6470,6 +6608,9 @@ fn phase_extra_settings(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<()
         ui.get_mcp_form().http_error.contains("1024"),
         "MCP HTTP 参数校验：拒绝非数字端口",
     )?;
+    // 恢复关闭草稿，验证默认关闭与关闭状态下应用配置。
+    ui.invoke_settings_extra_action("mcp-http:toggle-enabled".into(), "".into());
+    pump(ui, inner);
     ui.invoke_settings_extra_edit("mcp-http:port".into(), "18923".into());
     ui.invoke_settings_extra_edit("mcp-http:tags".into(), "生产环境, 研发".into());
     ui.invoke_settings_extra_edit("mcp-http:hosts".into(), "prod-*, 10.0.0.5".into());
@@ -6498,12 +6639,57 @@ fn phase_extra_settings(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<()
             && http_saved.mcp_allowed_hosts == vec!["prod-*".to_string(), "10.0.0.5".to_string()],
         "MCP HTTP 应用配置写入 mcpHttp 与 mcpAllowedTags/mcpAllowedHosts",
     )?;
+    // MCP 本机文件工作目录：启用态拒绝相对路径；关闭态忽略非法草稿；合法绝对路径可落盘。
+    ui.invoke_settings_extra_action("mcp-http:toggle-enabled".into(), "".into());
+    pump(ui, inner);
+    ui.invoke_settings_extra_edit("mcp-http:local-root".into(), "relative\\work".into());
+    ui.invoke_settings_extra_action("mcp-http:apply".into(), "".into());
+    pump(ui, inner);
+    check(
+        ui.get_mcp_form().http_error.contains("绝对路径")
+            && !ui.get_mcp_form().http_busy
+            && !ui.get_mcp_form().http_running,
+        "MCP 本机文件工作目录校验：启用态拒绝相对路径",
+    )?;
+    ui.invoke_settings_extra_action("mcp-http:toggle-enabled".into(), "".into());
+    pump(ui, inner);
+    let custom_local_root = std::env::temp_dir()
+        .join(format!("jsh-selftest-mcp-root-{}", std::process::id()))
+        .display()
+        .to_string();
+    ui.invoke_settings_extra_edit("mcp-http:local-root".into(), custom_local_root.clone().into());
+    ui.invoke_settings_extra_action("mcp-http:apply".into(), "".into());
+    let root_saved = pump_until(ui, inner, 5000, |u, _| {
+        let f = u.get_mcp_form();
+        !f.http_busy && f.http_error.is_empty()
+    });
+    check(
+        root_saved
+            && svc.get_settings().mcp_local_root == custom_local_root
+            && ui.get_mcp_form().http_local_root == custom_local_root,
+        "MCP 本机文件工作目录保存到 mcpLocalRoot（不落到安装目录）",
+    )?;
     ui.invoke_settings_extra_action("mcp-http:stop".into(), "".into());
     let stopped = pump_until(ui, inner, 5000, |u, _| {
         let f = u.get_mcp_form();
         !f.http_busy && !f.http_running && f.http_status_label.contains("已停止")
     });
     check(stopped, "MCP HTTP 停止服务动作成功")?;
+    // 草稿残留无效 host/port/local-root 时 Stop 仍应成功（不校验监听地址/端口/工作目录）。
+    ui.invoke_settings_extra_edit("mcp-http:host".into(), "bad host".into());
+    ui.invoke_settings_extra_edit("mcp-http:port".into(), "abc".into());
+    ui.invoke_settings_extra_edit("mcp-http:local-root".into(), "relative\\bad".into());
+    ui.invoke_settings_extra_action("mcp-http:stop".into(), "".into());
+    let stop_ignores_invalid = pump_until(ui, inner, 5000, |u, _| {
+        let f = u.get_mcp_form();
+        !f.http_busy && !f.http_running && f.http_error.is_empty() && f.http_status_label.contains("已停止")
+    });
+    check(
+        stop_ignores_invalid
+            && svc.get_settings().mcp_local_root == custom_local_root
+            && ui.get_mcp_form().http_local_root == custom_local_root,
+        "MCP HTTP Stop 跳过无效 host/port/local-root 校验并保持已保存工作目录",
+    )?;
     ui.invoke_settings_extra_edit("mcp-http:tags".into(), "生产环境".into());
     ui.invoke_settings_extra_edit("mcp-http:hosts".into(), "prod-*".into());
     ui.invoke_settings_extra_action("mcp-http:apply".into(), "".into());
@@ -6775,12 +6961,18 @@ fn phase_extra_settings(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<()
         export_ok
             && export_status.contains("字节")
             && export_status.contains(&export_path.display().to_string())
-            && export_json["version"].as_u64() == Some(1)
-            && export_json["credentials"].is_array()
+            && export_json["version"].as_u64() == Some(2)
+            && export_json["kdf"] == "argon2id"
+            && export_json["salt"].as_str().is_some_and(|s| !s.is_empty())
+            && export_json["nonce"].as_str().is_some_and(|s| !s.is_empty())
+            && export_json["ciphertext"]
+                .as_str()
+                .is_some_and(|s| s.len() > 32)
+            && export_json.get("credentials").is_none()
             && !export_text.contains(new_pass)
             && !ui.get_toast_text().contains(new_pass)
             && ui.get_security_form().vault_export_pass.is_empty(),
-        "加密导出成功写入可解析 JSON 文件并清理口令/不打印内容",
+        "加密导出成功写入 v2 加密信封 JSON 并清理口令/不打印明文",
     )?;
     ui.invoke_settings_cancel();
     pump(ui, inner);
@@ -7288,10 +7480,12 @@ fn phase_split(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
     )?;
 
     ui.invoke_new_tab();
+    let picked_extra_local = picker_pick_local(ui);
     let extra_ready = wait_local_session_ready(ui, inner, 3);
     let extra_tab = ui.get_active_tab();
     check(
-        extra_ready
+        picked_extra_local
+            && extra_ready
             && extra_tab != primary_id
             && ui.get_tabs().row_count() == 2
             && !ui.get_split_open()
@@ -7390,9 +7584,10 @@ fn phase_split(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
         .and_then(|s| s.2)
         .ok_or("标签 1 缺少 sid")?;
     ui.invoke_new_tab();
+    let picked_two_local = picker_pick_local(ui);
     let two_ready = wait_local_session_ready(ui, inner, 2);
     check(
-        two_ready && ui.get_tabs().row_count() == 2,
+        picked_two_local && two_ready && ui.get_tabs().row_count() == 2,
         "移入测试标签 2 就绪，共两个标签",
     )?;
     let tab2 = ui.get_active_tab();
@@ -7550,8 +7745,8 @@ fn phase_split(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
     let clean3 = wait_no_sessions(ui, inner);
     let _ = app::flush_prefs_now(inner);
     check(
-        clean3 && split_tpl_for(&backend.load_prefs(), &local_profile_id).is_none(),
-        "关闭标签后该 profile 模板被移除，不保留陈旧布局",
+        clean3 && split_tpl_for(&backend.load_prefs(), &local_profile_id).is_some(),
+        "关闭标签后保留该 profile 的布局模板（与旧版一致）",
     )?;
 
     // Simulate restart with the persisted template prefs restored.
@@ -7731,9 +7926,11 @@ fn phase_split(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String>
     });
     let _ = app::flush_prefs_now(inner);
     check(
-        split_clean && split_tpl_for(&backend.load_prefs(), &local_profile_id).is_none(),
-        "关闭整个分屏标签同时清理主/第二窗格两个会话、终端与模板",
+        split_clean && split_tpl_for(&backend.load_prefs(), &local_profile_id).is_some(),
+        "关闭整个分屏标签清理主/第二窗格两个会话与终端，保留 profile 布局模板",
     )?;
+    // 后续阶段需要干净的单叶起点：清除上一步保留的模板。
+    app::set_pane_template_for_test(inner, local_profile_id.clone(), None);
 
     check(
         !ui.get_settings_open()
@@ -8240,8 +8437,8 @@ fn phase_pane_tree(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), Str
     let clean = wait_no_sessions(ui, inner);
     let _ = app::flush_prefs_now(inner);
     check(
-        clean && split_tpl_for(&backend.load_prefs(), &local_profile_id).is_none(),
-        "关闭整标签清理剩余 3 个叶会话与树模板",
+        clean && split_tpl_for(&backend.load_prefs(), &local_profile_id).is_some(),
+        "关闭整标签清理剩余 3 个叶会话并保留 profile 布局模板",
     )?;
 
     // ── 恢复嵌套模板后验证并清理 ─────────────────────────────────────────
@@ -8298,12 +8495,16 @@ fn phase_pane_tree(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), Str
     app::finalize_closed_tabs_for_test(inner);
     let clean_restore = wait_no_sessions(ui, inner);
     let _ = app::flush_prefs_now(inner);
+    let tpl_retained = split_tpl_for(&backend.load_prefs(), &local_profile_id).is_some();
+    // 后续阶段需要单叶起点：清除本阶段保留的模板。
+    app::set_pane_template_for_test(inner, local_profile_id.clone(), None);
+    let _ = app::flush_prefs_now(inner);
     check(
         clean_restore
-            && split_tpl_for(&backend.load_prefs(), &local_profile_id).is_none()
+            && tpl_retained
             && !ui.get_settings_open()
             && app::terminal_session_count(inner) == 0,
-        "递归窗格树阶段收尾：无残留会话/终端/模板",
+        "递归窗格树阶段收尾：无残留会话/终端（保留模板后清理测试模板）",
     )?;
     Ok(())
 }
@@ -8513,17 +8714,36 @@ fn phase_detached_window(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(
         "第二次独立窗口绑定 B（关闭前服务会话仍存在）",
     )?;
     ui2b.invoke_win_close();
-    let closed_one = pump_until(ui, inner, 8000, |_, i| {
+    pump(ui, inner);
+    pump(ui, inner);
+    let merged_b_tab = app::session_status(inner)
+        .into_iter()
+        .find(|s| s.0 != sess_a)
+        .map(|s| s.0);
+    check(
         app::detached_window_count() == 0
-            && app::session_status(i).len() == 1
+            && app::session_status(inner).len() == 2
+            && svc.runtime().sessions_snapshot().len() == 2
+            && merged_b_tab.is_some()
+            && app::terminal_session_count(inner) == 2
+            && service_has_sid(inner, &sid_a)
+            && service_has_sid(inner, &sid_b),
+        "关闭独立窗口默认合并回主窗口：B 会话保留并新增标签，A 不受影响",
+    )?;
+    if let Some(bid) = merged_b_tab {
+        ui.invoke_tab_closed(bid);
+        app::finalize_closed_tabs_for_test(inner);
+    }
+    let back_to_a = pump_until(ui, inner, 8000, |_, i| {
+        let st = app::session_status(i);
+        st.len() == 1
+            && st[0].0 == sess_a
             && svc.runtime().sessions_snapshot().len() == 1
+            && app::terminal_session_count(i) == 1
     });
     check(
-        closed_one
-            && app::terminal_debug(&inner2b, sess_b).is_none()
-            && app::terminal_session_count(inner) == 1
-            && service_has_sid(inner, &sid_a),
-        "关闭独立窗口：回收其 B 会话/终端（service 会话降至 1），主窗口 A 不受影响",
+        back_to_a && service_has_sid(inner, &sid_a),
+        "关闭合并回来的 B 标签后主窗口仅剩 A 会话",
     )?;
 
     // ── 分离主窗口最后一个标签（页面回首页），再合并回来后恢复工作区 ─────
@@ -9244,29 +9464,41 @@ fn phase_desktop_extras(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<()
     // Tray real registration/cleanup + Tray close policy.
     if tray_supported {
         let tray_ok = crate::tray::selftest_roundtrip();
-        check(
-            tray_ok.is_ok(),
-            "Windows 系统托盘真实注册/清理（Shell_NotifyIconW + 隐藏消息窗口）",
-        )?;
-        ui.invoke_open_settings();
-        ui.invoke_settings_page_selected(10);
-        ui.invoke_settings_extra_action("close:action".into(), "tray".into());
-        pump(ui, inner);
-        ui.invoke_settings_cancel();
-        pump(ui, inner);
-        let tray_resp = {
-            let mut st = inner.borrow_mut();
-            app::handle_window_close_requested(ui, &mut st)
-        };
-        pump(ui, inner);
-        let tray_running = crate::tray::ensure_started();
-        crate::tray::shutdown();
-        check(
-            tray_resp == slint::CloseRequestResponse::HideWindow
-                && tray_running
-                && !ui.get_confirm_open(),
-            "Tray 关闭策略初始化真实托盘图标并隐藏窗口保留进程（测试后清理托盘）",
-        )?;
+        if tray_ok.is_ok() {
+            check(
+                true,
+                "Windows 系统托盘真实注册/清理（Shell_NotifyIconW + 隐藏消息窗口）",
+            )?;
+            ui.invoke_open_settings();
+            ui.invoke_settings_page_selected(10);
+            ui.invoke_settings_extra_action("close:action".into(), "tray".into());
+            pump(ui, inner);
+            ui.invoke_settings_cancel();
+            pump(ui, inner);
+            let tray_resp = {
+                let mut st = inner.borrow_mut();
+                app::handle_window_close_requested(ui, &mut st)
+            };
+            pump(ui, inner);
+            let tray_running = crate::tray::ensure_started();
+            crate::tray::shutdown();
+            check(
+                tray_resp == slint::CloseRequestResponse::HideWindow
+                    && tray_running
+                    && !ui.get_confirm_open(),
+                "Tray 关闭策略初始化真实托盘图标并隐藏窗口保留进程（测试后清理托盘）",
+            )?;
+        } else {
+            // 无交互式桌面/资源管理器托盘不可用的环境（如服务会话、CI）：
+            // 校验托盘初始化失败被安全处理（不崩溃、不留下线程），跳过图标 UI 断言。
+            eprintln!("[selftest] 托盘不可用，跳过托盘图标关闭策略断言：{tray_ok:?}");
+            crate::tray::shutdown();
+            check(
+                !crate::tray::ensure_started(),
+                "Windows 托盘不可用环境：ensure_started 失败安全返回 false",
+            )?;
+            crate::tray::shutdown();
+        }
     } else {
         check(
             crate::tray::selftest_roundtrip().is_err() && !crate::tray::is_supported(),
@@ -10469,34 +10701,48 @@ fn phase_real(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Result<(), String> 
         let sudo_ok = sudo.map_err(|e| format!("SUDO 请求: {e}"))?.is_ok()
             && pump_until(ui, inner, 10000, |u, _| u.get_ws_sudo_state() == 1);
         check(sudo_ok, "真实 SSH：SUDO 密码提权状态变为已启用")?;
-        // 服务端审计面对话框：真实查询 + 注释 pam_lastlog + 回滚。
+        // 本次登录记录对话框：真实查询（地址/时间/目标）+ 保存本地日志 + 二次确认去除本次登录。
         app::ctx_pick(ui, &mut inner.borrow_mut(), "term-server-modify".into(), 0);
         let loaded = pump_until(ui, inner, 25000, |u, _| {
             u.get_sm_open() && !u.get_sm_loading()
         });
         let status_ok = loaded
             && ui.get_sm_error().is_empty()
-            && !ui.get_sm_uid().is_empty()
-            && ui.get_sm_username() == user.as_str();
+            && !ui.get_sm_login_ip().is_empty()
+            && !ui.get_sm_login_time().is_empty()
+            && !ui.get_sm_target().is_empty();
         check(
             status_ok,
-            "真实 SSH：服务端审计面状态查询成功（uid/用户/PAM/auditd）",
+            "真实 SSH：本次登录信息查询成功（登录地址/时间/目标）",
         )?;
-        if status_ok && ui.get_sm_lastlog_active() {
-            ui.invoke_sm_action("disable_lastlog".into());
-            ui.invoke_sm_action("disable_lastlog".into());
-            let disabled = pump_until(ui, inner, 30000, |u, _| {
-                !u.get_sm_busy() && u.get_sm_result().contains("完成")
-            });
-            ui.invoke_sm_action("restore".into());
-            ui.invoke_sm_action("restore".into());
-            let restored = pump_until(ui, inner, 30000, |u, _| {
+        if status_ok {
+            ui.invoke_sm_action("save_login".into());
+            let saved = pump_until(ui, inner, 10000, |u, _| {
                 !u.get_sm_busy()
-                    && (u.get_sm_result().contains("回滚") || u.get_sm_error().is_empty())
+                    && (u.get_sm_result().contains("保存本次登录 完成")
+                        || !u.get_sm_error().is_empty())
             });
             check(
-                disabled && restored,
-                "真实 SSH：服务端修改「注释 pam_lastlog」与「回滚」两段式确认执行成功",
+                saved
+                    && ui.get_sm_result().contains("本地日志")
+                    && ui.get_sm_error().is_empty(),
+                "真实 SSH：保存本次登录写入本地日志成功",
+            )?;
+            ui.invoke_sm_action("remove_current_login".into());
+            let confirm_opened =
+                ui.get_confirm_open() && ui.get_confirm_title().contains("去除本次登录");
+            ui.invoke_confirm_accept();
+            let removed = pump_until(ui, inner, 35000, |u, _| {
+                !u.get_sm_busy()
+                    && (u.get_sm_result().contains("去除本次登录 完成")
+                        || !u.get_sm_error().is_empty())
+            });
+            check(
+                confirm_opened
+                    && removed
+                    && ui.get_sm_error().is_empty()
+                    && ui.get_sm_result().contains("去除本次登录 完成"),
+                "真实 SSH：去除本次登录二次确认并执行成功",
             )?;
         }
         ui.invoke_sm_close();

@@ -1407,13 +1407,53 @@ fn decode_data_url_image(data_url: &str) -> Option<slint::Image> {
     decode_data_url_image_dims(data_url).map(|(img, _, _)| img)
 }
 
+const MAX_PREVIEW_IMAGE_DIM: u32 = 16384;
+const MAX_PREVIEW_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
+const MAX_PREVIEW_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SVG_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+
+/// 限制大小的图片解码：防止超大尺寸/解压炸弹拖垮 UI 线程。
+fn decode_preview_image_bytes(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PREVIEW_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_PREVIEW_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_PREVIEW_IMAGE_ALLOC_BYTES);
+    reader.limits(limits);
+    let decoded = reader
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == 0 || h == 0 || w > MAX_PREVIEW_IMAGE_DIM || h > MAX_PREVIEW_IMAGE_DIM {
+        return None;
+    }
+    let pixels = (w as u64).checked_mul(h as u64)?;
+    if pixels > MAX_PREVIEW_IMAGE_PIXELS {
+        return None;
+    }
+    let rgba = decoded.to_rgba8();
+    if rgba.as_raw().len() as u64 > MAX_PREVIEW_IMAGE_PIXELS * 4 {
+        return None;
+    }
+    Some(rgba)
+}
+
+fn svg_preview_image(content: &str) -> Option<slint::Image> {
+    if content.len() > MAX_SVG_PREVIEW_BYTES {
+        return None;
+    }
+    slint::Image::load_from_svg_data(content.as_bytes()).ok()
+}
+
 /// 解码 data URL 图片，同时返回原始像素尺寸（图片查看器 1:1 显示用）。
 fn decode_data_url_image_dims(data_url: &str) -> Option<(slint::Image, u32, u32)> {
     let (_, b64) = data_url.split_once(',')?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64.trim())
         .ok()?;
-    let decoded = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let decoded = decode_preview_image_bytes(&bytes)?;
     let (w, h) = decoded.dimensions();
     let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
     buf.make_mut_bytes().copy_from_slice(decoded.as_raw());
@@ -2287,7 +2327,7 @@ fn apply_inspect_result(ed: &mut FileEditorState, dto: jsh_app_service::FileInsp
                 // SVG 保留文本源码（可编辑时支持编辑/高亮/预览来回切换），不再强制只读图片。
                 ed.render_content = render_editor_content(&dto.content);
                 ed.highlight_content = render_code_numbered(&dto.content);
-                if let Ok(img) = slint::Image::load_from_svg_data(dto.content.as_bytes()) {
+                if let Some(img) = svg_preview_image(&dto.content) {
                     ed.preview_image = Some(img);
                     ed.svg_preview = true;
                     ed.view_mode = 1;
@@ -2774,5 +2814,28 @@ fn spawn_file_job_ui(st: &mut Inner, job: FileJob, tab_id: Option<i32>, refresh_
     }
     st.backend.spawn_file_job(token, job);
     token
+}
+
+#[cfg(test)]
+mod preview_image_limit_tests {
+    use super::*;
+
+    #[test]
+    fn preview_image_decode_accepts_small_and_rejects_invalid() {
+        let img = image::RgbaImage::from_pixel(2, 3, image::Rgba([200, 30, 30, 255]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        let decoded = decode_preview_image_bytes(&cursor.into_inner()).unwrap();
+        assert_eq!(decoded.dimensions(), (2, 3));
+        assert!(decode_preview_image_bytes(b"not an image").is_none());
+    }
+
+    #[test]
+    fn svg_preview_rejects_oversized_source() {
+        let huge = "a".repeat(MAX_SVG_PREVIEW_BYTES + 1);
+        assert!(svg_preview_image(&huge).is_none());
+    }
 }
 

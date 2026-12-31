@@ -168,6 +168,23 @@ impl ServiceOptions {
     }
 }
 
+/// 将已存在的目录路径 canonicalize 为绝对规范路径；Windows 下去掉 `\\\\?\\C:` 扩展前缀，
+/// 保持路径展示与已有配置一致。
+fn normalize_existing_dir(path: &Path) -> std::io::Result<PathBuf> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        if let Some(text) = canonical.to_str() {
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                if rest.as_bytes().get(1) == Some(&b':') {
+                    return Ok(PathBuf::from(rest));
+                }
+            }
+        }
+    }
+    Ok(canonical)
+}
+
 /// 服务初始化/启动错误。
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
@@ -241,12 +258,18 @@ impl AppService {
     /// 初始化内容：数据目录、SQLite `jokershell.db`、凭证保险库 / keyring / 内存凭证、
     /// 可选旧数据迁移、`known_hosts`、审计日志、默认 Local Shell 连接、EventBus、
     /// SessionManager、`AppRuntime`（restore_layout + 载入设置并热更新 AI/图形配置）、`AppState`。
-    pub fn new(options: ServiceOptions) -> Result<Self, ServiceError> {
-        let data_dir = options.data_dir.clone();
-        if data_dir.as_os_str().is_empty() {
+    pub fn new(mut options: ServiceOptions) -> Result<Self, ServiceError> {
+        if options.data_dir.as_os_str().is_empty() {
             return Err(ServiceError::Config("data_dir 不能为空".into()));
         }
-        std::fs::create_dir_all(&data_dir)?;
+        // 先规范化为绝对路径并收紧目录权限（Unix 0700），供 MCP 保护路径比较等使用。
+        let data_dir = std::path::absolute(&options.data_dir)?;
+        crate::logging::secure_dir_all(&data_dir)?;
+        let data_dir = normalize_existing_dir(&data_dir)?;
+        options.data_dir = data_dir.clone();
+        // 环境变量/选项必须传入 AppState：不仅启动时不加载，运行期也不得写回 vault.key。
+        let no_auto_unlock =
+            options.no_vault_auto_unlock || std::env::var("JSH_VAULT_NO_AUTOUNLOCK").is_ok();
         // RDP 剪贴板文件默认落地目录（通过进程内状态设置，避免修改全局环境变量）。
         jsh_rdp::set_default_drop_dir(data_dir.join("rdp-drop"));
 
@@ -259,7 +282,10 @@ impl AppService {
             .audit_dir
             .clone()
             .unwrap_or_else(|| data_dir.join("logs"));
-        std::fs::create_dir_all(&audit_dir)?;
+        let audit_dir = std::path::absolute(&audit_dir)?;
+        crate::logging::secure_dir_all(&audit_dir)?;
+        let audit_dir = normalize_existing_dir(&audit_dir)?;
+        options.audit_dir = Some(audit_dir.clone());
 
         let db_path = data_dir.join("jokershell.db");
         let db_existed = db_path.exists();
@@ -322,20 +348,52 @@ impl AppService {
                 }
                 let creds: Arc<dyn jsh_core::CredentialStore> =
                     Arc::new(KeyringCredentialStore::new());
-                (
-                    Arc::new(AppStore::new(sqlite.clone(), sqlite.clone(), creds)),
-                    None,
-                )
+                let store = Arc::new(AppStore::new(sqlite.clone(), sqlite.clone(), creds));
+                // 从 Vault 后端切到 keyring：旧保险库仍存在且可用时，把凭证（含设置密钥）
+                // 两阶段迁移到系统 keyring，避免切换后端后连接密码/API key 丢失。
+                let old_vault = if no_auto_unlock {
+                    Vault::open(&db_path)
+                } else {
+                    Vault::open_with_dk_file(&db_path, data_dir.join("vault.key"))
+                };
+                if let Ok(v) = old_vault {
+                    if !v.is_ready() && v.is_initialized() {
+                        // 若启动时显式提供了主口令，先解锁旧保险库以便完成一次性迁移。
+                        if let Some(pass) = options
+                            .vault_passphrase
+                            .clone()
+                            .or_else(|| std::env::var("JSH_VAULT_PASS").ok())
+                        {
+                            let _ = v.unlock(&pass);
+                        }
+                    }
+                    if v.is_ready() {
+                        let copied =
+                            crate::migrations::migrate_vault_credentials_to_keyring(&store, &v);
+                        if copied > 0 {
+                            tracing::info!("已从保险库迁移 {copied} 条凭证到系统 keyring");
+                        }
+                    } else if v.is_initialized() {
+                        tracing::warn!(
+                            "检测到旧凭证保险库但当前锁定，暂无法迁移到 keyring；请先解锁保险库或使用 vault 后端"
+                        );
+                    }
+                }
+                (store, None)
             }
             CredentialsBackend::Vault | CredentialsBackend::Auto => {
-                let no_auto_unlock = options.no_vault_auto_unlock
-                    || std::env::var("JSH_VAULT_NO_AUTOUNLOCK").is_ok();
                 let opened = if no_auto_unlock {
                     Vault::open(&db_path)
                 } else {
                     Vault::open_with_dk_file(&db_path, data_dir.join("vault.key"))
                 };
                 let vault = Arc::new(opened.map_err(|e| ServiceError::Vault(e.to_string()))?);
+                if no_auto_unlock {
+                    // 禁用自动解锁：清除历史残留的 vault.key，且不加载/采纳它。
+                    if let Err(e) = jsh_store::local_key::clear_dk(&data_dir) {
+                        tracing::warn!("清除本地自动解锁密钥失败: {e}");
+                    }
+                }
                 if !vault.is_initialized() {
                     tracing::warn!("凭证保险库尚未设置主口令：请通过 vault_initialize 初始化");
                 } else if !vault.is_ready() && !no_auto_unlock {
@@ -377,6 +435,9 @@ impl AppService {
         if options.run_legacy_migrations {
             crate::migrations::migrate_credential_refs(&store);
             crate::migrations::migrate_plaintext_proxy_passwords(&store);
+            if let Err(e) = crate::migrations::migrate_legacy_settings_secrets(&store) {
+                tracing::warn!("迁移旧设置明文密钥失败: {e}");
+            }
             if let Some(v) = &vault {
                 if v.is_ready() {
                     crate::migrations::migrate_keyring_credentials_to_vault(&store, v);
@@ -385,10 +446,35 @@ impl AppService {
         }
 
         // ── 已知主机指纹持久化 ─────────────────────────────────────────
-        let verifier = Arc::new(
-            KnownHostsStore::open(data_dir.join("known_hosts"))
-                .map_err(|e| ServiceError::KnownHosts(e.to_string()))?,
-        );
+        // KnownHostsStore::open 自身会隔离超大/损坏文件；若仍因目录/权限等失败，
+        // 这里备份损坏文件后重建，避免单个损坏文件阻断整个应用启动。
+        let known_hosts_path = data_dir.join("known_hosts");
+        let verifier = match KnownHostsStore::open(&known_hosts_path) {
+            Ok(v) => Arc::new(v),
+            Err(e) => {
+                tracing::warn!("加载 known_hosts 失败，尝试备份后重建: {e}");
+                let backup = data_dir.join(format!(
+                    "known_hosts.corrupt-{}",
+                    chrono::Utc::now().timestamp_millis()
+                ));
+                if known_hosts_path.exists() {
+                    if let Err(rename_err) = std::fs::rename(&known_hosts_path, &backup) {
+                        tracing::warn!("备份损坏 known_hosts 失败: {rename_err}");
+                    }
+                }
+                match KnownHostsStore::open(&known_hosts_path) {
+                    Ok(v) => Arc::new(v),
+                    Err(e2) => {
+                        tracing::warn!("重建 known_hosts 失败，改用备用路径: {e2}");
+                        let fallback = data_dir.join("known_hosts.recovered");
+                        Arc::new(
+                            KnownHostsStore::open(&fallback)
+                                .map_err(|e3| ServiceError::KnownHosts(e3.to_string()))?,
+                        )
+                    }
+                }
+            }
+        };
 
         // ── 空库默认本地 shell 连接 ─────────────────────────────────────
         if options.ensure_default_local_profile && store.profiles().is_empty() {
@@ -403,13 +489,17 @@ impl AppService {
             }
             p.credential_ref = jsh_core::CredentialRef::new("jokershell:local");
             let _ = store.upsert_profile(&p);
-            let _ = store.put_credential(
+            // 保险库未初始化/锁定时凭证写入会失败：profile 仍保留，初始化/解锁后由
+            // commands::ensure_local_shell_credential 补建默认空密码凭证。
+            if let Err(e) = store.put_credential(
                 &p.credential_ref,
                 &jsh_core::Credential {
                     username: "local".into(),
                     secret: jsh_core::Secret::Password(String::new()),
                 },
-            );
+            ) {
+                tracing::warn!("创建 Local Shell 默认凭证失败（将在解锁/初始化后重试）: {e}");
+            }
         }
 
         // ── 审计 ───────────────────────────────────────────────────────
@@ -422,7 +512,8 @@ impl AppService {
             .shell
             .clone()
             .unwrap_or_else(|| default_shell().to_string());
-        let runtime = Arc::new(AppRuntime::new(
+        let active_sid: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
+        let mut runtime = AppRuntime::new(
             bus.clone(),
             Some(store.clone()),
             verifier.clone(),
@@ -431,11 +522,19 @@ impl AppService {
             options.local_only,
             data_dir.clone(),
             audit.clone(),
-        ));
+        );
+        // 运行时与命令层/MCP 共用同一个活动会话句柄，杜绝两套状态漂移。
+        runtime.attach_active_state(active_sid.clone());
+        let runtime = Arc::new(runtime);
         runtime.restore_layout();
 
         // 加载设置并热更新 AI / 图形配置 / 审计过滤。
-        let app_settings = AppSettings::load(Some(&store));
+        // 锁定时设置里的密钥是占位符：传给运行时前剥离，绝不把占位符当真实密钥使用。
+        let settings_report = AppSettings::load_report(Some(&store));
+        let app_settings = settings_report
+            .settings
+            .clone()
+            .without_locked_placeholders();
         audit.configure(&app_settings.logging);
         audit.configure_cleanup(&app_settings.cleanup);
         runtime.reload_ai(&app_settings.ai);
@@ -447,7 +546,8 @@ impl AppService {
             store: Some(store),
             vault,
             data_dir: data_dir.clone(),
-            active_sid: Arc::new(Mutex::new(None)),
+            no_vault_auto_unlock: no_auto_unlock,
+            active_sid,
             audit,
             ftp_sessions: Arc::new(DashMap::new()),
             smb_sessions: Arc::new(DashMap::new()),
@@ -456,6 +556,17 @@ impl AppService {
             transfers: runtime.transfers(),
             mcp_http: Arc::new(crate::mcp_http::McpHttpManager::default()),
         };
+        // 凭证后端就绪时补建可能因首次启动失败而缺失的 Local Shell 默认凭证。
+        let secrets_ready = state
+            .vault
+            .as_ref()
+            .map(|v| v.is_ready())
+            .unwrap_or(true);
+        if secrets_ready {
+            if let Err(e) = commands::ensure_local_shell_credential(&state) {
+                tracing::warn!("{e}");
+            }
+        }
 
         Ok(Self {
             state,
@@ -598,19 +709,43 @@ impl AppService {
         }
         // 5) 设置里启用了内置 MCP HTTP 服务时自动拉起（复用当前进程状态）。
         if self.options.start_mcp_http {
-            let settings = AppSettings::load(self.state.store.as_deref());
+            let report = AppSettings::load_report(self.state.store.as_deref());
+            let settings = report.settings.clone().without_locked_placeholders();
             if settings.mcp_http.enabled {
                 let state_for_mcp = Arc::new(self.state.clone());
                 let settings_for_mcp = settings.clone();
                 tasks.push(handle.spawn(async move {
+                    let state_for_err = state_for_mcp.clone();
                     if let Err(e) = state_for_mcp
                         .mcp_http
                         .reconcile(state_for_mcp.clone(), &settings_for_mcp)
                         .await
                     {
                         tracing::warn!("启动时自动拉起内置 MCP HTTP 服务失败: {e}");
+                        state_for_err.bus.publish(Event::Error {
+                            request_id: 0,
+                            error: jsh_core::DomainError::user(format!(
+                                "启动内置 MCP HTTP 服务失败: {e}"
+                            )),
+                        });
                     }
                 }));
+            }
+        }
+        // 6) 启动时自动连接设置里启用且 auto_start 的 MCP 服务器。
+        //    凭证后端锁定/不可用时推迟到 vault_unlock 的刷新流程，避免使用空密钥启动子进程。
+        {
+            let report = AppSettings::load_report(self.state.store.as_deref());
+            if report.credentials_available() {
+                let settings = report.settings.without_locked_placeholders();
+                let runtime = self.runtime.clone();
+                tasks.push(handle.spawn(async move {
+                    runtime.mcp_autostart(&settings.mcp_servers).await;
+                }));
+            } else {
+                tracing::info!(
+                    "凭证后端未就绪（锁定或不可用），MCP 自动连接推迟到解锁后刷新"
+                );
             }
         }
         Ok(())
@@ -959,6 +1094,12 @@ impl AppService {
         if let Err(e) = server.set_audit_file(&audit) {
             eprintln!("无法写入 MCP 审计文件 {}: {e}", audit.display());
         }
+        eprintln!("MCP 授权: {}", grants.describe());
+        server.record_audit(
+            "__startup__",
+            jsh_mcp::AuthDecision::Allowed,
+            &format!("policy: {}", grants.describe()),
+        );
         server
             .run_stdio()
             .await
@@ -1725,6 +1866,10 @@ impl AppService {
         crate::server_mod::ssh_server_modify_impl(&self.state, sid, action).await
     }
 
+    pub async fn ssh_save_login_audit(&self, sid: &str) -> Result<String, String> {
+        crate::server_mod::ssh_save_login_audit_impl(&self.state, sid).await
+    }
+
     // ── 连接测试 / AI ─────────────────────────────────────────────────
 
     pub async fn test_connection(
@@ -1904,6 +2049,7 @@ impl AppService {
         allow_local_fs: bool,
         allowed_tags: Vec<String>,
         allowed_hosts: Vec<String>,
+        local_root: &str,
     ) -> Result<crate::mcp_http::McpHttpApplyResult, String> {
         commands::mcp_http_apply(
             &self.state,
@@ -1914,6 +2060,7 @@ impl AppService {
             allow_local_fs,
             allowed_tags,
             allowed_hosts,
+            local_root.to_string(),
         )
         .await
     }
@@ -2506,11 +2653,19 @@ mod tests {
 
         service.vault_lock().expect("lock vault");
         assert!(!service.vault_status().unlocked);
+        assert!(
+            !dir.join("vault.key").exists(),
+            "锁定必须删除本地自动解锁 vault.key"
+        );
         assert!(service.vault_unlock("wrong-passphrase").is_err());
         service
             .vault_unlock("test-passphrase")
             .expect("unlock vault");
         assert!(service.vault_status().unlocked);
+        assert!(
+            dir.join("vault.key").exists(),
+            "允许自动解锁时显式解锁会重新保存 vault.key"
+        );
         {
             use jsh_core::CredentialStore;
             let cred = service
@@ -2534,6 +2689,10 @@ mod tests {
         service.vault_reset(false).expect("reset vault keep profiles");
         assert!(!service.vault_status().initialized);
         assert!(!service.vault_status().unlocked);
+        assert!(
+            !dir.join("vault.key").exists(),
+            "重置必须删除本地自动解锁 vault.key"
+        );
         assert_eq!(
             service.list_profiles().len(),
             before_profiles,
@@ -2562,6 +2721,86 @@ mod tests {
 
         drop(service);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_vault_auto_unlock_never_creates_or_keeps_vault_key() {
+        let dir = temp_dir("vault-no-auto");
+        let key_path = dir.join("vault.key");
+        std::fs::write(&key_path, b"stale-key").unwrap();
+        let options = ServiceOptions {
+            credential_backend: CredentialsBackend::Vault,
+            no_vault_auto_unlock: true,
+            ..ServiceOptions::new(&dir)
+        };
+        let service = AppService::new(options).expect("init no-auto vault");
+        assert!(service.state().no_vault_auto_unlock);
+        assert!(!key_path.exists(), "启动时禁用自动解锁必须清除历史 vault.key");
+
+        service
+            .vault_initialize("test-passphrase")
+            .expect("initialize vault");
+        assert!(!key_path.exists(), "初始化不得写入 vault.key");
+        service
+            .vault_unlock("test-passphrase")
+            .expect("unlock vault");
+        assert!(!key_path.exists(), "解锁不得写回 vault.key");
+        service
+            .vault_change_passphrase("test-passphrase", "next-passphrase")
+            .expect("change passphrase");
+        assert!(!key_path.exists(), "改口令不得写回 vault.key");
+
+        std::fs::write(&key_path, b"stale-key").unwrap();
+        service.vault_lock().expect("lock vault");
+        assert!(!key_path.exists(), "锁定必须删除 vault.key");
+        service
+            .vault_unlock("next-passphrase")
+            .expect("unlock with new passphrase");
+        assert!(!key_path.exists(), "解锁不得写回 vault.key");
+
+        std::fs::write(&key_path, b"stale-key").unwrap();
+        service.vault_reset(false).expect("reset vault");
+        assert!(!key_path.exists(), "重置必须删除 vault.key");
+        drop(service);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn service_normalizes_dirs_to_absolute_and_secures_permissions() {
+        let dir = temp_dir("secure-dirs");
+        let audit = temp_dir("secure-audit");
+        let service = AppService::new(ServiceOptions {
+            audit_dir: Some(audit.clone()),
+            ..ServiceOptions::new(&dir).with_memory_credentials()
+        })
+        .expect("init service");
+        assert!(service.data_dir().is_absolute());
+        assert!(service.state().data_dir.is_absolute());
+        assert_eq!(service.options().data_dir, service.state().data_dir);
+        assert!(service.state().audit.dir().is_absolute());
+        assert_eq!(
+            service.options().audit_dir.as_deref(),
+            Some(service.state().audit.dir())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let data_mode = std::fs::metadata(service.data_dir())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let audit_mode = std::fs::metadata(service.state().audit.dir())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(data_mode, 0o700, "数据目录权限应为 0700");
+            assert_eq!(audit_mode, 0o700, "审计目录权限应为 0700");
+        }
+        drop(service);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&audit);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

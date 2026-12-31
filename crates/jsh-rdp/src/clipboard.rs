@@ -18,7 +18,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static DEFAULT_DROP_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
@@ -37,8 +37,44 @@ fn default_drop_dir() -> Option<PathBuf> {
         .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
-/// 单次远端剪贴板批量自动接收的总字节配额上限（512 MiB），防止恶意服务端打满本地磁盘。
-const MAX_TOTAL_TRANSFER_BYTES: u64 = 512 * 1024 * 1024;
+/// 新会话启动时尽力清理过期的 `drop-*` 落地目录；不碰最近可能仍被活动会话/
+/// 前端消费的目录（超过 [`STALE_DROP_DIR_AGE`] 才删除）。
+fn cleanup_stale_drop_dirs(drop_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(drop_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("drop-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age < STALE_DROP_DIR_AGE {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+            warn!(
+                "清理过期 RDP 剪贴板落地目录失败 {}: {e}",
+                entry.path().display()
+            );
+        }
+    }
+}
+
+/// 新会话启动时清理超过该年龄的旧 `drop-*` 落地目录。
+const STALE_DROP_DIR_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend};
 use ironrdp_cliprdr::pdu::{
@@ -52,6 +88,11 @@ use tokio::sync::mpsc as tmpsc;
 use tracing::{info, warn};
 
 use crate::client::RdpEvent;
+use crate::options::{
+    RdpClipboardOptions, ENV_CLIPBOARD_MAX_BATCHES, ENV_CLIPBOARD_MAX_TOTAL_BYTES,
+    PROFILE_OPTION_ALLOW_REMOTE_CLIPBOARD_FILES, PROFILE_OPTION_CLIPBOARD_MAX_BATCHES,
+    PROFILE_OPTION_CLIPBOARD_MAX_TOTAL_BYTES,
+};
 
 /// 后端 → 会话主循环的信号。
 ///
@@ -254,7 +295,7 @@ struct RemoteTransfer {
     /// 已收到 SIZE 响应的当前文件大小（None = 正在等待 SIZE）。
     size: Option<u64>,
     written: u64,
-    /// 本批次已累计写入字节数（受 `MAX_TOTAL_TRANSFER_BYTES` 限制）。
+    /// 本批次已累计写入字节数（受配额上限限制）。
     total_written: u64,
     file: Option<File>,
     /// 当前正在写入的文件路径：失败/中止时删除半成品，避免它被当作完整文件写进剪贴板。
@@ -300,17 +341,40 @@ pub(crate) struct JshClipboardBackend {
     /// 上一次远端格式列表的签名（id 升序）：同一列表重复到达时不能重开粘贴，
     /// 否则会 Unlock 掉正在等待响应的那把锁并换新锁，把请求打断。
     last_format_signature: Option<Vec<u32>>,
+    /// 当前配额窗口内已落盘的远端剪贴板字节数（窗口到期可重置）。
+    received_bytes_total: u64,
+    /// 当前配额窗口内已创建的远端文件批次目录数。
+    batches_started: u32,
+    /// 当前配额窗口起点（窗口到期后两个计数归零，长会话不会永久停摆）。
+    quota_window_start: Instant,
+    /// 最近一次已接受的远端文件批次 `(data_id, 清单指纹)`，用于去重。
+    last_accepted_batch: Option<(Option<u32>, u64)>,
+    /// 是否允许远端复制文件后无需本地动作自动落盘（默认关闭；由
+    /// [`RdpClipboardOptions::allow_remote_files`] 控制，profile 选项或
+    /// `JSH_RDP_ALLOW_REMOTE_CLIPBOARD_FILES=1` 兼容环境变量）。
+    remote_files_enabled: bool,
+    /// 可配置的配额上限与重置窗口。
+    max_total_transfer_bytes: u64,
+    max_batches: u32,
+    quota_window: Option<Duration>,
+    /// 是否已向用户提示过「远端文件剪贴板未启用」（每会话一次，避免刷屏）。
+    remote_files_disabled_notified: bool,
 }
 
 // `CliprdrBackend: AsAny`；ironrdp-core 0.3 的 AsAny 没有 blanket impl，必须显式实现。
 impl_as_any!(JshClipboardBackend);
 
 impl JshClipboardBackend {
-    pub(crate) fn new(signal_tx: ClipboardSignalTx, event_tx: tmpsc::Sender<RdpEvent>) -> Self {
+    pub(crate) fn new(
+        signal_tx: ClipboardSignalTx,
+        event_tx: tmpsc::Sender<RdpEvent>,
+        options: RdpClipboardOptions,
+    ) -> Self {
         let drop_dir = std::env::var_os("JSH_RDP_DROP_DIR")
             .map(PathBuf::from)
             .or_else(default_drop_dir)
             .unwrap_or_else(|| std::env::temp_dir().join("jokershell-rdp-drop"));
+        cleanup_stale_drop_dirs(&drop_dir);
         Self {
             local_text: None,
             local_files: Vec::new(),
@@ -328,7 +392,44 @@ impl JshClipboardBackend {
             last_paste_format: None,
             paste_retries: 0,
             last_format_signature: None,
+            received_bytes_total: 0,
+            batches_started: 0,
+            quota_window_start: Instant::now(),
+            last_accepted_batch: None,
+            remote_files_enabled: options.allow_remote_files,
+            max_total_transfer_bytes: options.max_total_transfer_bytes,
+            max_batches: options.max_batches,
+            quota_window: options.quota_window,
+            remote_files_disabled_notified: false,
         }
+    }
+
+    /// 配额窗口到期时清零窗口内计数，避免长会话累计后永久拒绝新批次。
+    fn reset_quota_if_window_elapsed(&mut self) {
+        let Some(window) = self.quota_window else {
+            return;
+        };
+        if window.is_zero() {
+            return;
+        }
+        if self.quota_window_start.elapsed() >= window {
+            self.received_bytes_total = 0;
+            self.batches_started = 0;
+            self.quota_window_start = Instant::now();
+        }
+    }
+
+    /// 远端文件剪贴板被关闭时发出用户可见提示（每会话一次），并继续处理文本格式。
+    fn notify_remote_files_disabled(&mut self) {
+        if self.remote_files_disabled_notified {
+            return;
+        }
+        self.remote_files_disabled_notified = true;
+        let msg = format!(
+            "已忽略远端文件剪贴板（当前连接未启用远端文件接收）。如需接收远端复制的文件，请在连接配置启用「允许远端剪贴板文件」（选项 {PROFILE_OPTION_ALLOW_REMOTE_CLIPBOARD_FILES}=true）或设置环境变量 JSH_RDP_ALLOW_REMOTE_CLIPBOARD_FILES=1"
+        );
+        info!("{msg}");
+        let _ = self.event_tx.try_send(RdpEvent::Info(msg));
     }
 
     /// 本地 Ctrl+V 时写入待提供文本。
@@ -451,6 +552,33 @@ impl JshClipboardBackend {
         if files.is_empty() {
             return;
         }
+        self.reset_quota_if_window_elapsed();
+        if self.received_bytes_total >= self.max_total_transfer_bytes {
+            warn!(
+                "远端剪贴板配额窗口内累计接收 {} 字节已达上限 {}，拒绝新批次",
+                self.received_bytes_total, self.max_total_transfer_bytes
+            );
+            self.release_own_lock();
+            let msg = format!(
+                "远端剪贴板文件接收已达配额上限（当前窗口已接收 {} 字节，上限 {} 字节），已拒绝新批次；可在连接配置调高 {PROFILE_OPTION_CLIPBOARD_MAX_TOTAL_BYTES}（或环境变量 {ENV_CLIPBOARD_MAX_TOTAL_BYTES}），或等待配额窗口重置",
+                self.received_bytes_total, self.max_total_transfer_bytes
+            );
+            let _ = self.event_tx.try_send(RdpEvent::Info(msg));
+            return;
+        }
+        if self.batches_started >= self.max_batches {
+            warn!(
+                "远端剪贴板配额窗口内批次目录数已达上限 {}，拒绝新批次",
+                self.max_batches
+            );
+            self.release_own_lock();
+            let msg = format!(
+                "远端剪贴板文件批次已达配额上限（当前窗口 {} / 上限 {}），已拒绝新批次；可在连接配置调高 {PROFILE_OPTION_CLIPBOARD_MAX_BATCHES}（或环境变量 {ENV_CLIPBOARD_MAX_BATCHES}），或等待配额窗口重置",
+                self.batches_started, self.max_batches
+            );
+            let _ = self.event_tx.try_send(RdpEvent::Info(msg));
+            return;
+        }
         if files.len() > MAX_FILES {
             warn!(
                 "远端文件数 {} 超过上限 {MAX_FILES}，只接收前 {MAX_FILES} 个",
@@ -473,6 +601,7 @@ impl JshClipboardBackend {
             self.release_own_lock();
             return;
         }
+        self.batches_started = self.batches_started.saturating_add(1);
         // 上一次粘贴还没传完就被新清单取代：删掉旧的半成品，避免它混进后续结果。
         if let Some(mut old) = self.remote.take() {
             Self::abort_current_file(&mut old);
@@ -579,6 +708,8 @@ impl JshClipboardBackend {
             return;
         }
         let data_id = self.own_lock;
+        let fingerprint = file_list_fingerprint(&files);
+        self.last_accepted_batch = Some((data_id, fingerprint));
         self.start_remote_transfer(files, data_id);
     }
 
@@ -662,10 +793,53 @@ impl JshClipboardBackend {
     fn accept_remote_file_list(&mut self, files: &[FileDescriptor], data_id: Option<u32>) {
         self.last_paste_format = None;
         self.paste_retries = 0;
+        if !self.remote_files_enabled {
+            // 纵深防御：即使服务端未经格式列表请求直接推送文件清单，也绝不落盘。
+            info!("已忽略远端文件列表（当前连接未启用远端剪贴板文件接收）");
+            self.notify_remote_files_disabled();
+            self.release_own_lock();
+            return;
+        }
         if files.is_empty() {
             return;
         }
+        // 注意：CliprdrBackend API 只暴露远端格式列表回调，没有「本地用户粘贴」事件，
+        // 因此无法在保持协议兼容的前提下等待用户显式粘贴动作；这里通过按
+        // data_id/清单指纹去重 + 连接级字节配额 + 批次数上限限制远端自动拉取的影响面。
+        let fingerprint = file_list_fingerprint(files);
+        if let Some((last_id, last_fp)) = self.last_accepted_batch {
+            let same_data_id = data_id.is_some() && last_id == data_id;
+            let same_in_progress = self.remote.is_some() && last_fp == fingerprint;
+            if same_data_id || same_in_progress {
+                info!("远端剪贴板文件列表重复（data_id={data_id:?}），忽略");
+                return;
+            }
+        }
+        self.last_accepted_batch = Some((data_id, fingerprint));
         self.start_remote_transfer(files.to_vec(), data_id);
+    }
+}
+
+/// 远端文件清单指纹（名称/大小/相对路径/时间）：用于按 data_id 去重重复通知。
+fn file_list_fingerprint(files: &[FileDescriptor]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for f in files {
+        f.name.hash(&mut hasher);
+        f.file_size.hash(&mut hasher);
+        f.relative_path.hash(&mut hasher);
+        f.last_write_time.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+impl Drop for JshClipboardBackend {
+    fn drop(&mut self) {
+        // 断开会话时清理未完成批次的半成品与落地目录；已完成批次留给过期清理。
+        if let Some(mut rt) = self.remote.take() {
+            Self::abort_current_file(&mut rt);
+            let _ = std::fs::remove_dir_all(&rt.dir);
+        }
     }
 }
 
@@ -871,18 +1045,31 @@ impl CliprdrBackend for JshClipboardBackend {
                     .is_some_and(|n| n.value() == ClipboardFormatName::FILE_LIST.value())
             })
             .map(|fmt| fmt.id);
-        if let Some(format) = file_group {
-            info!("请求粘贴远端文件列表（FileGroupDescriptorW id={format:?}）");
-            self.paste_retries = 0;
-            self.last_paste_format = Some(format);
-            self.post(ClipboardMessage::SendInitiatePaste(format));
-        } else if available_formats
+        let has_hdrop = available_formats
             .iter()
-            .any(|fmt| fmt.id == ClipboardFormatId::CF_HDROP)
-        {
+            .any(|fmt| fmt.id == ClipboardFormatId::CF_HDROP);
+        if let Some(format) = file_group {
+            if self.remote_files_enabled {
+                info!("请求粘贴远端文件列表（FileGroupDescriptorW id={format:?}）");
+                self.paste_retries = 0;
+                self.last_paste_format = Some(format);
+                self.post(ClipboardMessage::SendInitiatePaste(format));
+                return;
+            }
+        } else if has_hdrop && self.remote_files_enabled {
             info!("远端只提供 CF_HDROP（无 FileGroupDescriptorW），主动加锁后请求文件列表");
             self.start_hdrop_paste();
-        } else if available_formats
+            return;
+        }
+        if (file_group.is_some() || has_hdrop) && !self.remote_files_enabled {
+            info!(
+                "已拒绝自动请求远端文件列表（当前连接未启用远端剪贴板文件接收；选项 {PROFILE_OPTION_ALLOW_REMOTE_CLIPBOARD_FILES} / 环境变量 JSH_RDP_ALLOW_REMOTE_CLIPBOARD_FILES=1）"
+            );
+            self.notify_remote_files_disabled();
+            // 关键：文件接收被关闭时不能直接 return，否则同一份剪贴板里同时提供的
+            // CF_UNICODETEXT 文本格式会被跳过，表现为「复制了带文件的文本却粘不出来」。
+        }
+        if available_formats
             .iter()
             .any(|fmt| fmt.id == ClipboardFormatId::CF_UNICODETEXT)
         {
@@ -1031,6 +1218,9 @@ impl CliprdrBackend for JshClipboardBackend {
     }
 
     fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
+        self.reset_quota_if_window_elapsed();
+        let received_total = self.received_bytes_total;
+        let max_total = self.max_total_transfer_bytes;
         let Some(rt) = self.remote.as_mut() else {
             return;
         };
@@ -1073,11 +1263,16 @@ impl CliprdrBackend for JshClipboardBackend {
                     self.advance_file();
                     return;
                 }
-                if rt.total_written.saturating_add(size) > MAX_TOTAL_TRANSFER_BYTES {
+                if received_total.saturating_add(size) > max_total {
                     warn!(
-                        "远端剪贴板批量接收累计大小超限（已写 {} + 当前 {} > 上限 {}），跳过",
-                        rt.total_written, size, MAX_TOTAL_TRANSFER_BYTES
+                        "远端剪贴板配额窗口内累计接收大小超限（已收 {} + 当前 {} > 上限 {}），跳过",
+                        received_total, size, max_total
                     );
+                    let msg = format!(
+                        "远端剪贴板文件大小超过剩余配额（当前窗口已接收 {} + 当前 {} > 上限 {} 字节），已跳过该文件；可在连接配置调高 {PROFILE_OPTION_CLIPBOARD_MAX_TOTAL_BYTES}（或环境变量 {ENV_CLIPBOARD_MAX_TOTAL_BYTES}），或等待配额窗口重置",
+                        received_total, size, max_total
+                    );
+                    let _ = self.event_tx.try_send(RdpEvent::Info(msg));
                     rt.skipped += 1;
                     self.advance_file();
                     return;
@@ -1144,6 +1339,9 @@ impl CliprdrBackend for JshClipboardBackend {
                 }
                 rt.written += take as u64;
                 rt.total_written = rt.total_written.saturating_add(take as u64);
+                self.received_bytes_total = self
+                    .received_bytes_total
+                    .saturating_add(take as u64);
                 if data.len() as u64 > remaining {
                     warn!(
                         "远端文件数据超过宣告大小 {size} 字节，已截断（本次收到 {} 字节）",
@@ -1200,10 +1398,21 @@ impl CliprdrBackend for JshClipboardBackend {
 mod tests {
     use super::*;
 
+    /// 单元测试默认允许远端文件（生产默认由 RdpClipboardOptions 控制）。
+    fn test_clipboard_options() -> RdpClipboardOptions {
+        RdpClipboardOptions {
+            allow_remote_files: true,
+            ..RdpClipboardOptions::default()
+        }
+    }
+
     fn backend() -> (JshClipboardBackend, SignalRx) {
         let (tx, rx) = mpsc::channel();
         let (etx, _erx) = tmpsc::channel(1);
-        (JshClipboardBackend::new(tx, etx), SignalRx(rx))
+        (
+            JshClipboardBackend::new(tx, etx, test_clipboard_options()),
+            SignalRx(rx),
+        )
     }
 
     /// 测试用接收端：把 `ClipboardSignal::Message` 解包成 crate 的 `ClipboardMessage`，
@@ -1224,7 +1433,10 @@ mod tests {
     fn backend_raw() -> (JshClipboardBackend, mpsc::Receiver<ClipboardSignal>) {
         let (tx, rx) = mpsc::channel();
         let (etx, _erx) = tmpsc::channel(1);
-        (JshClipboardBackend::new(tx, etx), rx)
+        (
+            JshClipboardBackend::new(tx, etx, test_clipboard_options()),
+            rx,
+        )
     }
 
     /// 构造 CF_HDROP（DROPFILES + UTF-16LE 双 NUL 列表）。
@@ -1470,9 +1682,13 @@ mod tests {
 
     impl Harness {
         fn new(tag: &str) -> Self {
+            Self::with_options(tag, test_clipboard_options())
+        }
+
+        fn with_options(tag: &str, options: RdpClipboardOptions) -> Self {
             let (tx, rx) = mpsc::channel();
-            let (etx, erx) = tmpsc::channel(8);
-            let mut b = JshClipboardBackend::new(tx, etx);
+            let (etx, erx) = tmpsc::channel(16);
+            let mut b = JshClipboardBackend::new(tx, etx, options);
             let dir =
                 std::env::temp_dir().join(format!("jsh-rdp-sim-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -1692,6 +1908,96 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("文件应存在"), vec![7u8; 4]);
         assert!(b.remote.is_none(), "超过宣告大小后应结束该文件");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_file_batches_are_limited_and_quota_is_window_resettable() {
+        // 批次数上限：达到配额窗口上限后拒绝新批次、不发 SIZE 请求，并给出 UI 事件。
+        let mut h = Harness::new("batch-limit");
+        h.b.max_batches = 2;
+        h.b.batches_started = 2;
+        h.b.on_remote_file_list(&[FileDescriptor::new("a.txt")], None);
+        assert!(h.b.remote.is_none());
+        assert!(h.signals.try_recv().is_err(), "拒绝的批次不得发出请求");
+        match h.next_event().expect("超批次上限应发出用户可见事件") {
+            RdpEvent::Info(msg) => {
+                assert!(msg.contains("配额") || msg.contains("上限"), "{msg}");
+                assert!(msg.contains(PROFILE_OPTION_CLIPBOARD_MAX_BATCHES), "{msg}");
+            }
+            other => panic!("非预期事件: {other:?}"),
+        }
+
+        // 字节配额：窗口内累计，已接近上限时跳过新文件并提示。
+        let mut h = Harness::new("conn-quota");
+        h.b.max_total_transfer_bytes = 100;
+        h.b.received_bytes_total = 99;
+        h.b.on_remote_file_list(&[FileDescriptor::new("big.bin")], Some(9));
+        let req = h.next_request();
+        assert_eq!(req.flags, FileContentsFlags::SIZE);
+        h.respond(FileContentsResponse::new_size_response(req.stream_id, 100));
+        assert!(h.signals.try_recv().is_err(), "超配额文件不得发起 RANGE");
+        let mut saw_quota_info = false;
+        while let Some(event) = h.next_event() {
+            match event {
+                RdpEvent::Info(msg) => {
+                    if msg.contains(PROFILE_OPTION_CLIPBOARD_MAX_TOTAL_BYTES) {
+                        saw_quota_info = true;
+                    }
+                }
+                RdpEvent::FilesReceived { .. } => {}
+                other => panic!("非预期事件: {other:?}"),
+            }
+        }
+        assert!(saw_quota_info, "超字节配额应发出包含配置项提示的用户事件");
+
+        // 配额窗口到期后计数自动重置：长会话可继续接收新批次。
+        let mut h = Harness::new("window-reset");
+        h.b.max_batches = 1;
+        h.b.batches_started = 1;
+        h.b.quota_window = Some(Duration::from_secs(60));
+        h.b.quota_window_start = Instant::now() - Duration::from_secs(61);
+        h.b.on_remote_file_list(&[FileDescriptor::new("after.txt")], None);
+        let req = h.next_request();
+        assert_eq!(req.flags, FileContentsFlags::SIZE);
+        assert_eq!(h.b.batches_started, 1, "窗口重置后只计新窗口的批次");
+        assert_eq!(h.b.received_bytes_total, 0);
+    }
+
+    #[test]
+    fn default_quota_is_relaxed_and_configurable() {
+        assert!(
+            RdpClipboardOptions::DEFAULT_MAX_TOTAL_TRANSFER_BYTES >= 1024 * 1024 * 1024,
+            "默认字节配额应显著放宽（旧值 256 MiB 会中断长会话）"
+        );
+        assert!(
+            RdpClipboardOptions::DEFAULT_MAX_BATCHES >= 128,
+            "默认批次数应显著放宽（旧值 16 会中断长会话）"
+        );
+        let mut h = Harness::with_options(
+            "custom-options",
+            RdpClipboardOptions {
+                allow_remote_files: true,
+                max_total_transfer_bytes: 64,
+                max_batches: 1,
+                quota_window: None,
+            },
+        );
+        h.b.on_remote_file_list(&[FileDescriptor::new("a.txt")], None);
+        assert_eq!(h.b.max_total_transfer_bytes, 64);
+        assert_eq!(h.b.max_batches, 1);
+        assert!(h.b.quota_window.is_none());
+    }
+
+    #[test]
+    fn duplicate_file_list_while_transfer_active_is_ignored() {
+        let mut h = Harness::new("dedupe");
+        let files = [FileDescriptor::new("a.txt").with_file_size(3)];
+        h.b.on_remote_file_list(&files, Some(7));
+        let req = h.next_request();
+        assert_eq!(req.flags, FileContentsFlags::SIZE);
+        // 同一 data_id 的重复清单不得重开批次/打断进行中的请求。
+        h.b.on_remote_file_list(&files, Some(7));
+        assert!(h.signals.try_recv().is_err());
     }
 
     #[test]
@@ -1954,5 +2260,81 @@ mod tests {
         }
         b.on_unlock(LockDataId(77));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 远端文件接收关闭时：发出用户可见提示，但仍继续请求同一剪贴板里的
+    /// CF_UNICODETEXT 文本格式（旧实现直接 return 会丢掉文本）。
+    #[test]
+    fn remote_files_disabled_notifies_and_still_requests_text() {
+        for formats in [
+            vec![
+                ClipboardFormat::new(ClipboardFormatId::CF_HDROP),
+                ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+            ],
+            vec![
+                ClipboardFormat::new(ClipboardFormatId::new(0xC0FE))
+                    .with_name(ClipboardFormatName::FILE_LIST),
+                ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+            ],
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let (etx, mut erx) = tmpsc::channel(8);
+            let mut b = JshClipboardBackend::new(
+                tx,
+                etx,
+                RdpClipboardOptions {
+                    allow_remote_files: false,
+                    ..RdpClipboardOptions::default()
+                },
+            );
+            b.on_remote_copy(&formats);
+            // 不应为文件格式发 Lock 或文件粘贴请求；应继续请求文本。
+            match rx.try_recv().expect("应继续请求文本格式") {
+                ClipboardSignal::Message(ClipboardMessage::SendInitiatePaste(id)) => {
+                    assert_eq!(id, ClipboardFormatId::CF_UNICODETEXT)
+                }
+                other => panic!("非预期信号: {other:?}"),
+            }
+            assert!(rx.try_recv().is_err(), "禁用文件时不应发出其他剪贴板信号");
+            match erx.try_recv().expect("应发出用户可见提示事件") {
+                RdpEvent::Info(msg) => {
+                    assert!(
+                        msg.contains(PROFILE_OPTION_ALLOW_REMOTE_CLIPBOARD_FILES),
+                        "{msg}"
+                    );
+                    assert!(msg.contains("JSH_RDP_ALLOW_REMOTE_CLIPBOARD_FILES=1"), "{msg}");
+                }
+                other => panic!("非预期事件: {other:?}"),
+            }
+        }
+    }
+
+    /// 禁用时即使服务端绕过格式列表直接推送文件清单，也不落盘且仍有用户提示。
+    #[test]
+    fn remote_file_list_is_rejected_when_disabled() {
+        let (tx, rx) = mpsc::channel();
+        let (etx, mut erx) = tmpsc::channel(8);
+        let mut b = JshClipboardBackend::new(
+            tx,
+            etx,
+            RdpClipboardOptions {
+                allow_remote_files: false,
+                ..RdpClipboardOptions::default()
+            },
+        );
+        b.on_remote_file_list(&[FileDescriptor::new("evil.txt")], Some(1));
+        assert!(b.remote.is_none(), "禁用时不得启动远端文件接收");
+        match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {}
+            Ok(other) => panic!("不应发出文件请求信号: {other:?}"),
+            Err(e) => panic!("信号通道异常: {e}"),
+        }
+        match erx.try_recv().expect("应发出用户可见提示事件") {
+            RdpEvent::Info(msg) => assert!(
+                msg.contains(PROFILE_OPTION_ALLOW_REMOTE_CLIPBOARD_FILES),
+                "{msg}"
+            ),
+            other => panic!("非预期事件: {other:?}"),
+        }
     }
 }

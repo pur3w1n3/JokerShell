@@ -943,8 +943,6 @@ fn open_container_window(
         sess.files_open = true;
         sess.right_panel = 0;
         st2.sessions.push(sess);
-        let idx = st2.sessions.len() - 1;
-        apply_pane_template_for_new_session(&mut st2, idx);
         st2.active_sid = 1;
         st2.page = 1;
         st2.right_panel_input_focused = false;
@@ -1094,6 +1092,32 @@ fn detach_leaf_to_window(ui: &AppWindow, st: &mut Inner, leaf_id: Option<i32>) -
 /// 关闭单个独立顶层窗口，并回收它持有的服务会话。
 fn close_detached_window(ui: &AppWindow, st: &mut Inner, window_id: i32) {
     let sids = collect_sids(st);
+    let pending_cancellations: Vec<CancelledPending> = st
+        .sessions
+        .iter()
+        .filter(|s| s.service_sid.is_none() && s.pending_token.is_some())
+        .map(|s| CancelledPending {
+            profile_id: Some(s.service_profile_id.clone()),
+            protocol: s.protocol,
+        })
+        .collect();
+    if !pending_cancellations.is_empty() {
+        MAIN_WINDOW.with(|slot| {
+            if let Some((_, main_inner)) = slot.borrow().as_ref() {
+                if let Ok(mut main_st) = main_inner.try_borrow_mut() {
+                    for c in pending_cancellations {
+                        if !main_st
+                            .cancelled_pending
+                            .iter()
+                            .any(|x| x.profile_id == c.profile_id && x.protocol == c.protocol)
+                        {
+                            main_st.cancelled_pending.push(c);
+                        }
+                    }
+                }
+            }
+        });
+    }
     for session in &st.sessions {
         if let Some(term) = &session.terminal {
             term.borrow_mut().detach();
@@ -1583,89 +1607,113 @@ fn pump_detached_windows() -> bool {
             handle_os_dropped_paths(&ui, &inner, pending_drop);
             any = true;
         }
-        let mut st = inner.borrow_mut();
-        // 双向同步：任一窗口保存设置后广播；独立窗口打开中的未保存草稿不被覆盖。
-        if apply_settings_broadcast(&ui, &mut st) {
-            any = true;
-        }
-        if !events.is_empty() {
-            any = true;
-            let mut toasts: Vec<String> = Vec::new();
-            let mut need_home = false;
-            let mut need_ws = false;
-            for ev in events {
-                if st.detached_window_id.is_none() {
-                    break;
-                }
-                handle_ui_event(&ui, &mut st, ev, &mut toasts, &mut need_home, &mut need_ws);
+        let mut pending_actions: Vec<Box<dyn FnOnce(&AppWindow)>> = Vec::new();
+        {
+            let mut st = inner.borrow_mut();
+            st.toast_gen.expire(&ui);
+            // 双向同步：任一窗口保存设置后广播；独立窗口打开中的未保存草稿不被覆盖。
+            if apply_settings_broadcast(&ui, &mut st) {
+                any = true;
             }
-            if st.detached_window_id.is_some() {
-                if need_home {
-                    reload_home(&ui, &mut st);
+            if !events.is_empty() {
+                any = true;
+                let mut toasts: Vec<String> = Vec::new();
+                let mut need_home = false;
+                let mut need_ws = false;
+                for ev in events {
+                    if st.detached_window_id.is_none() {
+                        break;
+                    }
+                    handle_ui_event(&ui, &mut st, ev, &mut toasts, &mut need_home, &mut need_ws);
                 }
-                if need_ws {
-                    push_workspace(&ui, &mut st);
-                }
-                terminal::tick(&ui, &mut st);
-                crate::graphics::sync(&ui, &mut st);
-                expire_closed_tabs(&mut st);
-                for t in toasts {
-                    notify(&ui, &st.toast_gen, t);
-                }
-                let ats = std::mem::take(&mut st.pending_action_toasts);
-                for a in ats {
-                    notify_styled(
-                        &ui,
-                        &st.toast_gen,
-                        a.text,
-                        0,
-                        &a.action_label,
-                        a.action_kind,
-                        a.ttl_ms,
-                    );
-                }
-                if st.page == 1
-                    && st.transfers_dirty
-                    && st.transfers_last_ui.elapsed() >= Duration::from_millis(200)
-                {
-                    refresh_transfers(&mut st);
-                    push_transfers_ui(&ui, &st);
-                    st.transfers_last_ui = Instant::now();
-                    push_workspace(&ui, &mut st);
-                    any = true;
-                }
-            }
-        } else if !st.sessions.is_empty() {
-            terminal::tick(&ui, &mut st);
-            crate::graphics::sync(&ui, &mut st);
-            expire_closed_tabs(&mut st);
-        }
-        if st.detached_window_id.is_some() {
-            let now = Instant::now();
-            let due_tabs: Vec<i32> = st
-                .sessions
-                .iter()
-                .filter(|s| {
-                    s.reconnect_token == 0
-                        && s.phase != Phase::Ready
-                        && s.reconnect_due.is_some_and(|due| due <= now)
-                })
-                .map(|s| s.id)
-                .collect();
-            for tab_id in due_tabs {
-                if let Some(idx) = st.sessions.iter().position(|s| s.id == tab_id) {
-                    st.sessions[idx].reconnect_due = None;
-                    if start_reconnect_attempt(&ui, &mut st, idx) {
+                if st.detached_window_id.is_some() {
+                    if need_home {
+                        reload_home(&ui, &mut st);
+                    }
+                    if need_ws {
+                        push_workspace(&ui, &mut st);
+                    }
+                    terminal::tick(&ui, &mut st);
+                    if st.tabs_dirty {
+                        st.tabs_dirty = false;
+                        push_workspace(&ui, &mut st);
+                    }
+                    crate::graphics::sync(&ui, &mut st);
+                    expire_closed_tabs(&mut st);
+                    for t in toasts {
+                        notify(&ui, &st.toast_gen, t);
+                    }
+                    let ats = std::mem::take(&mut st.pending_action_toasts);
+                    for a in ats {
+                        notify_styled(
+                            &ui,
+                            &st.toast_gen,
+                            a.text,
+                            0,
+                            &a.action_label,
+                            a.action_kind,
+                            a.ttl_ms,
+                        );
+                    }
+                    if st.page == 1
+                        && st.transfers_dirty
+                        && st.transfers_last_ui.elapsed() >= Duration::from_millis(200)
+                    {
+                        refresh_transfers(&mut st);
+                        push_transfers_ui(&ui, &st);
+                        st.transfers_last_ui = Instant::now();
+                        push_workspace(&ui, &mut st);
                         any = true;
                     }
                 }
+            } else if !st.sessions.is_empty() {
+                terminal::tick(&ui, &mut st);
+                if st.tabs_dirty {
+                    st.tabs_dirty = false;
+                    push_workspace(&ui, &mut st);
+                }
+                crate::graphics::sync(&ui, &mut st);
+                expire_closed_tabs(&mut st);
             }
-            if let Some(e) = flush_due_prefs(&mut st) {
-                let tg = st.toast_gen.clone();
-                notify(&ui, &tg, format!("保存偏好失败：{e}"));
-                any = true;
+            if st.detached_window_id.is_some() {
+                let zmodem_notices = std::mem::take(&mut st.pending_zmodem_notices);
+                for n in zmodem_notices {
+                    notify(&ui, &st.toast_gen, n);
+                    any = true;
+                }
+                let now = Instant::now();
+                let due_tabs: Vec<i32> = st
+                    .sessions
+                    .iter()
+                    .filter(|s| {
+                        s.reconnect_token == 0
+                            && s.phase != Phase::Ready
+                            && s.reconnect_due.is_some_and(|due| due <= now)
+                    })
+                    .map(|s| s.id)
+                    .collect();
+                for tab_id in due_tabs {
+                    if let Some(idx) = st.sessions.iter().position(|s| s.id == tab_id) {
+                        st.sessions[idx].reconnect_due = None;
+                        if start_reconnect_attempt(&ui, &mut st, idx) {
+                            any = true;
+                        }
+                    }
+                }
+                if let Some(e) = flush_due_prefs(&mut st) {
+                    let tg = st.toast_gen.clone();
+                    notify(&ui, &tg, format!("保存偏好失败：{e}"));
+                    any = true;
+                }
+                expire_closed_tabs(&mut st);
+                pending_actions.extend(st.pending_ui_action.drain(..));
             }
-            expire_closed_tabs(&mut st);
+        }
+        if !pending_actions.is_empty() {
+            any = true;
+            for action in pending_actions {
+                action(&ui);
+            }
         }
     }
     any
@@ -2432,6 +2480,10 @@ fn close_tab_now(ui: &AppWindow, st: &mut Inner, tab_id: i32) {
     }
     let _ = closed_primary_sid;
     if st.top_level_session_count() == 0 {
+        if let Some(window_id) = st.detached_window_id {
+            close_detached_window(ui, st, window_id);
+            return;
+        }
         st.page = 0;
         terminal::clear_focus(st);
     } else if active_closed && st.page == 1 {
@@ -2545,6 +2597,68 @@ fn undo_closed_tab_opt(ui: &AppWindow, st: &mut Inner, tab_id: Option<i32>) {
 fn load_dir_for_index(ui: &AppWindow, st: &mut Inner, idx: usize, new_path: Option<String>) {
     let backend = st.backend.clone();
     let active = Some(idx) == st.active_index();
+    // 本地目录树刷新（F5 / 文件操作完成刷新）：保留 @drives 合成根与已展开祖先链，
+    // 原地重列已缓存目录，避免刷新后跳回根并丢失当前浏览位置。
+    if new_path.is_none()
+        && st.sessions[idx].protocol == Protocol::Local
+        && st.sessions[idx].file_view_tree
+    {
+        {
+            let s = &mut st.sessions[idx];
+            let selected_path = if s.tree_selected >= 0 {
+                s.files
+                    .get(s.tree_selected as usize)
+                    .map(|f| f.path.clone())
+            } else {
+                None
+            };
+            let keys: Vec<String> = s.tree_children.keys().cloned().collect();
+            for key in keys {
+                match local_entries(&backend, &key) {
+                    Ok(items) => {
+                        s.tree_children.insert(key.clone(), items);
+                        s.tree_errors.remove(&key);
+                    }
+                    Err(e) => {
+                        s.tree_children.remove(&key);
+                        s.tree_expanded.remove(&key);
+                        s.tree_errors.insert(key, e);
+                    }
+                }
+            }
+            let root = s.file_path.clone();
+            if !s.tree_children.contains_key(&root) {
+                match local_entries(&backend, &root) {
+                    Ok(items) => {
+                        s.tree_children.insert(root, items);
+                        s.file_error = None;
+                    }
+                    Err(e) => {
+                        s.file_error = Some(e);
+                    }
+                }
+            }
+            s.files_loading = false;
+            s.dir_request_token = 0;
+            rebuild_tree_files(s);
+            s.tree_selected = selected_path
+                .and_then(|p| {
+                    s.files.iter().position(|f| {
+                        if cfg!(windows) {
+                            f.path.eq_ignore_ascii_case(&p)
+                        } else {
+                            f.path == p
+                        }
+                    })
+                })
+                .map(|i| i as i32)
+                .unwrap_or(-1);
+        }
+        if active {
+            push_file_panel(ui, st);
+        }
+        return;
+    }
     {
         let s = &mut st.sessions[idx];
         s.tree_selected = -1;
@@ -2644,9 +2758,14 @@ fn reset_editor_advanced_ui(ui: &AppWindow) {
     ui.set_ed_color_depth("".into());
     ui.set_ed_rdp_resolution("".into());
     ui.set_ed_rdp_fps("".into());
+    ui.set_ed_rdp_tls_cert_policy("systemRoots".into());
+    ui.set_ed_rdp_tls_min("1.2".into());
+    ui.set_ed_rdp_allow_standard_security(false);
+    ui.set_ed_rdp_allow_remote_clipboard_files(false);
     ui.set_ed_auto_restricted_admin(false);
     ui.set_ed_vnc_username_auth(false);
-    ui.set_ed_vnc_tls_policy("acceptAny".into());
+    ui.set_ed_vnc_tls_policy("systemRoots".into());
+    ui.set_ed_vnc_tls_pinned_pem("".into());
     ui.set_ed_ftps(false);
     ui.set_ed_ftps_accept_invalid(false);
     ui.set_ed_smb_wmi(false);
@@ -2931,6 +3050,11 @@ fn editor_test_signature(ui: &AppWindow, st: &Inner) -> String {
         ui.get_ed_proxy_pass().to_string(),
         ui.get_ed_smb_share().to_string(),
         ui.get_ed_vnc_tls_policy().to_string(),
+        ui.get_ed_vnc_tls_pinned_pem().to_string(),
+        ui.get_ed_rdp_tls_cert_policy().to_string(),
+        ui.get_ed_rdp_tls_min().to_string(),
+        ui.get_ed_rdp_allow_standard_security().to_string(),
+        ui.get_ed_rdp_allow_remote_clipboard_files().to_string(),
         ui.get_ed_vnc_username_auth().to_string(),
         ui.get_ed_legacy_algorithms().to_string(),
         ui.get_ed_ftps().to_string(),
@@ -2984,6 +3108,26 @@ fn build_editor_test_input(ui: &AppWindow, st: &Inner) -> Result<TestConnectionI
     let domain = ui.get_ed_domain().trim().to_string();
     let smb_share = ui.get_ed_smb_share().trim().to_string();
     let tls_policy = ui.get_ed_vnc_tls_policy().trim().to_string();
+    let tls_pinned_pem = ui.get_ed_vnc_tls_pinned_pem().trim().to_string();
+    let rdp_tls_cert_policy = if proto == Protocol::Rdp {
+        let v = ui.get_ed_rdp_tls_cert_policy().trim().to_string();
+        Some(if v == "acceptInvalid" {
+            "acceptInvalid".to_string()
+        } else {
+            "systemRoots".to_string()
+        })
+    } else {
+        None
+    };
+    let rdp_tls_min = if proto == Protocol::Rdp {
+        let v = ui.get_ed_rdp_tls_min().trim().to_string();
+        Some(match v.as_str() {
+            "1.0" | "1.1" | "1.2" | "1.3" => v,
+            _ => "1.2".to_string(),
+        })
+    } else {
+        None
+    };
     let px_kind = ui.get_ed_proxy_kind().trim().to_string();
     let disable_proxy = proto == Protocol::Ssh && px_kind.is_empty();
     let serial_port = if proto == Protocol::Serial {
@@ -3040,8 +3184,16 @@ fn build_editor_test_input(ui: &AppWindow, st: &Inner) -> Result<TestConnectionI
         vnc_tls_policy: if tls_policy.is_empty() {
             None
         } else {
-            Some(tls_policy)
+            Some(tls_policy.clone())
         },
+        vnc_tls_pinned_pem: (proto == Protocol::Vnc && tls_policy == "pinned")
+            .then(|| tls_pinned_pem.clone()),
+        rdp_tls_cert_policy,
+        rdp_tls_min,
+        rdp_allow_standard_security: (proto == Protocol::Rdp)
+            .then(|| ui.get_ed_rdp_allow_standard_security()),
+        rdp_allow_remote_clipboard_files: (proto == Protocol::Rdp)
+            .then(|| ui.get_ed_rdp_allow_remote_clipboard_files()),
         legacy_algorithms: ui.get_ed_legacy_algorithms(),
         proxy,
         disable_proxy,
@@ -3199,11 +3351,37 @@ fn open_editor_edit(ui: &AppWindow, st: &mut Inner, id: i32) {
         );
         ui.set_ed_rdp_resolution(d.rdp_resolution.clone().unwrap_or_default().into());
         ui.set_ed_rdp_fps(d.rdp_fps.map(|v| v.to_string()).unwrap_or_default().into());
+        ui.set_ed_rdp_tls_cert_policy(
+            if d.rdp_tls_cert_policy.trim().is_empty() {
+                "systemRoots".to_string()
+            } else {
+                d.rdp_tls_cert_policy.clone()
+            }
+            .into(),
+        );
+        ui.set_ed_rdp_tls_min(
+            if d.rdp_tls_min.trim().is_empty() {
+                "1.2".to_string()
+            } else {
+                d.rdp_tls_min.clone()
+            }
+            .into(),
+        );
+        ui.set_ed_rdp_allow_standard_security(d.rdp_allow_standard_security);
+        ui.set_ed_rdp_allow_remote_clipboard_files(d.rdp_allow_remote_clipboard_files);
         ui.set_ed_auto_restricted_admin(d.auto_enable_restricted_admin);
         ui.set_ed_vnc_username_auth(d.vnc_username_auth);
-        if !d.vnc_tls_policy.is_empty() {
-            ui.set_ed_vnc_tls_policy(d.vnc_tls_policy.clone().into());
-        }
+        // 旧版 VNC profile 的空白 TLS 策略在运行时视为 acceptAny，编辑时如实回显，
+        // 避免保存时被静默切换为严格校验。
+        ui.set_ed_vnc_tls_policy(
+            if d.vnc_tls_policy.trim().is_empty() {
+                "acceptAny".to_string()
+            } else {
+                d.vnc_tls_policy.clone()
+            }
+            .into(),
+        );
+        ui.set_ed_vnc_tls_pinned_pem(d.vnc_tls_pinned_pem.clone().into());
         ui.set_ed_ftps(d.ftps);
         ui.set_ed_ftps_accept_invalid(d.ftps_accept_invalid_certs);
         ui.set_ed_smb_wmi(d.smb_wmi);
@@ -3335,9 +3513,40 @@ fn perform_editor_save(ui: &AppWindow, st: &mut Inner) {
         .parse::<u32>()
         .ok()
         .filter(|v| matches!(v, 30 | 60));
+    let rdp_tls_cert_policy = if proto == Protocol::Rdp {
+        let v = ui.get_ed_rdp_tls_cert_policy().trim().to_string();
+        if v == "acceptInvalid" {
+            "acceptInvalid".to_string()
+        } else {
+            "systemRoots".to_string()
+        }
+    } else {
+        String::new()
+    };
+    let rdp_tls_min = if proto == Protocol::Rdp {
+        let v = ui.get_ed_rdp_tls_min().trim().to_string();
+        match v.as_str() {
+            "1.0" | "1.1" | "1.2" | "1.3" => v,
+            _ => "1.2".to_string(),
+        }
+    } else {
+        String::new()
+    };
+    let rdp_allow_standard_security =
+        proto == Protocol::Rdp && ui.get_ed_rdp_allow_standard_security();
+    let rdp_allow_remote_clipboard_files =
+        proto == Protocol::Rdp && ui.get_ed_rdp_allow_remote_clipboard_files();
     let auto_enable_restricted_admin = ui.get_ed_auto_restricted_admin();
     let vnc_username_auth = ui.get_ed_vnc_username_auth();
     let vnc_tls_policy = ui.get_ed_vnc_tls_policy().trim().to_string();
+    let vnc_tls_pinned_pem = ui.get_ed_vnc_tls_pinned_pem().trim().to_string();
+    if proto == Protocol::Vnc
+        && vnc_tls_policy.eq_ignore_ascii_case("pinned")
+        && vnc_tls_pinned_pem.is_empty()
+    {
+        ui.set_ed_error("VNC 固定证书模式需要填写 PEM 证书".into());
+        return;
+    }
     let ftps = ui.get_ed_ftps();
     let ftps_accept_invalid_certs = ui.get_ed_ftps_accept_invalid();
     let smb_wmi = ui.get_ed_smb_wmi();
@@ -3614,9 +3823,18 @@ fn perform_editor_save(ui: &AppWindow, st: &mut Inner) {
         jump_hosts,
         clear_jump_hosts,
         vnc_tls_policy,
+        vnc_tls_pinned_pem: if proto == Protocol::Vnc {
+            vnc_tls_pinned_pem
+        } else {
+            String::new()
+        },
         agent_allowed_fingerprints,
         rdp_resolution,
         rdp_fps,
+        rdp_tls_cert_policy,
+        rdp_tls_min,
+        rdp_allow_standard_security,
+        rdp_allow_remote_clipboard_files,
         smb_wmi: proto == Protocol::Smb && smb_wmi,
         serial,
         smb_share,
@@ -3690,16 +3908,24 @@ fn perform_editor_save(ui: &AppWindow, st: &mut Inner) {
 
 /// 关闭通用确认框并归还焦点（Esc / 取消按钮共用）。
 fn close_confirm(ui: &AppWindow, st: &mut Inner) {
-    if let Some(ConfirmAction::SmbEnableRam { .. }) = st.confirm_action.take() {
-        st.smb_ram_busy = false;
-        st.smb_ram_label.clear();
-        push_workspace(ui, st);
-    }
-    if let Some(ConfirmAction::McpCallTool { server, tool, .. }) = st.confirm_action.take() {
-        st.extra_ui.mcp_calling = false;
-        st.extra_ui.mcp_call_pending_args = None;
-        st.extra_ui.mcp_call_result = format!("[Cancelled] {tool} @ {server}\n用户已取消调用");
-        push_extra_ui(ui, st);
+    match st.confirm_action.take() {
+        Some(ConfirmAction::SmbEnableRam { .. }) => {
+            st.smb_ram_busy = false;
+            st.smb_ram_label.clear();
+            push_workspace(ui, st);
+        }
+        Some(ConfirmAction::McpCallTool { server, tool, .. }) => {
+            st.extra_ui.mcp_calling = false;
+            st.extra_ui.mcp_call_pending_args = None;
+            st.extra_ui.mcp_call_result =
+                format!("[Cancelled] {tool} @ {server}\n用户已取消调用");
+            push_extra_ui(ui, st);
+        }
+        Some(ConfirmAction::QuitDiscardFileEdit) => {
+            // 取消更新退出确认：清除待安装路径，不启动安装程序（保留已验证记录）。
+            cancel_pending_update_install(ui, st);
+        }
+        _ => {}
     }
     st.confirm_open = false;
     st.confirm_action = None;

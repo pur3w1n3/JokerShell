@@ -69,7 +69,8 @@ pub fn clear_auto_unlock_key() -> Result<()> {
 }
 
 /// 一次性迁移：把旧服务名 `jockershell` 下的凭证条目复制到新服务名，
-/// 返回成功迁移的新引用列表。keyring v1 无法枚举条目，调用方需从数据库提供引用对。
+/// 复制成功后尽力删除旧条目，返回成功迁移的新引用列表。
+/// keyring v1 无法枚举条目，调用方需从数据库提供引用对。
 pub fn migrate_legacy_entries(old_refs: &[String], new_refs: &[String]) -> Vec<String> {
     let mut done = Vec::new();
     for (old, new) in old_refs.iter().zip(new_refs.iter()) {
@@ -83,6 +84,23 @@ pub fn migrate_legacy_entries(old_refs: &[String], new_refs: &[String]) -> Vec<S
             continue;
         };
         if new_entry.set_password(&raw).is_ok() {
+            // 回读确认新条目确实落库后才删除旧条目：任何一步中断都不会丢凭证
+            // （最坏情况新旧各一份，下次迁移幂等重试）。
+            match new_entry.get_password() {
+                Ok(readback) if readback == raw => {}
+                Ok(_) => {
+                    eprintln!("[jsh-store] 新 keyring 凭证回读不一致，保留旧条目（{new}）");
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("[jsh-store] 新 keyring 凭证回读失败，保留旧条目（{new}）: {e}");
+                    continue;
+                }
+            }
+            // 删除失败不影响迁移结果（下次可重试）；仅记录日志避免静默残留。
+            if let Err(e) = old_entry.delete_credential() {
+                eprintln!("[jsh-store] 清理旧 keyring 凭证条目失败（{old}）: {e}");
+            }
             done.push(new.clone());
         }
     }
@@ -111,9 +129,12 @@ impl KeyringCredentialStore {
 
 impl CredentialStore for KeyringCredentialStore {
     fn get(&self, key: &CredentialRef) -> Result<Credential> {
-        let raw = Self::entry(key)?
-            .get_password()
-            .map_err(|e| DomainError::storage(format!("读取凭证失败: {e}")))?;
+        let raw = match Self::entry(key)?.get_password() {
+            Ok(raw) => raw,
+            // NoEntry 必须映射为「确定不存在」，不能与后端不可用混为一谈。
+            Err(keyring::Error::NoEntry) => return Err(DomainError::user("未找到凭证")),
+            Err(e) => return Err(DomainError::storage(format!("读取凭证失败: {e}"))),
+        };
         serde_json::from_str(&raw).map_err(|e| DomainError::storage(format!("解析凭证失败: {e}")))
     }
 
@@ -123,7 +144,12 @@ impl CredentialStore for KeyringCredentialStore {
             .map_err(|e| DomainError::storage(format!("序列化凭证失败: {e}")))?;
         Self::entry(key)?
             .set_password(&raw)
-            .map_err(|e| DomainError::storage(format!("写入凭证失败: {e}")))
+            .map_err(|e| match e {
+                keyring::Error::TooLong(attr, limit) => DomainError::user(format!(
+                    "凭证超出系统密钥环长度限制（{attr} 最大 {limit} 字符），请拆分或改用主口令保险库"
+                )),
+                other => DomainError::storage(format!("写入凭证失败（可能超出系统密钥环大小限制）: {other}")),
+            })
     }
 
     fn delete(&self, key: &CredentialRef) -> Result<()> {

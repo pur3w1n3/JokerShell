@@ -555,7 +555,10 @@ async fn vencrypt_x509_vnc_uses_des_auth() {
         username: None,
         password: Some("password".into()),
     };
-    VncClient::connect("127.0.0.1", port, &creds).await.unwrap();
+    let policy = VncTlsPolicy::Pinned(vec![pem_der(TEST_CERT_PEM)]);
+    VncClient::connect_with_policy("127.0.0.1", port, &creds, policy)
+        .await
+        .unwrap();
     server.await.unwrap();
 }
 
@@ -588,7 +591,10 @@ async fn vencrypt_tls_vnc_accepts_user_password_credentials() {
         username: Some("vncadmin".into()),
         password: Some("password".into()),
     };
-    VncClient::connect("127.0.0.1", port, &creds).await.unwrap();
+    let policy = VncTlsPolicy::Pinned(vec![pem_der(TEST_CERT_PEM)]);
+    VncClient::connect_with_policy("127.0.0.1", port, &creds, policy)
+        .await
+        .unwrap();
     server.await.unwrap();
 }
 
@@ -611,9 +617,15 @@ async fn vencrypt_x509_none_is_anonymous() {
         server_init_block(&mut tls).await;
     });
 
-    VncClient::connect("127.0.0.1", port, &VncCredentials::default())
-        .await
-        .unwrap();
+    let policy = VncTlsPolicy::Pinned(vec![pem_der(TEST_CERT_PEM)]);
+    VncClient::connect_with_policy(
+        "127.0.0.1",
+        port,
+        &VncCredentials::default(),
+        policy,
+    )
+    .await
+    .unwrap();
     server.await.unwrap();
 }
 
@@ -1217,5 +1229,482 @@ async fn vnc_rejects_oversized_rectangle_before_allocating() {
     client.request_full_update().await.unwrap();
     let err = client.read_update().await.unwrap_err();
     assert!(err.to_string().contains("矩形尺寸"), "{err}");
+    server.await.unwrap();
+}
+
+// ─── 安全协商回退 / 3.3 None 兼容 ────────────────────────────────────────
+
+/// 假服务器完成一次 RFB 3.8 None 握手并返回流。
+async fn accept_none_handshake(listener: &TcpListener, w: u16, h: u16) -> tokio::net::TcpStream {
+    let (mut s, _) = listener.accept().await.unwrap();
+    s.write_all(b"RFB 003.008\n").await.unwrap();
+    let mut ver = [0u8; 12];
+    s.read_exact(&mut ver).await.unwrap();
+    s.write_all(&[1, 1]).await.unwrap();
+    let mut sel = [0u8; 1];
+    s.read_exact(&mut sel).await.unwrap();
+    assert_eq!(sel[0], 1, "客户端应选择 None");
+    s.write_all(&[0, 0, 0, 0]).await.unwrap();
+    server_init_block_wh(&mut s, w, h).await;
+    s
+}
+
+fn raw_update(updates: &[(u16, u16, u16, u16, [u8; 4])]) -> Vec<u8> {
+    let mut update = Vec::new();
+    update.extend_from_slice(&[0, 0]); // FramebufferUpdate + padding
+    update.extend_from_slice(&(updates.len() as u16).to_be_bytes());
+    for &(x, y, w, h, px) in updates {
+        update.extend_from_slice(&x.to_be_bytes());
+        update.extend_from_slice(&y.to_be_bytes());
+        update.extend_from_slice(&w.to_be_bytes());
+        update.extend_from_slice(&h.to_be_bytes());
+        update.extend_from_slice(&0i32.to_be_bytes()); // Raw
+        for _ in 0..(w as usize * h as usize) {
+            update.extend_from_slice(&px);
+        }
+    }
+    update
+}
+
+/// VeNCrypt 子类型列表无可匹配变体时，应重新连接并回退到下一个安全类型 VncAuth。
+#[tokio::test]
+async fn vnc_falls_back_from_vencrypt_subtype_to_vnc_auth() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        // 第一次连接：客户端选择 VeNCrypt(19)，服务器只给不支持的子类型 999。
+        let (mut s1, _) = listener.accept().await.unwrap();
+        s1.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut ver = [0u8; 12];
+        s1.read_exact(&mut ver).await.unwrap();
+        s1.write_all(&[2, 19, 2]).await.unwrap();
+        let mut sel = [0u8; 1];
+        s1.read_exact(&mut sel).await.unwrap();
+        assert_eq!(sel[0], 19, "首选应为 VeNCrypt");
+        s1.write_all(&[0x00]).await.unwrap();
+        let mut cver = [0u8; 2];
+        s1.read_exact(&mut cver).await.unwrap();
+        s1.write_all(&1u16.to_be_bytes()).await.unwrap();
+        s1.write_all(&999u32.to_be_bytes()).await.unwrap();
+        drop(s1);
+
+        // 第二次连接：跳过 VeNCrypt，客户端选择 VncAuth(2) 并完成 DES 认证。
+        let (mut s2, _) = listener.accept().await.unwrap();
+        s2.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut ver = [0u8; 12];
+        s2.read_exact(&mut ver).await.unwrap();
+        s2.write_all(&[2, 19, 2]).await.unwrap();
+        let mut sel = [0u8; 1];
+        s2.read_exact(&mut sel).await.unwrap();
+        assert_eq!(sel[0], 2, "VeNCrypt 失败后应回退到 VncAuth");
+        let challenge: Vec<u8> = (0..16).collect();
+        s2.write_all(&challenge).await.unwrap();
+        let mut response = [0u8; 16];
+        s2.read_exact(&mut response).await.unwrap();
+        assert_eq!(
+            response,
+            [
+                0xb8, 0x66, 0x92, 0x41, 0x25, 0xc8, 0xee, 0xbb, 0x9d, 0xeb, 0xc1, 0xdb, 0x61, 0xc5,
+                0x38, 0xe2,
+            ]
+        );
+        s2.write_all(&0u32.to_be_bytes()).await.unwrap();
+        server_init_block(&mut s2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let creds = VncCredentials {
+        username: None,
+        password: Some("password".into()),
+    };
+    VncClient::connect("127.0.0.1", port, &creds)
+        .await
+        .unwrap();
+    server.await.unwrap();
+}
+
+/// TLS(18) 握手失败后应回退到下一个安全类型 None。
+#[tokio::test]
+async fn vnc_falls_back_to_none_when_tls_handshake_fails() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (mut s1, _) = listener.accept().await.unwrap();
+        s1.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut ver = [0u8; 12];
+        s1.read_exact(&mut ver).await.unwrap();
+        s1.write_all(&[3, 18, 2, 1]).await.unwrap();
+        let mut sel = [0u8; 1];
+        s1.read_exact(&mut sel).await.unwrap();
+        assert_eq!(sel[0], 18, "无 TLS 证书配置时应首选匿名 TLS");
+        s1.write_all(b"this is definitely not a TLS ServerHello").await.unwrap();
+        drop(s1);
+
+        let mut s2 = accept_none_handshake(&listener, 2, 1).await;
+        let _ = &mut s2; // 已由 accept_none_handshake 完成
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    VncClient::connect("127.0.0.1", port, &VncCredentials::default())
+        .await
+        .unwrap();
+    server.await.unwrap();
+}
+
+/// TLS 升级后服务器只提供密码认证（VncAuth），但客户端无凭证 → 协商失败，
+/// 应重新连接并回退到原始列表中的 None。
+#[tokio::test]
+async fn vnc_falls_back_after_post_tls_list_has_only_password_auth() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (s1, _) = listener.accept().await.unwrap();
+        let mut s1 = s1;
+        s1.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut ver = [0u8; 12];
+        s1.read_exact(&mut ver).await.unwrap();
+        s1.write_all(&[3, 18, 2, 1]).await.unwrap();
+        let mut sel = [0u8; 1];
+        s1.read_exact(&mut sel).await.unwrap();
+        assert_eq!(sel[0], 18);
+        let mut tls = test_tls_acceptor().accept(s1).await.unwrap();
+        // 升级后列表只有 VncAuth(2)，无凭证客户端不可用。
+        tls.write_all(&[1, 2]).await.unwrap();
+        drop(tls);
+
+        let mut s2 = accept_none_handshake(&listener, 2, 1).await;
+        let _ = &mut s2;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let policy = VncTlsPolicy::Pinned(vec![pem_der(TEST_CERT_PEM)]);
+    VncClient::connect_with_policy("127.0.0.1", port, &VncCredentials::default(), policy)
+        .await
+        .unwrap();
+    server.await.unwrap();
+}
+
+/// RFB 3.3 服务器选择 None 时，即使保存了密码凭证也允许连接（且不发送多余的
+/// 客户端安全类型选择字节）。
+#[tokio::test]
+async fn rfb33_server_none_allowed_with_saved_credentials() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(b"RFB 003.003\n").await.unwrap();
+        let mut ver = [0u8; 12];
+        s.read_exact(&mut ver).await.unwrap();
+        assert_eq!(&ver, b"RFB 003.003\n");
+        // 3.3 由服务器指定安全类型：1 = None；无 SecurityResult。
+        s.write_all(&1u32.to_be_bytes()).await.unwrap();
+        server_init_block(&mut s).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let creds = VncCredentials {
+        username: None,
+        password: Some("saved-secret".into()),
+    };
+    let client = VncClient::connect("127.0.0.1", port, &creds)
+        .await
+        .unwrap();
+    assert_eq!(client.size(), (2, 1));
+    server.await.unwrap();
+}
+
+// ─── 空闲超时（按块重置）/ 取消安全 ─────────────────────────────────────
+
+/// 大消息分段到达：每块间隔小于空闲超时、总时长超过空闲超时必须成功。
+#[tokio::test]
+async fn read_update_idle_timeout_resets_on_progress() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let mut s = accept_none_handshake(&listener, 2, 1).await;
+        let mut req = [0u8; 10];
+        s.read_exact(&mut req).await.unwrap();
+        let update = raw_update(&[(0, 0, 2, 1, [0, 0, 255, 0])]); // 24 字节
+        for chunk in update.chunks(4) {
+            s.write_all(chunk).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    });
+
+    let mut client = VncClient::connect("127.0.0.1", port, &VncCredentials::default())
+        .await
+        .unwrap();
+    client.set_read_idle_timeout(Duration::from_millis(150));
+    client.request_full_update().await.unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(client.read_update().await.unwrap(), 1);
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "测试总耗时应超过单次空闲超时: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(&client.framebuffer.rgba()[0..4], &[255, 0, 0, 255]);
+    server.await.unwrap();
+}
+
+/// 消息体中途停滞超过空闲超时 → 明确超时错误，不会永久挂起。
+#[tokio::test]
+async fn read_update_idle_timeout_fires_when_body_stalls() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let mut s = accept_none_handshake(&listener, 2, 1).await;
+        let mut req = [0u8; 10];
+        s.read_exact(&mut req).await.unwrap();
+        let update = raw_update(&[(0, 0, 2, 1, [0, 0, 255, 0])]);
+        s.write_all(&update[..6]).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let mut client = VncClient::connect("127.0.0.1", port, &VncCredentials::default())
+        .await
+        .unwrap();
+    client.set_read_idle_timeout(Duration::from_millis(120));
+    client.request_full_update().await.unwrap();
+    let started = std::time::Instant::now();
+    let err = client.read_update().await.unwrap_err();
+    assert!(
+        err.to_string().contains("空闲超时"),
+        "应报告空闲超时: {err}"
+    );
+    assert!(started.elapsed() < Duration::from_millis(1200));
+    server.abort();
+}
+
+/// 外部 `tokio::time::timeout` 取消半途的 read_update 后，已收字节保留在
+/// 内部缓冲；重新调用 read_update 能继续完成同一条消息且状态不错位。
+#[tokio::test]
+async fn read_update_external_cancel_is_cancel_safe() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let mut s = accept_none_handshake(&listener, 2, 1).await;
+        let mut req = [0u8; 10];
+        s.read_exact(&mut req).await.unwrap();
+        let update = raw_update(&[(0, 0, 2, 1, [0, 0, 255, 0])]);
+        s.write_all(&update[..10]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        s.write_all(&update[10..]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let mut client = VncClient::connect("127.0.0.1", port, &VncCredentials::default())
+        .await
+        .unwrap();
+    client.request_full_update().await.unwrap();
+    let first = tokio::time::timeout(Duration::from_millis(40), client.read_update()).await;
+    assert!(first.is_err(), "首次调用应在半途被取消");
+    let n = tokio::time::timeout(Duration::from_secs(2), client.read_update())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 1, "保留已收字节后应完成同一条消息");
+    assert_eq!(&client.framebuffer.rgba()[0..4], &[255, 0, 0, 255]);
+    server.await.unwrap();
+}
+
+/// 取消句柄可中止阻塞在等待消息类型字节上的 read_update，返回 Cancelled 且不泄漏连接。
+#[tokio::test]
+async fn cancel_handle_aborts_blocked_read_update() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let mut s = accept_none_handshake(&listener, 2, 1).await;
+        let mut buf = [0u8; 64];
+        loop {
+            match s.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let client = VncClient::connect("127.0.0.1", port, &VncCredentials::default())
+        .await
+        .unwrap();
+    let handle = client.cancel_handle();
+    let task = tokio::spawn(async move {
+        let mut client = client;
+        let res = client.read_update().await;
+        (client, res)
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    handle.cancel();
+    let (client, res) = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    let err = res.unwrap_err();
+    assert!(err.to_string().contains("取消"), "应返回取消错误: {err}");
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+// ─── 剪贴板（Latin-1 + 事件 + 上限）────────────────────────────────────
+
+#[tokio::test]
+async fn vnc_server_cut_text_reports_clipboard_and_drains_oversize() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let mut s = accept_none_handshake(&listener, 2, 1).await;
+        let mut req = [0u8; 10];
+        s.read_exact(&mut req).await.unwrap();
+
+        // 标准 ISO-8859-1 文本 "hié!"（0xE9 = é）。
+        let text = [b'h', b'i', 0xE9, b'!'];
+        let mut cut = vec![3u8, 0, 0, 0];
+        cut.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        cut.extend_from_slice(&text);
+        s.write_all(&cut).await.unwrap();
+
+        // 超大剪贴板：必须完整排空且不缓存内容，后续消息仍对齐。
+        let oversized = jsh_vnc::MAX_CLIPBOARD_BYTES + 4;
+        s.write_all(&[3, 0, 0, 0]).await.unwrap();
+        s.write_all(&(oversized as u32).to_be_bytes()).await.unwrap();
+        let chunk = vec![b'x'; 8192];
+        let mut remaining = oversized;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            s.write_all(&chunk[..n]).await.unwrap();
+            remaining -= n;
+        }
+        let update = raw_update(&[(0, 0, 2, 1, [0, 0, 255, 0])]);
+        s.write_all(&update).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let mut client = VncClient::connect("127.0.0.1", port, &VncCredentials::default())
+        .await
+        .unwrap();
+    client.request_full_update().await.unwrap();
+
+    assert_eq!(client.read_update().await.unwrap(), 0);
+    assert_eq!(client.take_clipboard().as_deref(), Some("hié!"));
+    assert!(client.take_clipboard().is_none());
+
+    assert_eq!(client.read_update().await.unwrap(), 0, "超大 CutText 应排空忽略");
+    assert!(client.take_clipboard().is_none());
+
+    assert_eq!(client.read_update().await.unwrap(), 1);
+    assert_eq!(&client.framebuffer.rgba()[0..4], &[255, 0, 0, 255]);
+    server.await.unwrap();
+}
+
+/// 标准 ClientCutText 必须发送 ISO-8859-1 字节；Latin-1 外字符应显式报错而不是写入 UTF-8。
+#[tokio::test]
+async fn vnc_client_cut_text_encodes_latin1_and_rejects_unrepresentable() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let mut s = accept_none_handshake(&listener, 2, 1).await;
+        // 第一条："café" → Latin-1 字节。
+        let mut hdr = [0u8; 8];
+        s.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 6, "应为 ClientCutText");
+        assert_eq!(&hdr[1..8], &[0, 0, 0, 0, 0, 0, 4]);
+        let mut body = [0u8; 4];
+        s.read_exact(&mut body).await.unwrap();
+        assert_eq!(body, [b'c', b'a', b'f', 0xE9], "必须为 ISO-8859-1 而非 UTF-8");
+        // 第二条：失败的 UTF-8 文本不应产生任何字节；紧接着的 "ok" 必须完整对齐。
+        s.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 6);
+        assert_eq!(&hdr[4..8], &2u32.to_be_bytes());
+        let mut ok = [0u8; 2];
+        s.read_exact(&mut ok).await.unwrap();
+        assert_eq!(&ok, b"ok");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let mut client = VncClient::connect("127.0.0.1", port, &VncCredentials::default())
+        .await
+        .unwrap();
+    client.send_client_cut_text("café").await.unwrap();
+    assert!(
+        client.send_client_cut_text("你好").await.is_err(),
+        "非 Latin-1 字符应显式报错"
+    );
+    client.send_client_cut_text("ok").await.unwrap();
+    server.await.unwrap();
+}
+
+// ─── 脏区裁剪与尺寸变化 ─────────────────────────────────────────────────
+
+#[tokio::test]
+async fn take_dirty_clips_out_of_bounds_rect_and_resets_on_resize() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let mut s = accept_none_handshake(&listener, 4, 4).await;
+        let mut req = [0u8; 10];
+        s.read_exact(&mut req).await.unwrap();
+
+        // 1) 越界 Raw 矩形：x=3,y=2,w=4,h=4（真实像素只覆盖 1x2）。
+        let update = raw_update(&[(3, 2, 4, 4, [0, 0, 255, 0])]);
+        s.write_all(&update).await.unwrap();
+
+        // 2) DesktopSize 缩小到 2x1（1 个矩形，无附加负载）。
+        let mut resize = Vec::new();
+        resize.extend_from_slice(&[0, 0]);
+        resize.extend_from_slice(&1u16.to_be_bytes());
+        resize.extend_from_slice(&0u16.to_be_bytes());
+        resize.extend_from_slice(&0u16.to_be_bytes());
+        resize.extend_from_slice(&2u16.to_be_bytes());
+        resize.extend_from_slice(&1u16.to_be_bytes());
+        resize.extend_from_slice(&(-223i32).to_be_bytes());
+        s.write_all(&resize).await.unwrap();
+
+        // 3) 缩小后再发越界 Raw：x=1,y=0,w=2,h=1（只覆盖 1 列）。
+        let update2 = raw_update(&[(1, 0, 2, 1, [0, 255, 0, 0])]);
+        s.write_all(&update2).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    });
+
+    let mut client = VncClient::connect("127.0.0.1", port, &VncCredentials::default())
+        .await
+        .unwrap();
+    assert_eq!(client.size(), (4, 4));
+    client.request_full_update().await.unwrap();
+
+    assert_eq!(client.read_update().await.unwrap(), 1);
+    let dirty = client.take_dirty().expect("应有脏区");
+    assert_eq!(dirty, (3, 2, 1, 2), "脏区必须裁剪到帧缓冲内");
+    assert_eq!(client.framebuffer.rgba_rect(dirty.0, dirty.1, dirty.2, dirty.3).len(), 8);
+    assert_eq!(&client.framebuffer.rgba()[0..4], &[0, 0, 0, 0], "越界外区域不应被写");
+    let off = (2 * 4 + 3) * 4;
+    assert_eq!(&client.framebuffer.rgba()[off..off + 4], &[255, 0, 0, 255]);
+
+    assert_eq!(client.read_update().await.unwrap(), 1);
+    assert_eq!(client.size(), (2, 1));
+    let dirty = client.take_dirty().expect("尺寸变化后应整屏脏");
+    assert_eq!(dirty, (0, 0, 2, 1));
+    assert_eq!(client.framebuffer.rgba_rect(0, 0, 2, 1).len(), 8);
+
+    assert_eq!(client.read_update().await.unwrap(), 1);
+    let dirty = client.take_dirty().expect("应有脏区");
+    assert_eq!(dirty, (1, 0, 1, 1));
+    let rect = client.framebuffer.rgba_rect(dirty.0, dirty.1, dirty.2, dirty.3);
+    assert_eq!(rect.len(), 4);
+    assert_eq!(rect, vec![0, 255, 0, 255]);
     server.await.unwrap();
 }

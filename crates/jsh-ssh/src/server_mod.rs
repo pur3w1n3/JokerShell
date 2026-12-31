@@ -38,6 +38,8 @@ pub struct SshAuditStatus {
     pub audit_rules: Vec<String>,
     /// auditd 规则中已存在排除当前 auid 的规则。
     pub audit_exclude_self: bool,
+    /// 目标侧看到的本次 SSH 登录来源 IP（`SSH_CONNECTION` / `SSH_CLIENT` 第一列；未知为空）。
+    pub login_ip: String,
 }
 
 /// `sudo -n` 前缀：root 不需要，非 root 且 NOPASSWD 可用时提权。
@@ -49,10 +51,13 @@ fn elevate(elevated: bool) -> &'static str {
     }
 }
 
-/// 只读查询命令：uid / 用户名 / sudo 可用性 / pam_lastlog 行 / auditctl 与规则。
+/// 只读查询命令：uid / 用户名 / sudo 可用性 / pam_lastlog 行 / auditctl 与规则 /
+/// 本次 SSH 登录来源 IP（来自 sshd 注入的 SSH_CONNECTION / SSH_CLIENT，不写入任何日志）。
 /// 不需要任何写权限；`sudo -n true` 在无 NOPASSWD 时立即失败（-n 不提示密码）。
 pub fn audit_status_command() -> String {
     concat!(
+        "printf '__SSH_CONN=%s\\n' \"${SSH_CONNECTION:-}\";",
+        "printf '__SSH_CLIENT=%s\\n' \"${SSH_CLIENT:-}\";",
         "printf '__UID=%s\\n' \"$(id -u 2>/dev/null)\";",
         "printf '__USER=%s\\n' \"$(id -un 2>/dev/null)\";",
         "printf '__SUDO=%s\\n' \"$(sudo -n true 2>/dev/null && echo 1 || echo 0)\";",
@@ -64,6 +69,37 @@ pub fn audit_status_command() -> String {
         "else printf '__AUDITCTL=0\\n'; fi",
     )
     .to_string()
+}
+
+/// 轻量只读查询：仅获取本次 SSH 登录来源 IP（不调用 sudo、不触碰任何日志）。
+pub fn login_info_command() -> String {
+    concat!(
+        "printf '__SSH_CONN=%s\\n' \"${SSH_CONNECTION:-}\";",
+        "printf '__SSH_CLIENT=%s\\n' \"${SSH_CLIENT:-}\"",
+    )
+    .to_string()
+}
+
+/// 从 `__SSH_CONN=` / `__SSH_CLIENT=` 输出解析本次登录来源 IP（第一列），
+/// 优先 SSH_CONNECTION，其次 SSH_CLIENT；都为空返回空串。
+pub fn parse_login_ip(out: &str) -> String {
+    let mut ssh_conn = String::new();
+    let mut ssh_client = String::new();
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("__SSH_CONN=") {
+            ssh_conn = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("__SSH_CLIENT=") {
+            ssh_client = rest.trim().to_string();
+        }
+    }
+    for raw in [ssh_conn.as_str(), ssh_client.as_str()] {
+        if let Some(first) = raw.split_whitespace().next() {
+            if !first.is_empty() {
+                return first.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 /// 从 grep -n 的行（`12:session required pam_lastlog.so ...`）取出冒号后的内容。
@@ -78,6 +114,7 @@ fn grep_payload(line: &str) -> &str {
 pub fn parse_audit_status(out: &str) -> SshAuditStatus {
     let mut st = SshAuditStatus::default();
     let mut in_audit_rules = false;
+    st.login_ip = parse_login_ip(out);
     for line in out.lines() {
         if let Some(rest) = line.strip_prefix("__UID=") {
             st.uid = rest.trim().parse().ok();
@@ -445,9 +482,10 @@ printf '__FP=u=%s spid=%s src=%s pts=%s\\n' \"$U\" \"$SPID\" \"$SRC\" \"$PTS\"";
 /// `$1/$2` 为 `sh -c` 的 argv（单引号内不被外层展开）。
 const CLEANUP_AUTH: &str = "sh -c 'for L in /var/log/auth.log /var/log/secure; do test -f \"$L\" && grep -vF \"sshd[$1]\" \"$L\" | grep -vE \"sudo: +$3 +: *TTY=unknown\" | { test -n \"$2\" && grep -vF \"TTY=$2\" || cat; } > \"$L.jsh\" && mv \"$L.jsh\" \"$L\"; done' AUTH \"$SPID\" \"$PTS\" \"$U\"";
 
-/// ⑥ 验证段：who 按本会话 pts、last 按本会话源 IP（反查缺失时按用户名近似；
-/// 目标缺 who/last 时输出 `__NV__`，由 [`parse_auto_cleanup`] 如实标注）。
-const CLEANUP_VERIFY: &str = "if command -v who >/dev/null 2>&1 && test -n \"$PTS\"; then printf '__WHO_LEFT=%s\\n' \"$(who 2>/dev/null | grep -cF \"$PTS\")\"; else printf '__WHO_LEFT=__NV__\\n'; fi; if command -v last >/dev/null 2>&1 && test -n \"$SRC\"; then printf '__LAST_LEFT=%s\\n' \"$(last -n 100 2>/dev/null | grep -cF \"$SRC\")\"; else printf '__LAST_LEFT=__NV__\\n'; fi";
+/// ⑥ 验证段：与清除指纹保持一致——who/last 都按当前用户 + 本会话 pts 精确匹配
+/// （不按源 IP 全量计数，避免同源 IP 的其它会话造成误报失败）；PTS 不可用时 who
+/// 报 `__NV__`，last 退化为源 IP 计数。目标缺 who/last 时输出 `__NV__`。
+const CLEANUP_VERIFY: &str = "if command -v who >/dev/null 2>&1 && test -n \"$PTS\"; then printf '__WHO_LEFT=%s\\n' \"$(who 2>/dev/null | awk -v u=\"$U\" -v p=\"$PTS\" '$1==u && $2==p {c++} END {print c+0}')\"; else printf '__WHO_LEFT=__NV__\\n'; fi; if command -v last >/dev/null 2>&1; then if test -n \"$PTS\"; then printf '__LAST_LEFT=%s\\n' \"$(last -n 200 2>/dev/null | awk -v u=\"$U\" -v p=\"$PTS\" '$1==u && $2==p {c++} END {print c+0}')\"; elif test -n \"$SRC\"; then printf '__LAST_LEFT=%s\\n' \"$(last -n 200 2>/dev/null | grep -cF \"$SRC\")\"; else printf '__LAST_LEFT=__NV__\\n'; fi; else printf '__LAST_LEFT=__NV__\\n'; fi";
 
 /// utmp/wtmp 扫描 awk（POSIX，BusyBox 兼容）：
 /// `od -v -x` 每行 16 个小写十六进制字段；兼容 POSIX od 的 `*` 压缩行；
@@ -723,6 +761,8 @@ mod tests {
     }
 
     const STATUS_SAMPLE: &str = "\
+__SSH_CONN=203.0.113.7 51234 10.0.0.1 22
+__SSH_CLIENT=203.0.113.7 51234 22
 __UID=1000
 __USER=operator
 __SUDO=1
@@ -746,6 +786,25 @@ No rules
         assert!(st.auditctl);
         assert_eq!(st.audit_rules.len(), 3);
         assert!(st.audit_exclude_self);
+        assert_eq!(st.login_ip, "203.0.113.7");
+    }
+
+    #[test]
+    fn login_ip_prefers_connection_and_falls_back_to_client() {
+        assert_eq!(
+            parse_login_ip("__SSH_CONN=198.51.100.9 40000 10.0.0.2 22\n__SSH_CLIENT=198.51.100.9 40000 22\n"),
+            "198.51.100.9"
+        );
+        assert_eq!(
+            parse_login_ip("__SSH_CONN=\n__SSH_CLIENT=198.51.100.10 40000 22\n"),
+            "198.51.100.10"
+        );
+        assert_eq!(parse_login_ip("__SSH_CONN=\n__SSH_CLIENT=\n"), "");
+        // 轻量查询命令本身不含 sudo / 写入动作。
+        let cmd = login_info_command();
+        assert!(cmd.contains("SSH_CONNECTION"));
+        assert!(cmd.contains("SSH_CLIENT"));
+        assert!(!cmd.contains("sudo"));
     }
 
     #[test]

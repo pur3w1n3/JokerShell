@@ -134,20 +134,20 @@ mod second_wave_file_tests {
                 task_percent: 0.0, task_kind: 0,
             },
         ];
-        // body starts at 36 (titlebar)+44 (tabbar), row list starts +156, first row @ +2
+        // body starts at 36 (titlebar)+44 (tabbar), row list starts +132, first row @ +2
         let body_y = 80.0;
         let body_h = 400.0;
-        let hit0 = hit_test_file_rows(&rows, 120.0, body_y + 156.0 + 3.0, 1000.0, 600.0, body_y, body_h, 300.0, 28.0, 0.0);
+        let hit0 = hit_test_file_rows(&rows, 120.0, body_y + 132.0 + 3.0, 1000.0, 600.0, body_y, body_h, 300.0, 28.0, 0.0);
         assert_eq!(hit0, Some(0));
-        let hit1 = hit_test_file_rows(&rows, 120.0, body_y + 156.0 + 2.0 + 30.0 + 5.0, 1000.0, 600.0, body_y, body_h, 300.0, 28.0, 0.0);
+        let hit1 = hit_test_file_rows(&rows, 120.0, body_y + 132.0 + 2.0 + 30.0 + 5.0, 1000.0, 600.0, body_y, body_h, 300.0, 28.0, 0.0);
         assert_eq!(hit1, Some(1));
-        let outside = hit_test_file_rows(&rows, 10.0, body_y + 160.0, 1000.0, 600.0, body_y, body_h, 300.0, 28.0, 0.0);
+        let outside = hit_test_file_rows(&rows, 10.0, body_y + 136.0, 1000.0, 600.0, body_y, body_h, 300.0, 28.0, 0.0);
         assert_eq!(outside, None);
         // Scrolled list: the viewport top now maps to the next row instead of row 0.
-        let scrolled = hit_test_file_rows(&rows, 120.0, body_y + 156.0 + 3.0, 1000.0, 600.0, body_y, body_h, 300.0, 28.0, 30.0);
+        let scrolled = hit_test_file_rows(&rows, 120.0, body_y + 132.0 + 3.0, 1000.0, 600.0, body_y, body_h, 300.0, 28.0, 30.0);
         assert_eq!(scrolled, Some(1));
         // Scrolling past the end maps to no row.
-        let past_end = hit_test_file_rows(&rows, 120.0, body_y + 156.0 + 3.0, 1000.0, 600.0, body_y, body_h, 300.0, 28.0, 90.0);
+        let past_end = hit_test_file_rows(&rows, 120.0, body_y + 132.0 + 3.0, 1000.0, 600.0, body_y, body_h, 300.0, 28.0, 90.0);
         assert_eq!(past_end, None);
     }
 }

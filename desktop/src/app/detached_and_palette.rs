@@ -680,6 +680,9 @@ pub(crate) fn open_command_palette(ui: &AppWindow, st: &mut Inner) {
         || st.file_editor_open
         || st.picker_open
         || st.shortcuts_help_open
+        || st.server_mod_open
+        || st.update_modal_open
+        || st.vault_mode_is_uninitialized()
     {
         return;
     }
@@ -906,7 +909,7 @@ fn connection_picker_query_changed(ui: &AppWindow, st: &mut Inner, text: String)
     update_picker_scroll(ui, st);
 }
 
-fn move_picker_selection(ui: &AppWindow, st: &mut Inner, delta: i32) {
+pub(crate) fn move_picker_selection(ui: &AppWindow, st: &mut Inner, delta: i32) {
     if !st.picker_open || st.picker_filtered.is_empty() {
         return;
     }
@@ -931,7 +934,7 @@ fn set_picker_selection(ui: &AppWindow, st: &mut Inner, index: i32) {
     update_picker_scroll(ui, st);
 }
 
-fn connect_picker_at(ui: &AppWindow, st: &mut Inner, index: i32) {
+pub(crate) fn connect_picker_at(ui: &AppWindow, st: &mut Inner, index: i32) {
     if !st.picker_open || index < 0 {
         return;
     }
@@ -1183,7 +1186,9 @@ fn run_command(ui: &AppWindow, st: &mut Inner, id: &str) {
             open_local_tab(ui, st);
         }
         "back-home" => {
-            if st.page == 1 {
+            if st.container_window {
+                notify(ui, &st.toast_gen, "容器浮窗不支持返回连接管理");
+            } else if st.page == 1 {
                 st.page = 0;
                 st.right_panel_input_focused = false;
                 terminal::clear_focus(st);
@@ -1191,7 +1196,7 @@ fn run_command(ui: &AppWindow, st: &mut Inner, id: &str) {
                 push_workspace(ui, st);
             }
         }
-        "open-settings" => open_settings(ui, st, 4),
+        "open-settings" => open_settings(ui, st, 0),
         "open-ai-settings" => open_settings(ui, st, 4),
         "open-vault-settings" => open_settings(ui, st, 6),
         "open-terminal-settings" => open_settings(ui, st, 2),
@@ -1307,7 +1312,9 @@ fn run_command(ui: &AppWindow, st: &mut Inner, id: &str) {
             }
         }
         "merge-window" => {
-            if st.detached_window_id.is_some() {
+            if st.container_window {
+                notify(ui, &st.toast_gen, "容器浮窗不支持合并到主窗口");
+            } else if st.detached_window_id.is_some() {
                 merge_detached_to_main(ui, st);
             } else {
                 notify(ui, &st.toast_gen, "当前窗口已是主窗口，无需合并");

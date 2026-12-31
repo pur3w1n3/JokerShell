@@ -18,6 +18,15 @@ use crate::runtime::SshHandle;
 const CHUNK: usize = 64 * 1024;
 const META_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(600);
+/// 元数据类命令（列目录/stat/mkdir/...）stdout 上限：16 MiB。
+const META_STDOUT_CAP: usize = 16 * 1024 * 1024;
+/// 元数据/流式命令 stderr 上限：1 MiB。
+const META_STDERR_CAP: usize = 1024 * 1024;
+/// 单文件读取（cat）stdout 上限：64 MiB。
+const READ_FILE_STDOUT_CAP: usize = 64 * 1024 * 1024;
+/// 写入/上传命令的 stdout/stderr 上限：1 MiB（它们不需要大量输出）。
+const STREAM_STDOUT_CAP: usize = 1024 * 1024;
+const STREAM_STDERR_CAP: usize = 1024 * 1024;
 
 /// 会话绑定的容器上下文：用于文件通道与原地重连（重连后继续进入容器）。
 #[derive(Clone)]
@@ -143,25 +152,25 @@ printf '%s\000%s\000%s\000' "$kind" "$size" "$perm"
 }
 
 fn mkdir_script(path: &str) -> String {
-    format!("mkdir -p {}", sh_quote(path))
+    format!("mkdir -p -- {}", sh_quote(path))
 }
 
 fn rename_script(from: &str, to: &str) -> String {
-    format!("mv {} {}", sh_quote(from), sh_quote(to))
+    format!("mv -- {} {}", sh_quote(from), sh_quote(to))
 }
 
 fn remove_script(path: &str) -> String {
     r#"p=@PATH@
-if [ -L "$p" ]; then rm -f "$p"
-elif [ -d "$p" ]; then rm -rf "$p"
-elif [ -e "$p" ]; then rm -f "$p"
+if [ -L "$p" ]; then rm -f -- "$p"
+elif [ -d "$p" ]; then rm -rf -- "$p"
+elif [ -e "$p" ]; then rm -f -- "$p"
 else printf '路径不存在' >&2; exit 1; fi
 "#
     .replace("@PATH@", &sh_quote(path))
 }
 
 fn chmod_script(path: &str, mode: u32) -> String {
-    format!("chmod {:o} {}", mode & 0o7777, sh_quote(path))
+    format!("chmod {:o} -- {}", mode & 0o7777, sh_quote(path))
 }
 
 fn parse_num(field: &[u8]) -> u64 {
@@ -226,7 +235,12 @@ impl ContainerFs {
         Self { handle, container }
     }
 
-    async fn run_script_timeout(&self, script: &str, timeout: Duration) -> Result<ExecOutput> {
+    async fn run_script_timeout(
+        &self,
+        script: &str,
+        timeout: Duration,
+        max_stdout: usize,
+    ) -> Result<ExecOutput> {
         let command = self
             .container
             .file_channel_command(script)
@@ -247,14 +261,26 @@ impl ContainerFs {
             let mut code: Option<i32> = None;
             loop {
                 match channel.wait().await {
-                    Some(ChannelMsg::Data { data }) => stdout.extend_from_slice(&data),
-                    Some(ChannelMsg::ExtendedData { data, .. }) => stderr.extend_from_slice(&data),
-                    Some(ChannelMsg::ExitStatus { exit_status }) => {
-                        code = Some(exit_status as i32)
+                    Some(ChannelMsg::Data { data }) => {
+                        if stdout.len().saturating_add(data.len()) > max_stdout {
+                            let _ = channel.close().await;
+                            return Err(proto_err(format!(
+                                "容器文件命令输出超过上限（{max_stdout} 字节）"
+                            )));
+                        }
+                        stdout.extend_from_slice(&data);
                     }
-                    Some(ChannelMsg::Failure) => {
-                        return Err(proto_err("远端拒绝执行容器文件命令"))
+                    Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        if stderr.len().saturating_add(data.len()) > META_STDERR_CAP {
+                            let _ = channel.close().await;
+                            return Err(proto_err(format!(
+                                "容器文件命令错误输出超过上限（{META_STDERR_CAP} 字节）"
+                            )));
+                        }
+                        stderr.extend_from_slice(&data);
                     }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status as i32),
+                    Some(ChannelMsg::Failure) => return Err(proto_err("远端拒绝执行容器文件命令")),
                     Some(ChannelMsg::Close) => break,
                     None => {
                         if code.is_none() {
@@ -279,7 +305,7 @@ impl ContainerFs {
     }
 
     pub(crate) async fn exec_script(&self, script: &str, timeout: Duration) -> Result<()> {
-        self.run_script_timeout(script, timeout)
+        self.run_script_timeout(script, timeout, META_STDOUT_CAP)
             .await?
             .into_result()
             .map(|_| ())
@@ -288,7 +314,7 @@ impl ContainerFs {
     pub(crate) async fn readdir(&self, path: &str) -> Result<Vec<FileEntry>> {
         validate_path(path)?;
         let out = self
-            .run_script_timeout(&list_script(path), META_TIMEOUT)
+            .run_script_timeout(&list_script(path), META_TIMEOUT, META_STDOUT_CAP)
             .await?
             .into_result()?;
         parse_dir_output(path, &out.stdout)
@@ -297,7 +323,7 @@ impl ContainerFs {
     pub(crate) async fn stat(&self, path: &str) -> Result<FileMeta> {
         validate_path(path)?;
         let out = self
-            .run_script_timeout(&stat_script(path), META_TIMEOUT)
+            .run_script_timeout(&stat_script(path), META_TIMEOUT, META_STDOUT_CAP)
             .await?
             .into_result()?;
         parse_stat_output(path, &out.stdout)
@@ -307,7 +333,7 @@ impl ContainerFs {
         validate_path(path)?;
         let script = format!("cat < {}", sh_quote(path));
         let out = self
-            .run_script_timeout(&script, STREAM_TIMEOUT)
+            .run_script_timeout(&script, STREAM_TIMEOUT, READ_FILE_STDOUT_CAP)
             .await?
             .into_result()?;
         Ok(out.stdout)
@@ -351,9 +377,21 @@ impl ContainerFs {
                 let mut code = None;
                 loop {
                     match read.wait().await {
-                        Some(ChannelMsg::Data { data }) => stdout.extend_from_slice(&data),
+                        Some(ChannelMsg::Data { data }) => {
+                            if stdout.len().saturating_add(data.len()) > STREAM_STDOUT_CAP {
+                                return Err(proto_err(format!(
+                                    "容器文件命令输出超过上限（{STREAM_STDOUT_CAP} 字节）"
+                                )));
+                            }
+                            stdout.extend_from_slice(&data);
+                        }
                         Some(ChannelMsg::ExtendedData { data, .. }) => {
-                            stderr.extend_from_slice(&data)
+                            if stderr.len().saturating_add(data.len()) > STREAM_STDERR_CAP {
+                                return Err(proto_err(format!(
+                                    "容器文件命令错误输出超过上限（{STREAM_STDERR_CAP} 字节）"
+                                )));
+                            }
+                            stderr.extend_from_slice(&data);
                         }
                         Some(ChannelMsg::ExitStatus { exit_status }) => {
                             code = Some(exit_status as i32)
@@ -493,9 +531,21 @@ impl ContainerFs {
                 let mut code = None;
                 loop {
                     match read.wait().await {
-                        Some(ChannelMsg::Data { data }) => stdout.extend_from_slice(&data),
+                        Some(ChannelMsg::Data { data }) => {
+                            if stdout.len().saturating_add(data.len()) > STREAM_STDOUT_CAP {
+                                return Err(proto_err(format!(
+                                    "容器文件命令输出超过上限（{STREAM_STDOUT_CAP} 字节）"
+                                )));
+                            }
+                            stdout.extend_from_slice(&data);
+                        }
                         Some(ChannelMsg::ExtendedData { data, .. }) => {
-                            stderr.extend_from_slice(&data)
+                            if stderr.len().saturating_add(data.len()) > STREAM_STDERR_CAP {
+                                return Err(proto_err(format!(
+                                    "容器文件命令错误输出超过上限（{STREAM_STDERR_CAP} 字节）"
+                                )));
+                            }
+                            stderr.extend_from_slice(&data);
                         }
                         Some(ChannelMsg::ExitStatus { exit_status }) => {
                             code = Some(exit_status as i32)
@@ -550,6 +600,9 @@ impl ContainerFs {
     }
 
     /// 把容器内文件流式读取到本地路径（stdout），每块回调进度；回调返回 false 表示暂停/取消。
+    ///
+    /// 先写入同目录随机临时文件，完整成功后再重命名覆盖目标；任何错误/取消只清理临时文件，
+    /// 绝不提前截断或误删已有本地文件。
     pub(crate) async fn download_remote_file(
         &self,
         remote: &str,
@@ -562,6 +615,15 @@ impl ContainerFs {
             .container
             .file_channel_command(&script)
             .map_err(DomainError::user)?;
+        // 记录原目标权限，成功替换时尽量保留（Windows 为只读标志，尽力而为）。
+        let existing_perms = tokio::fs::metadata(local)
+            .await
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.permissions());
+        let (temp_path, mut file) = create_download_part(local)
+            .await
+            .map_err(|e| user_err(format!("创建本地临时文件失败: {e}")))?;
         let work = async {
             let mut channel = self
                 .handle
@@ -573,9 +635,6 @@ impl ContainerFs {
                 .await
                 .map_err(|e| proto_err(format!("发起容器 exec 失败: {e}")))?;
             let _ = channel.eof().await;
-            let mut file = tokio::fs::File::create(local)
-                .await
-                .map_err(|e| user_err(format!("创建本地文件失败: {e}")))?;
             let mut stderr = Vec::new();
             let mut code: Option<i32> = None;
             let mut done = 0u64;
@@ -590,17 +649,23 @@ impl ContainerFs {
                         if let Some(hook) = progress.as_deref_mut() {
                             if !hook(done) {
                                 let _ = channel.close().await;
-                                drop(file);
                                 return Err(user_err("传输已暂停或取消"));
                             }
                         }
                     }
-                    Some(ChannelMsg::ExtendedData { data, .. }) => stderr.extend_from_slice(&data),
-                    Some(ChannelMsg::ExitStatus { exit_status }) => {
-                        code = Some(exit_status as i32)
+                    Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        if stderr.len().saturating_add(data.len()) > META_STDERR_CAP {
+                            let _ = channel.close().await;
+                            return Err(proto_err(format!(
+                                "容器文件命令错误输出超过上限（{META_STDERR_CAP} 字节）"
+                            )));
+                        }
+                        stderr.extend_from_slice(&data);
                     }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status as i32),
                     Some(ChannelMsg::Failure) => {
-                        return Err(proto_err("远端拒绝执行容器文件命令"))
+                        let _ = channel.close().await;
+                        return Err(proto_err("远端拒绝执行容器文件命令"));
                     }
                     Some(ChannelMsg::Close) => break,
                     None => {
@@ -615,6 +680,9 @@ impl ContainerFs {
             file.flush()
                 .await
                 .map_err(|e| user_err(format!("刷新本地文件失败: {e}")))?;
+            file.sync_all()
+                .await
+                .map_err(|e| user_err(format!("同步本地文件失败: {e}")))?;
             let code = code.ok_or_else(|| net_err("容器文件 exec 通道未返回退出码"))?;
             ExecOutput {
                 code,
@@ -628,11 +696,115 @@ impl ContainerFs {
             Ok(r) => r,
             Err(_) => Err(user_err("从容器下载超时")),
         };
-        if result.is_err() {
-            let _ = tokio::fs::remove_file(local).await;
+        // 先关闭临时文件句柄，再删除/替换目标（Windows 必须）。
+        drop(file);
+        match result {
+            Ok(done) => {
+                if let Err(e) = commit_download_part(&temp_path, local, existing_perms).await {
+                    let _ = tokio::fs::remove_file(&temp_path).await;
+                    return Err(user_err(format!("替换本地文件失败: {e}")));
+                }
+                Ok(done)
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                Err(e)
+            }
         }
-        result
     }
+}
+
+/// 生成本地下载临时文件路径：与目标同目录、固定短随机名（不拼接原文件名，
+/// 避免长文件名触发 ENAMETOOLONG），且不覆盖已有文件。
+fn download_part_path(local: &Path) -> std::path::PathBuf {
+    let parent = local
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".jsh-{:016x}.part", rand::random::<u64>()))
+}
+
+async fn create_download_part(
+    local: &Path,
+) -> std::io::Result<(std::path::PathBuf, tokio::fs::File)> {
+    for _ in 0..8 {
+        let temp = download_part_path(local);
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .await
+        {
+            Ok(file) => return Ok((temp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "随机临时文件名冲突",
+    ))
+}
+
+/// 原子替换目标文件：
+/// - Unix: `rename` 原子覆盖；
+/// - Windows: 先尝试 `rename`（MoveFileEx 替换），失败且目标是普通文件时回退为
+///   同目录随机备份交换，成功删备份、失败恢复，避免丢失原文件。
+async fn replace_file_atomic(temp: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        tokio::fs::rename(temp, dest).await
+    }
+    #[cfg(windows)]
+    {
+        match tokio::fs::rename(temp, dest).await {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                let is_file = tokio::fs::symlink_metadata(dest)
+                    .await
+                    .map(|m| m.is_file())
+                    .unwrap_or(false);
+                if !is_file {
+                    return Err(first_err);
+                }
+                let parent = dest
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let mut backup =
+                    parent.join(format!(".jsh-bak-{:016x}.tmp", rand::random::<u64>()));
+                for _ in 0..8 {
+                    if !tokio::fs::try_exists(&backup).await.unwrap_or(false) {
+                        break;
+                    }
+                    backup = parent.join(format!(".jsh-bak-{:016x}.tmp", rand::random::<u64>()));
+                }
+                tokio::fs::rename(dest, &backup).await?;
+                match tokio::fs::rename(temp, dest).await {
+                    Ok(()) => {
+                        let _ = tokio::fs::remove_file(&backup).await;
+                        Ok(())
+                    }
+                    Err(second_err) => {
+                        let _ = tokio::fs::rename(&backup, dest).await;
+                        Err(second_err)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 提交下载临时文件：尽量恢复原目标权限后再原子替换。
+async fn commit_download_part(
+    temp: &Path,
+    local: &Path,
+    existing_perms: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
+    if let Some(perms) = existing_perms {
+        let _ = tokio::fs::set_permissions(temp, perms).await;
+    }
+    replace_file_atomic(temp, local).await
 }
 
 #[cfg(test)]
@@ -697,5 +869,85 @@ mod tests {
         assert!(!is_safe_remove_path("/tmp/.."));
         assert!(is_safe_remove_path("/tmp/foo"));
         assert!(is_safe_remove_path("relative/file.txt"));
+    }
+
+    #[test]
+    fn script_commands_use_double_dash_before_operands() {
+        assert!(mkdir_script("-x").contains("mkdir -p -- "));
+        assert!(rename_script("a", "-b").contains("mv -- "));
+        assert!(remove_script("/tmp/x").contains("rm -f -- \"$p\""));
+        assert!(chmod_script("/tmp/x", 0o644).contains("chmod 644 -- "));
+    }
+
+    #[test]
+    fn download_part_path_is_sibling_short_and_random() {
+        let local = Path::new("/tmp/out/file.bin");
+        let a = download_part_path(local);
+        let b = download_part_path(local);
+        assert_ne!(a, b, "临时文件名必须随机唯一");
+        assert_eq!(a.parent(), local.parent());
+        let name = a.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with(".jsh-"), "name={name}");
+        assert!(name.ends_with(".part"), "name={name}");
+        assert!(name.len() <= 32, "临时文件名必须短且有界: {name}");
+
+        let long = Path::new("/tmp/out").join("a".repeat(250));
+        let long_temp = download_part_path(&long);
+        assert_eq!(long_temp.parent(), long.parent());
+        let long_name = long_temp.file_name().unwrap().to_string_lossy();
+        assert!(long_name.len() <= 32, "长文件名不应撑爆临时名: {long_name}");
+
+        let fallback = download_part_path(Path::new(""));
+        assert!(fallback
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".jsh-"));
+    }
+
+    #[tokio::test]
+    async fn download_commit_handles_long_filename_and_replaces_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "jsh-cfs-test-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        // 接近常见 255 字节文件名上限的目标：旧实现拼接前缀会 ENAMETOOLONG。
+        let local = dir.join(format!("a{}.bin", "b".repeat(236)));
+        tokio::fs::write(&local, b"OLD").await.unwrap();
+
+        let (temp, mut file) = create_download_part(&local).await.unwrap();
+        assert_eq!(temp.parent(), local.parent());
+        assert!(temp.file_name().unwrap().to_string_lossy().len() <= 32);
+        file.write_all(b"NEW-CONTENT").await.unwrap();
+        file.flush().await.unwrap();
+        drop(file);
+
+        #[cfg(unix)]
+        let perms = {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(&local, perms.clone()).unwrap();
+            Some(perms)
+        };
+        #[cfg(not(unix))]
+        let perms = None;
+
+        commit_download_part(&temp, &local, perms).await.unwrap();
+        assert_eq!(tokio::fs::read(&local).await.unwrap(), b"NEW-CONTENT");
+        assert!(!tokio::fs::try_exists(&temp).await.unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&local)
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "替换后应保留原目标权限");
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

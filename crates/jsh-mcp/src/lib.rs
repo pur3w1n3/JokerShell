@@ -33,12 +33,28 @@ impl ToolRisk {
 /// 因此客户端/服务端统一按此规则评估：识别不出的工具一律视为危险操作，
 /// 必须由用户显式确认后才能执行（绝不静默放行写操作）。
 pub fn infer_tool_risk(name: &str) -> ToolRisk {
+    // 内置工具名与 `server::tool_catalog` 的风险级别逐一显式对齐。
+    // 关键词规则只作为外部 MCP 工具的兜底：例如 `download_file` 同时含
+    // “download”（读词）与“write”语义，必须先按精确名称判为 Write；
+    // `send_input` 含 “send”（写词）但实为可执行命令的 Dangerous。
     match name {
-        "list_profiles" | "list_sessions" | "read_terminal" | "list_directory" => {
+        // ReadOnly
+        "list_profiles" | "get_profile" | "list_sessions" | "read_terminal"
+        | "list_directory" | "stat_path" | "read_file" | "list_forwards" | "list_transfers"
+        | "get_settings" | "smb_restricted_admin_status" | "ssh_server_audit_status" => {
             return ToolRisk::ReadOnly;
         }
-        "connect_profile" | "close_session" => return ToolRisk::Write,
-        "write_terminal" => return ToolRisk::Dangerous,
+        // Write
+        "create_profile" | "update_profile" | "connect_profile" | "reconnect_session"
+        | "close_session" | "resize_terminal" | "write_file" | "make_directory"
+        | "rename_path" | "upload_file" | "download_file" | "upload_compressed"
+        | "download_compressed" | "add_forward" | "remove_forward" | "cancel_transfer"
+        | "update_settings" => return ToolRisk::Write,
+        // Dangerous
+        "delete_profile" | "send_input" | "run_command" | "write_terminal" | "delete_path"
+        | "smb_enable_restricted_admin" | "ssh_server_modify" | "cleanup_session" => {
+            return ToolRisk::Dangerous;
+        }
         _ => {}
     }
     let n = name.to_ascii_lowercase();
@@ -133,6 +149,12 @@ impl ToolPolicy {
     /// 按风险级别批量批准。
     pub fn grant_risk(&mut self, risk: ToolRisk) {
         self.granted_risk.insert(risk);
+    }
+
+    /// 是否已按风险级别授权（不计工具名白名单）。
+    /// 供 app 侧做“危险字段/危险连接配置需要显式 dangerous 授权”的判定。
+    pub fn risk_granted(&self, risk: ToolRisk) -> bool {
+        self.granted_risk.contains(&risk)
     }
 
     /// 撤销批准。
@@ -230,6 +252,45 @@ pub struct AuditLog {
 
 /// 内存中保留的最大条目数，避免长驻 MCP 进程无界增长。
 const MAX_AUDIT_ENTRIES: usize = 512;
+/// 审计文件单文件上限（8 MiB）；超过后轮转到 `<path>.1`，避免无限占盘。
+const MAX_AUDIT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 轮转备份路径（`mcp-audit.log` → `mcp-audit.log.1`）。
+fn audit_rotate_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".1");
+    std::path::PathBuf::from(os)
+}
+
+/// 按 Unix 权限要求打开追加审计文件（不存在则创建，0600）。
+fn open_audit_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// 当前审计文件达到上限时轮转到 `.1`（仅保留一个历史备份）。
+fn rotate_audit_if_needed(path: &std::path::Path) {
+    let too_large = std::fs::metadata(path)
+        .map(|m| m.len() >= MAX_AUDIT_FILE_BYTES)
+        .unwrap_or(false);
+    if !too_large {
+        return;
+    }
+    let backup = audit_rotate_path(path);
+    let _ = std::fs::remove_file(&backup);
+    if let Err(e) = std::fs::rename(path, &backup) {
+        tracing::warn!(
+            "轮转 MCP 审计文件失败 {}: {e}",
+            path.display()
+        );
+    }
+}
 
 impl AuditLog {
     pub fn new() -> Self {
@@ -237,11 +298,27 @@ impl AuditLog {
     }
 
     /// 追加写入的审计文件（JSON Lines）。父目录会自动创建。
+    /// Unix 下目录权限收紧为 0700，审计文件创建为 0600。
     pub fn set_file(&mut self, path: impl Into<std::path::PathBuf>) -> std::io::Result<()> {
         let path = path.into();
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                }
+            }
         }
+        // 立即以正确权限创建/打开一次，避免文件落盘前使用宽松默认 umask。
+        let file = open_audit_append(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        drop(file);
         self.file = Some(path);
         Ok(())
     }
@@ -284,11 +361,8 @@ impl AuditLog {
                 session: entry.session.as_deref(),
                 summary: &entry.result,
             };
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
+            rotate_audit_if_needed(path);
+            match open_audit_append(path) {
                 Ok(mut f) => {
                     use std::io::Write;
                     if let Ok(encoded) = serde_json::to_string(&line) {
@@ -424,8 +498,76 @@ mod tests {
         // 同时含读写关键词时按写处理，不能被 “read” 抢先判成只读。
         assert_eq!(infer_tool_risk("read_write_file"), ToolRisk::Write);
         assert_eq!(infer_tool_risk("get_or_create"), ToolRisk::Write);
+        // 内置工具的精确风险：download 是写操作，send_input 是危险操作。
+        assert_eq!(infer_tool_risk("download_file"), ToolRisk::Write);
+        assert_eq!(infer_tool_risk("download_compressed"), ToolRisk::Write);
+        assert_eq!(infer_tool_risk("upload_file"), ToolRisk::Write);
+        assert_eq!(infer_tool_risk("upload_compressed"), ToolRisk::Write);
+        assert_eq!(infer_tool_risk("send_input"), ToolRisk::Dangerous);
+        assert_eq!(infer_tool_risk("run_command"), ToolRisk::Dangerous);
         // 未知工具不得静默放行
         assert_eq!(infer_tool_risk("do_something"), ToolRisk::Dangerous);
+    }
+
+    #[test]
+    fn inferred_risk_matches_catalog_for_all_builtin_tools() {
+        for tool in crate::server::tool_catalog() {
+            assert_eq!(
+                infer_tool_risk(&tool.name),
+                tool.risk,
+                "工具 {} 的风险推断与目录不一致",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn audit_log_rotates_at_size_limit_and_stays_jsonl() {
+        let dir = std::env::temp_dir().join(format!("jsh-mcp-audit-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("mcp-audit.log");
+        let mut log = AuditLog::new();
+        log.set_file(&path).unwrap();
+        // 预置超限审计文件（合法 JSONL 行）。
+        let line = format!(
+            "{}\n",
+            serde_json::json!({"ts":"old","tool":"t","decision":"Allowed","summary":"x"})
+        );
+        let mut big = String::new();
+        while big.len() as u64 <= MAX_AUDIT_FILE_BYTES {
+            big.push_str(&line);
+        }
+        std::fs::write(&path, &big).unwrap();
+        log.record_with_session("read_file", AuthDecision::Allowed, "ok: path=a", None);
+        let backup = audit_rotate_path(&path);
+        assert!(backup.exists(), "旧审计文件应轮转到 .1");
+        assert_eq!(std::fs::metadata(&backup).unwrap().len(), big.len() as u64);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(v["tool"], "read_file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_log_creates_parent_and_restricts_modes_on_unix() {
+        let dir = std::env::temp_dir().join(format!("jsh-mcp-audit-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parent = dir.join("logs");
+        let path = parent.join("mcp-audit.log");
+        let mut log = AuditLog::new();
+        log.set_file(&path).unwrap();
+        assert!(path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -37,79 +37,96 @@ export component LogoMark inherits Rectangle {
     }
 }
 
-// ── Full-colour app icon (dark obsidian plate + emerald/amber hat + >_) ────
+// ── Full-colour app icon (refined obsidian-emerald squircle + crown + >_) ──
 export component BrandBadge inherits Rectangle {
     in property <length> size: 36px;
     width: size;
     height: size;
     border-radius: size * 0.28;
-    background: @linear-gradient(135deg, #12222d 0%, #091118 100%);
+    background: @linear-gradient(145deg, #162a34 0%, #0d1922 52%, #091219 100%);
     border-width: 1.2px;
     border-color: Theme.accent.with-alpha(0.55);
+    inner-shadow-color: #ffffff28;
+    inner-shadow-offset-y: 1px;
+    inner-shadow-blur: 0px;
+    drop-shadow-blur: 14px;
+    drop-shadow-color: Theme.accent.with-alpha(0.22);
+    drop-shadow-offset-y: 4px;
+    drop-shadow-spread: -3px;
     clip: true;
 
-    // hat wings (viewBox 48 scaled into 80% of the badge)
+    // 顶部微弱柔光弧
+    Rectangle {
+        x: -root.width * 0.1;
+        y: -root.height * 0.38;
+        width: root.width * 1.2;
+        height: root.height * 0.72;
+        border-radius: root.width * 0.6;
+        background: Theme.accent.with-alpha(0.14);
+    }
+
+    // hat wings (viewBox 48 scaled into 78% of the badge)
     Path {
-        x: root.width * 0.1;
-        y: root.height * 0.1;
-        width: root.width * 0.8;
-        height: root.height * 0.8;
+        x: root.width * 0.11;
+        y: root.height * 0.11;
+        width: root.width * 0.78;
+        height: root.height * 0.78;
         viewbox-width: 48;
         viewbox-height: 48;
-        fill: @linear-gradient(135deg, #2dd4a7 0%, #0f766e 100%);
+        fill: @linear-gradient(135deg, #34e0b4 0%, #0d9488 100%);
         commands: "M 24 21 L 17 10 L 7.2 16.4 L 14.4 18.8 L 16.8 22 L 24 22 Z";
     }
     Path {
-        x: root.width * 0.1;
-        y: root.height * 0.1;
-        width: root.width * 0.8;
-        height: root.height * 0.8;
+        x: root.width * 0.11;
+        y: root.height * 0.11;
+        width: root.width * 0.78;
+        height: root.height * 0.78;
         viewbox-width: 48;
         viewbox-height: 48;
-        fill: @linear-gradient(135deg, #f59e0b 0%, #ea580c 100%);
+        fill: @linear-gradient(135deg, #fbbf24 0%, #ea580c 100%);
         commands: "M 24 21 L 31 10 L 40.8 16.4 L 33.6 18.8 L 31.2 22 L 24 22 Z";
     }
     Path {
-        x: root.width * 0.1;
-        y: root.height * 0.1;
-        width: root.width * 0.8;
-        height: root.height * 0.8;
-        viewbox-width: 48;
-        viewbox-height: 48;
-        fill: #fbbf24;
-        commands: "M 5 19.2 A 2.4 2.4 0 1 0 9.8 19.2 A 2.4 2.4 0 1 0 5 19.2 Z M 38.2 19.2 A 2.4 2.4 0 1 0 43 19.2 A 2.4 2.4 0 1 0 38.2 19.2 Z";
-    }
-    Path {
-        x: root.width * 0.1;
-        y: root.height * 0.1;
-        width: root.width * 0.8;
-        height: root.height * 0.8;
+        x: root.width * 0.11;
+        y: root.height * 0.11;
+        width: root.width * 0.78;
+        height: root.height * 0.78;
         viewbox-width: 48;
         viewbox-height: 48;
         fill: #fde68a;
+        commands: "M 5 19.2 A 2.4 2.4 0 1 0 9.8 19.2 A 2.4 2.4 0 1 0 5 19.2 Z M 38.2 19.2 A 2.4 2.4 0 1 0 43 19.2 A 2.4 2.4 0 1 0 38.2 19.2 Z";
+    }
+    Path {
+        x: root.width * 0.11;
+        y: root.height * 0.11;
+        width: root.width * 0.78;
+        height: root.height * 0.78;
+        viewbox-width: 48;
+        viewbox-height: 48;
+        fill: #fef3c7;
         commands: "M 24 18.2 L 26.8 21 L 24 23.8 L 21.2 21 Z";
     }
     Path {
-        x: root.width * 0.1;
-        y: root.height * 0.1;
-        width: root.width * 0.8;
-        height: root.height * 0.8;
+        x: root.width * 0.11;
+        y: root.height * 0.11;
+        width: root.width * 0.78;
+        height: root.height * 0.78;
         viewbox-width: 48;
         viewbox-height: 48;
-        stroke: Theme.accent;
+        stroke: Theme.accent-bright;
         stroke-width: root.width * 0.085;
         stroke-line-cap: round;
         stroke-line-join: round;
         commands: "M 14.2 27.2 L 20.6 32 L 14.2 36.8";
     }
     Path {
-        x: root.width * 0.1;
-        y: root.height * 0.1;
-        width: root.width * 0.8;
-        height: root.height * 0.8;
+        x: root.width * 0.11;
+        y: root.height * 0.11;
+        width: root.width * 0.78;
+        height: root.height * 0.78;
         viewbox-width: 48;
         viewbox-height: 48;
-        stroke: #e8eef5;
+        stroke: #f1f5f9;
         stroke-width: root.width * 0.075;
         stroke-line-cap: round;
         commands: "M 24 36.8 L 34 36.8";
@@ -170,7 +187,7 @@ export component Icon inherits Rectangle {
         if (n == "alert-triangle") { return "M 10.3 3.9 L 1.8 18.5 Q 1 20 2.7 20 L 21.3 20 Q 23 20 22.2 18.5 L 13.7 3.9 Q 12.9 2.3 10.3 3.9 Z M 12 9 L 12 13 M 12 17 L 12 17.01"; }
         if (n == "bolt") { return "M 13 2 L 4 14 L 11 14 L 10 22 L 20 10 L 13 10 Z"; }
         if (n == "grid") { return "M 4 4 L 10.5 4 L 10.5 10.5 L 4 10.5 Z M 13.5 4 L 20 4 L 20 10.5 L 13.5 10.5 Z M 4 13.5 L 10.5 13.5 L 10.5 20 L 4 20 Z M 13.5 13.5 L 20 13.5 L 20 20 L 13.5 20 Z"; }
-        if (n == "monitor") { return "M 3 5 L 21 5 L 21 17 L 3 17 Z M 8 21 L 16 21 M 12 17 L 12 21 M 9.5 8.5 L 14.5 11 L 9.5 13.5 Z"; }
+        if (n == "monitor") { return "M 3 5 Q 3 4 4 4 L 20 4 Q 21 4 21 5 L 21 16 Q 21 17 20 17 L 4 17 Q 3 17 3 16 Z M 8 21 L 16 21 M 12 17 L 12 21 M 6 11 L 8.5 11 L 10.5 7.5 L 13 13.5 L 15 10 L 18 10"; }
         if (n == "eye") { return "M 2 12 Q 6 5 12 5 Q 18 5 22 12 Q 18 19 12 19 Q 6 19 2 12 Z M 15 12 A 3 3 0 1 0 9 12 A 3 3 0 1 0 15 12"; }
         if (n == "telnet") { return "M 3 5 L 21 5 L 21 19 L 3 19 Z M 7 9 L 10 12 L 7 15 M 13 15 L 17 15"; }
         if (n == "folder-search") { return "M 3 6 L 8 6 L 10 8 L 21 8 L 21 12 M 3 6 L 3 18 Q 3 20 5 20 L 12 20 M 14.5 15 A 2.6 2.6 0 1 0 19.7 15 A 2.6 2.6 0 1 0 14.5 15 M 19.2 17.5 L 21.5 19.8"; }
@@ -278,22 +295,30 @@ export component Icon inherits Rectangle {
         commands: "M 18 12 A 6 6 0 1 0 6 12 A 6 6 0 1 0 18 12 Z";
     }
 
-    // Linux (penguin-ish blob; orange/cream like the screenshot glyph).
+    // Linux (refined Tux penguin silhouette: slate body + white belly + golden beak & feet).
     if root.name == "os-linux" : Path {
         width: root.size;
         height: root.size;
         viewbox-width: 24;
         viewbox-height: 24;
-        fill: #f59e0b;
-        commands: "M 12 2 Q 16 2 16 8 Q 19 11 19 17 Q 19 21 15 21 L 9 21 Q 5 21 5 17 Q 5 11 8 8 Q 8 2 12 2 Z";
+        fill: #334155;
+        commands: "M 12 2.2 C 15.6 2.2 16.8 5.2 16.4 8.2 C 18.8 10.2 19.6 13.8 18.8 17.6 C 18.2 20 16.2 21.2 12 21.2 C 7.8 21.2 5.8 20 5.2 17.6 C 4.4 13.8 5.2 10.2 7.6 8.2 C 7.2 5.2 8.4 2.2 12 2.2 Z";
     }
     if root.name == "os-linux" : Path {
         width: root.size;
         height: root.size;
         viewbox-width: 24;
         viewbox-height: 24;
-        fill: #fff7ed;
-        commands: "M 12 9 Q 15 9 15 14 Q 15 19 12 19 Q 9 19 9 14 Q 9 9 12 9 Z";
+        fill: #f8fafc;
+        commands: "M 12 9.2 C 15 9.2 16.2 12 15.8 15.6 C 15.5 18.2 14 19.4 12 19.4 C 10 19.4 8.5 18.2 8.2 15.6 C 7.8 12 9 9.2 12 9.2 Z";
+    }
+    if root.name == "os-linux" : Path {
+        width: root.size;
+        height: root.size;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: #f59e0b;
+        commands: "M 10.1 6.7 L 13.9 6.7 L 12 8.8 Z M 7.2 20.1 Q 9.5 19.4 10.8 21.4 L 6.6 21.4 Z M 16.8 20.1 Q 14.5 19.4 13.2 21.4 L 17.4 21.4 Z";
     }
 
     // Windows (four blue panes).

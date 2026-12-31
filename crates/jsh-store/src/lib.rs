@@ -4,6 +4,7 @@
 //! 凭证只以引用形式存在于 SQLite，明文永不落盘、永不写日志（docs/00 §4）。
 //! 内存实现保留用于测试与无后端环境的降级。
 
+pub mod export_crypto;
 pub mod keyring_store;
 pub mod known_hosts;
 pub mod local_key;
@@ -18,8 +19,11 @@ use jsh_core::{
     ProfileId, Result,
 };
 
+pub use export_crypto::{decrypt_export_json, encrypt_export_json};
 pub use keyring_store::KeyringCredentialStore;
-pub use known_hosts::{KnownHostsConflict, KnownHostsImportReport, KnownHostsStore};
+pub use known_hosts::{
+    KnownHostsConflict, KnownHostsImportReport, KnownHostsStore, MAX_KNOWN_HOSTS_BYTES,
+};
 pub use sqlite::SqliteStore;
 pub use vault::Vault;
 
@@ -40,6 +44,56 @@ pub trait ConfigRepository: Send + Sync {
     fn set_display(&self, cfg: DisplayConfig) -> Result<()>;
     fn get_raw(&self, key: &str) -> Option<String>;
     fn set_raw(&self, key: &str, value: &str) -> Result<()>;
+    /// 截断 WAL 并 VACUUM，清除已删除/覆盖数据的磁盘残留（默认无操作）。
+    fn compact_private_data(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// 凭证读取的三态结果：区分「确实不存在」「保险库锁定」「后端不可用」。
+///
+/// 旧接口 `credential()` 通过错误类型表达失败，调用方很容易把锁定/故障
+/// 与「没有凭证」混为一谈；需要据结果做持久化/删除决策的调用方应使用
+/// [`AppStore::lookup_credential`]。
+#[derive(Debug, Clone)]
+pub enum CredentialLookup {
+    /// 读取成功。
+    Found(Credential),
+    /// 凭证后端可用，但该引用下确实没有凭证。
+    Missing,
+    /// 凭证后端存在但当前处于锁定态（例如未解锁的主口令保险库）。
+    Locked,
+    /// 凭证后端不可用（系统密钥环故障、I/O 错误等），不能据此判断凭证是否存在。
+    Unavailable(String),
+}
+
+impl CredentialLookup {
+    /// 读取到的凭证引用；不存在、锁定或不可用时返回 None。
+    pub fn credential(self) -> Option<Credential> {
+        match self {
+            Self::Found(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// 是否是「确定不存在」。
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+
+    /// 是否无法确认凭证状态（锁定或后端不可用）。
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Locked | Self::Unavailable(_))
+    }
+
+    /// 供错误提示使用的说明；可用/不存在时返回 None。
+    pub fn unavailable_reason(&self) -> Option<String> {
+        match self {
+            Self::Locked => Some("凭证保险库未解锁".to_string()),
+            Self::Unavailable(detail) => Some(detail.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// 统一存储门面：组合配置仓储与凭证仓储。
@@ -98,15 +152,37 @@ impl AppStore {
     pub fn set_raw(&self, key: &str, value: &str) -> Result<()> {
         self.config.set_raw(key, value)
     }
+    /// 清除 SQLite 中已删除/覆盖数据的磁盘残留（WAL 截断 + VACUUM）。
+    pub fn compact_private_data(&self) -> Result<()> {
+        self.config.compact_private_data()
+    }
 
     pub fn credential(&self, key: &CredentialRef) -> Result<Credential> {
         self.credentials.get(key)
+    }
+    /// 读取凭证并区分「不存在 / 已锁定 / 后端不可用 / 已找到」。
+    ///
+    /// 判定约定：
+    /// - `DomainError::UserError`：确定不存在（Vault / 内存仓储 / keyring 的 NoEntry 均映射为此）；
+    /// - `DomainError::AuthError`：保险库锁定（或凭证解密认证失败，保守按不可用处理）；
+    /// - 其余错误：后端不可用。
+    pub fn lookup_credential(&self, key: &CredentialRef) -> CredentialLookup {
+        match self.credentials.get(key) {
+            Ok(cred) => CredentialLookup::Found(cred),
+            Err(DomainError::UserError { .. }) => CredentialLookup::Missing,
+            Err(DomainError::AuthError { .. }) => CredentialLookup::Locked,
+            Err(e) => CredentialLookup::Unavailable(e.to_string()),
+        }
     }
     pub fn put_credential(&self, key: &CredentialRef, value: &Credential) -> Result<()> {
         self.credentials.put(key, value)
     }
     pub fn delete_credential(&self, key: &CredentialRef) -> Result<()> {
         self.credentials.delete(key)
+    }
+    /// 列出当前凭证后端可枚举的凭证引用（keyring 等不可枚举后端返回空列表）。
+    pub fn list_credentials(&self) -> Result<Vec<CredentialRef>> {
+        self.credentials.list()
     }
 }
 

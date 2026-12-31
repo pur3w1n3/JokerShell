@@ -207,6 +207,62 @@ class SixTargetManifestTests(unittest.TestCase):
                 shell_ctx_count += 1
         self.assertGreaterEqual(shell_ctx_count, 3)
 
+    def test_nsis_waits_for_old_process_and_scopes_legacy_cleanup(self) -> None:
+        script = package.nsis_script(
+            "0.0.6",
+            Path(r"C:\out\JokerShell-windows-x86_64-setup.exe"),
+            Path(r"C:\stage"),
+            ["JokerShell.exe", "README.md", "LICENSE"],
+        )
+        # New updater passes its PID; installer waits politely and aborts on timeout
+        # (user canceled quit) instead of force-killing or force-installing.
+        self.assertIn("JOKERSHELL_WAIT_PID", script)
+        self.assertIn("ReadEnvStr $WaitPid", script)
+        self.assertIn("Function WaitForPidExit", script)
+        self.assertIn("Call WaitForPidExit", script)
+        self.assertIn(f"IntCmp $LoopCount {package.NSIS_WAIT_PID_TICKS}", script)
+        self.assertIn('StrCmp $WaitPid "TIMEOUT" 0 init_wait_done', script)
+        self.assertLess(script.index("Call WaitForPidExit"), script.index('StrCmp $WaitPid "TIMEOUT"'))
+        self.assertIn("Abort", script)
+        # No short hardcoded 400ms sleep-then-kill before installing.
+        self.assertNotIn("Sleep 400", script)
+        # Section waits for old JokerShell.exe to exit naturally, then graceful
+        # taskkill, then another wait, and only then forced taskkill.
+        wait_image = script.index("Call WaitForImageExit")
+        graceful = script.index("taskkill /IM JokerShell.exe /T")
+        forced = script.index("taskkill /F /IM JokerShell.exe /T")
+        self.assertLess(wait_image, graceful)
+        self.assertLess(graceful, forced)
+        self.assertIn("StrCpy $StopImage \"JokerShell.exe\"", script)
+        # Legacy app.exe is stopped only when its executable is under $INSTDIR.
+        self.assertIn('StrCpy $StopImage "app.exe"', script)
+        self.assertNotIn("taskkill /IM app.exe", script)
+        self.assertNotIn("taskkill /F /IM app.exe", script)
+        self.assertIn("StopScopedProcess", script)
+        self.assertIn("JOKERSHELL_STOP_DIR", script)
+        self.assertIn("JOKERSHELL_STOP_IMAGE", script)
+        self.assertIn(
+            'System::Call \'Kernel32::SetEnvironmentVariableW(t "JOKERSHELL_STOP_DIR", t "$INSTDIR")\'',
+            script,
+        )
+        self.assertIn(
+            'System::Call \'Kernel32::SetEnvironmentVariableW(t "JOKERSHELL_STOP_IMAGE", t "$StopImage")\'',
+            script,
+        )
+        decoded = __import__("base64").b64decode(
+            package.nsis_scoped_stop_encoded_command()
+        ).decode("utf-16-le")
+        self.assertIn("GetDirectoryName($_.Path)", decoded)
+        self.assertIn("-ieq $dir", decoded)
+        self.assertIn("CloseMainWindow", decoded)
+        self.assertIn("Stop-Process", decoded)
+        # Uninstall stops running JokerShell.exe (and legacy app.exe) in $INSTDIR.
+        uninstall = script[script.index('Section "Uninstall"') :]
+        self.assertIn('StrCpy $StopImage "JokerShell.exe"', uninstall)
+        self.assertIn("Call un.StopScopedProcess", uninstall)
+        self.assertIn("Function un.StopScopedProcess", script)
+        self.assertIn('StrCpy $StopImage "app.exe"', uninstall)
+
     def test_workflow_uploads_retention_and_names(self) -> None:
         wf = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "native-desktop.yml").read_text(encoding="utf-8")
         self.assertGreaterEqual(wf.count("actions/upload-artifact"), 1)
@@ -220,6 +276,19 @@ class SixTargetManifestTests(unittest.TestCase):
         self.assertIn('JOKERSHELL_CHANNEL: "preview"', wf)
         self.assertNotIn("softprops/action-gh-release", wf)
         self.assertNotIn("contents: write", wf)
+
+    def test_release_workflow_uses_compile_time_channel_and_retention(self) -> None:
+        wf = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("JOKERSHELL_CHANNEL: stable", wf)
+        self.assertNotIn("JSH_RELEASE_CHANNEL", wf)
+        upload_count = 0
+        lines = wf.splitlines()
+        for i, line in enumerate(lines):
+            if "actions/upload-artifact" in line and not line.lstrip().startswith("#"):
+                upload_count += 1
+                block = "\n".join(lines[i : i + 20])
+                self.assertRegex(block, r"(?m)^\s*retention-days:\s*1\s*$")
+        self.assertGreaterEqual(upload_count, 1)
 
 
 if __name__ == "__main__":

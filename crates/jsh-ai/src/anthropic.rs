@@ -184,13 +184,16 @@ fn events_from_block(
                         } else {
                             None
                         };
-                    assembler.push(
+                    if let Err(e) = assembler.push(
                         index,
                         cb["id"].as_str(),
                         cb["name"].as_str(),
                         initial.as_deref(),
                         events.len(),
-                    );
+                    ) {
+                        events.push(StreamEvent::Error(format!("工具调用数据无效: {e}")));
+                        return true;
+                    }
                 }
             }
             "content_block_delta" => {
@@ -207,7 +210,12 @@ fn events_from_block(
                     }
                 } else if dtype == Some("input_json_delta") {
                     if let Some(partial) = json["delta"]["partial_json"].as_str() {
-                        assembler.push(index, None, None, Some(partial), events.len());
+                        if let Err(e) =
+                            assembler.push(index, None, None, Some(partial), events.len())
+                        {
+                            events.push(StreamEvent::Error(format!("工具调用数据无效: {e}")));
+                            return true;
+                        }
                     }
                 }
             }
@@ -228,6 +236,104 @@ fn events_from_block(
         }
     }
     false
+}
+
+/// 解析非流式 Anthropic Messages JSON 响应（部分网关忽略 `stream:true`）。
+fn events_from_json_response(body: &str) -> Vec<StreamEvent> {
+    let mut events = Vec::new();
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
+        events.push(StreamEvent::Error(
+            "Anthropic 返回了非流式响应，但内容不是合法 JSON".into(),
+        ));
+        return events;
+    };
+    if let Some(err) = json.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .or_else(|| err.as_str())
+            .unwrap_or("Anthropic 返回错误");
+        events.push(StreamEvent::Error(msg.to_string()));
+        return events;
+    }
+    let Some(blocks) = json.get("content").and_then(|c| c.as_array()) else {
+        events.push(StreamEvent::Error(
+            "Anthropic 返回的 JSON 响应缺少 content".into(),
+        ));
+        return events;
+    };
+    let mut assembler = ToolCallAssembler::default();
+    for block in blocks {
+        match block["type"].as_str() {
+            Some("text") => {
+                if let Some(text) = block["text"].as_str() {
+                    if !text.is_empty() {
+                        events.push(StreamEvent::Token(text.to_string()));
+                    }
+                }
+            }
+            Some("thinking") => {
+                if let Some(thinking) = block["thinking"].as_str() {
+                    if !thinking.is_empty() {
+                        events.push(StreamEvent::Thinking(thinking.to_string()));
+                    }
+                }
+            }
+            Some("tool_use") => {
+                let input = &block["input"];
+                let args = if input.is_object() && input.as_object().is_some_and(|o| !o.is_empty())
+                {
+                    input.to_string()
+                } else if let Some(s) = input.as_str() {
+                    s.to_string()
+                } else {
+                    "{}".to_string()
+                };
+                if let Err(e) = assembler.push_complete(
+                    block["id"].as_str(),
+                    block["name"].as_str(),
+                    Some(&args),
+                    events.len(),
+                ) {
+                    events.push(StreamEvent::Error(format!("工具调用数据无效: {e}")));
+                    return events;
+                }
+            }
+            _ => {}
+        }
+    }
+    for (_, call) in assembler.finish() {
+        events.push(StreamEvent::ToolCall(call));
+    }
+    events.push(StreamEvent::Done);
+    events
+}
+
+fn emit_sse_blocks(
+    decoder: &mut SseDecoder,
+    assembler: &mut ToolCallAssembler,
+    batch: &mut Vec<StreamEvent>,
+    on_event: &(dyn Fn(StreamEvent) + Send + Sync),
+) -> (bool, bool) {
+    let mut done = false;
+    while let Some(block) = decoder.next_block() {
+        batch.clear();
+        let had_error = events_from_block(&block, batch, assembler);
+        for ev in batch.drain(..) {
+            if matches!(ev, StreamEvent::Done) {
+                done = true;
+            } else {
+                on_event(ev);
+            }
+        }
+        if had_error {
+            return (done, true);
+        }
+        if done {
+            break;
+        }
+    }
+    (done, false)
 }
 
 /// Anthropic 工具声明：`{"name","description","input_schema"}`。
@@ -264,6 +370,8 @@ impl AnthropicProvider {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(600))
+            // 不跟随重定向：避免 x-api-key 被转发到其它源。
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| DomainError::protocol("ai", format!("创建 HTTP 客户端失败: {e}")))?;
         Ok(Self { config, client })
@@ -408,18 +516,28 @@ impl LlmProvider for AnthropicProvider {
             body["tool_choice"] = serde_json::json!({"type": "auto"});
         }
 
-        let response = self
-            .client
-            .post(&url)
-            .json(&body)
-            .header("x-api-key", &self.config.api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .send()
-            .await
-            .map_err(|e| DomainError::network("ai", format!("请求 Anthropic 失败: {e}"), true))?;
+        let has_auth = !self.config.api_key.trim().is_empty();
+        let api_key = self.config.api_key.clone();
+        let response = crate::send_with_safe_redirects(
+            &self.client,
+            &url,
+            has_auth,
+            "请求 Anthropic 失败",
+            |client, url| {
+                client
+                    .post(url)
+                    .json(&body)
+                    .header("x-api-key", &api_key)
+                    .header("anthropic-version", ANTHROPIC_VERSION)
+            },
+        )
+        .await?;
         if !response.status().is_success() {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
+            let bytes =
+                crate::read_response_prefix_limited(response, crate::MAX_AI_ERROR_BODY_BYTES)
+                    .await;
+            let text = String::from_utf8_lossy(&bytes);
             return Err(DomainError::protocol(
                 "ai",
                 format!(
@@ -428,11 +546,37 @@ impl LlmProvider for AnthropicProvider {
                 ),
             ));
         }
+        if response
+            .content_length()
+            .is_some_and(|n| n > crate::MAX_AI_STREAM_BYTES as u64)
+        {
+            return Err(DomainError::protocol(
+                "ai",
+                "Anthropic 流式响应超过大小上限",
+            ));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        // 即使 Content-Type 标成 event-stream，也先嗅探首字节：部分网关在 HTTP 200
+        // 下直接回普通 JSON（含 {"error":...}），不能当成空 SSE 流吞掉。
+        let mut mode = if content_type.contains("json") && !content_type.contains("event-stream") {
+            ResponseMode::Json
+        } else {
+            ResponseMode::Sniff
+        };
 
         let mut stream = response.bytes_stream();
         let mut decoder = SseDecoder::default();
         let mut assembler = ToolCallAssembler::default();
         let mut batch = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut sniff_buf: Vec<u8> = Vec::new();
+        let mut json_buf: Vec<u8> = Vec::new();
+        let mut done_stream = false;
         loop {
             // 空闲保护：服务端长时间不推送数据时不能无限挂起调用方。
             let chunk = match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
@@ -447,28 +591,75 @@ impl LlmProvider for AnthropicProvider {
                     ))
                 }
             };
-            decoder.push(&chunk)?;
-            let mut done = false;
-            while let Some(block) = decoder.next_block() {
-                batch.clear();
-                let had_error = events_from_block(&block, &mut batch, &mut assembler);
-                for ev in batch.drain(..) {
-                    if matches!(ev, StreamEvent::Done) {
-                        done = true;
-                    } else {
-                        on_event(ev);
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > crate::MAX_AI_STREAM_BYTES {
+                return Err(DomainError::protocol(
+                    "ai",
+                    "Anthropic 流式响应超过大小上限",
+                ));
+            }
+            match mode {
+                ResponseMode::Sniff => {
+                    sniff_buf.extend_from_slice(&chunk);
+                    if let Some(first) = sniff_buf.iter().copied().find(|b| !b.is_ascii_whitespace())
+                    {
+                        if first == b'{' || first == b'[' {
+                            mode = ResponseMode::Json;
+                            json_buf.append(&mut sniff_buf);
+                        } else {
+                            mode = ResponseMode::Sse;
+                            decoder.push(&sniff_buf)?;
+                            sniff_buf.clear();
+                            let (done, stopped) = emit_sse_blocks(
+                                &mut decoder,
+                                &mut assembler,
+                                &mut batch,
+                                on_event,
+                            );
+                            if stopped {
+                                return Ok(());
+                            }
+                            done_stream = done;
+                        }
                     }
                 }
-                if had_error {
-                    return Ok(());
-                }
-                if done {
-                    break;
+                ResponseMode::Json => json_buf.extend_from_slice(&chunk),
+                ResponseMode::Sse => {
+                    decoder.push(&chunk)?;
+                    let (done, stopped) =
+                        emit_sse_blocks(&mut decoder, &mut assembler, &mut batch, on_event);
+                    if stopped {
+                        return Ok(());
+                    }
+                    done_stream = done;
                 }
             }
-            if done {
+            if done_stream {
                 break;
             }
+        }
+        if mode == ResponseMode::Sniff {
+            if sniff_buf.iter().all(|b| b.is_ascii_whitespace()) {
+                on_event(StreamEvent::Done);
+                return Ok(());
+            }
+            mode = ResponseMode::Json;
+            json_buf.append(&mut sniff_buf);
+        }
+        if mode == ResponseMode::Json {
+            let events = events_from_json_response(&String::from_utf8_lossy(&json_buf));
+            let has_error = events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::Error(_)));
+            for ev in events {
+                if !matches!(ev, StreamEvent::Done) {
+                    on_event(ev);
+                }
+            }
+            if !has_error {
+                on_event(StreamEvent::Done);
+            }
+            return Ok(());
         }
         if let Some(block) = decoder.finish() {
             batch.clear();
@@ -487,10 +678,20 @@ impl LlmProvider for AnthropicProvider {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponseMode {
+    Sniff,
+    Sse,
+    Json,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{MockRequest, MockResponse, MockServer};
     use crate::ToolCall;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
 
     #[test]
     fn default_config() {
@@ -658,6 +859,110 @@ mod tests {
         let wire = tools_to_wire(&tools);
         assert_eq!(wire[0]["name"], "srv__stat");
         assert_eq!(wire[0]["input_schema"]["type"], "object");
+    }
+
+    fn test_provider(base_url: &str, api_key: &str) -> AnthropicProvider {
+        AnthropicProvider::new(AnthropicConfig {
+            base_url: base_url.to_string(),
+            api_key: api_key.to_string(),
+            model: "claude-test".into(),
+            max_tokens: 256,
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn follows_same_origin_redirect_and_rejects_cross_origin_with_key() {
+        let seen_key = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_handler = seen_key.clone();
+        let server = MockServer::start(move |req: MockRequest| {
+            seen_handler
+                .lock()
+                .unwrap()
+                .push(req.headers.get("x-api-key").cloned().unwrap_or_default());
+            if req.path == "/v1/messages" {
+                MockResponse::redirect(302, "/v2/messages")
+            } else {
+                MockResponse::json(
+                    200,
+                    r#"{"type":"message","role":"assistant","content":[{"type":"text","text":"ok"}]}"#,
+                )
+            }
+        })
+        .await;
+        let provider = test_provider(&format!("{}/v1", server.base_url), "anthropic-secret");
+        let events = provider
+            .chat_stream(&ChatRequest::text(vec![ChatMessage::User("hi".into())]))
+            .await
+            .unwrap();
+        assert_eq!(events, vec![StreamEvent::Token("ok".into()), StreamEvent::Done]);
+        let seen = seen_key.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1], "anthropic-secret");
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_handler = hits.clone();
+        let target = MockServer::start(move |_req: MockRequest| {
+            hits_handler.fetch_add(1, Ordering::SeqCst);
+            MockResponse::json(200, r#"{"content":[{"type":"text","text":"leak"}]}"#)
+        })
+        .await;
+        let target_url = format!("{}/v1/messages", target.base_url);
+        let source = MockServer::start(move |_req: MockRequest| {
+            MockResponse::redirect(307, &target_url)
+        })
+        .await;
+        let provider = test_provider(&format!("{}/v1", source.base_url), "anthropic-secret");
+        let err = provider
+            .chat_stream(&ChatRequest::text(vec![ChatMessage::User("hi".into())]))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("不同源"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn parses_normal_json_message_and_error_when_stream_ignored() {
+        let server = MockServer::start(|req: MockRequest| {
+            if req.body.contains("error-test") {
+                MockResponse::json(
+                    200,
+                    r#"{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}"#,
+                )
+            } else {
+                MockResponse::json(
+                    200,
+                    r#"{"type":"message","role":"assistant","content":[{"type":"thinking","thinking":"think"},{"type":"text","text":"hello"},{"type":"tool_use","id":"toolu_1","name":"srv__stat","input":{"path":"a"}}]}"#,
+                )
+            }
+        })
+        .await;
+        let provider = test_provider(&format!("{}/v1", server.base_url), "k");
+        let events = provider
+            .chat_stream(&ChatRequest::text(vec![ChatMessage::User("hi".into())]))
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Thinking("think".into()),
+                StreamEvent::Token("hello".into()),
+                StreamEvent::ToolCall(ToolCall {
+                    id: "toolu_1".into(),
+                    name: "srv__stat".into(),
+                    arguments: "{\"path\":\"a\"}".into(),
+                }),
+                StreamEvent::Done,
+            ]
+        );
+        let err_events = provider
+            .chat_stream(&ChatRequest::text(vec![ChatMessage::User(
+                "error-test".into(),
+            )]))
+            .await
+            .unwrap();
+        assert_eq!(err_events, vec![StreamEvent::Error("overloaded".into())]);
     }
 
     #[test]

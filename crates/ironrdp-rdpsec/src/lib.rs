@@ -298,8 +298,13 @@ impl RdpSecurity {
     /// point mismatch has a false-positive rate of 2^-64, we scan forward a
     /// bounded number of bytes and try both MAC variants (plain SaltedMAC and
     /// the SECURE_CHECKSUM counter variant, around the expected count ±2)
-    /// until one matches.
-    pub fn decrypt_checked(&mut self, cipher: &[u8], wire_mac: &[u8]) -> Vec<u8> {
+    /// until one matches; if none does, returns [`SecurityError::MacMismatch`]
+    /// without consuming keystream or returning unauthenticated plaintext.
+    pub fn decrypt_checked(
+        &mut self,
+        cipher: &[u8],
+        wire_mac: &[u8],
+    ) -> Result<Vec<u8>, SecurityError> {
         let candidates: [Option<u32>; 5] = [
             None,
             Some(self.dec_total),
@@ -325,14 +330,13 @@ impl RdpSecurity {
                         self.dec_use = 0;
                         self.dec_rc4 = Rc4Stream::new(&self.decrypt_key[..self.key_len]);
                     }
-                    return pt;
+                    return Ok(pt);
                 }
             }
         }
-        // No MAC match: fall through and advance the stream anyway (mirrors the
-        // Python reference, which logs loudly here — verify at the caller).
-        self.dec_total += 1;
-        self.decrypt(cipher)
+        // Fail closed: never return unauthenticated plaintext and do not advance
+        // the RC4 state, so a forged/corrupted PDU cannot desynchronise or inject data.
+        Err(SecurityError::MacMismatch)
     }
 
     /// Encrypt an S2C-direction... no-op placeholder kept for API symmetry (the
@@ -443,6 +447,8 @@ pub enum SecurityError {
     CertNoPublicKey,
     CertTruncated,
     RandomTooShort,
+    /// PDU MAC did not match any candidate keystream position / counter variant.
+    MacMismatch,
 }
 
 impl core::fmt::Display for SecurityError {
@@ -453,6 +459,7 @@ impl core::fmt::Display for SecurityError {
             }
             SecurityError::CertTruncated => write!(f, "server certificate truncated"),
             SecurityError::RandomTooShort => write!(f, "client random shorter than modulus"),
+            SecurityError::MacMismatch => write!(f, "PDU MAC verification failed"),
         }
     }
 }
@@ -593,6 +600,102 @@ mod tests {
             encrypt_client_random(&cert, &random),
             Err(SecurityError::CertTruncated)
         ));
+    }
+
+    #[test]
+    fn decrypt_checked_rejects_mac_mismatch_without_advancing_state() {
+        let c = [0x01u8; 32];
+        let s = [0x02u8; 32];
+        let mut client = RdpSecurity::new(&c, &s, ENCRYPTION_FLAG_128BIT);
+        let mut server = RdpSecurity::new(&c, &s, ENCRYPTION_FLAG_128BIT);
+        let cek = client.encrypt_key.clone();
+        let cdk = client.decrypt_key.clone();
+        server.encrypt_key = cdk.clone();
+        server.decrypt_key = cek.clone();
+        server.enc_update_key = cdk;
+        server.dec_update_key = cek;
+        server.enc_rc4 = Rc4Stream::new(&server.encrypt_key[..server.key_len]);
+        server.dec_rc4 = Rc4Stream::new(&server.decrypt_key[..server.key_len]);
+
+        let pt = b"authenticated payload";
+        let ct = server.encrypt(pt);
+        let mac = client.mac(pt, None);
+        let mut bad_mac = mac;
+        bad_mac[0] ^= 0xff;
+        assert!(matches!(
+            client.decrypt_checked(&ct, &bad_mac),
+            Err(SecurityError::MacMismatch)
+        ));
+        // Failed verification must not consume keystream, so the valid PDU still decrypts.
+        assert_eq!(client.decrypt_checked(&ct, &mac).unwrap(), pt);
+    }
+
+    /// SECURE_CHECKSUM MAC variant: the wire MAC includes the per-direction
+    /// package counter. Client `decrypt_checked` must accept the counter
+    /// variant (with dec_total tracking across PDUs), not just the plain MAC.
+    #[test]
+    fn decrypt_checked_accepts_secure_checksum_counter_variant() {
+        let c = [0x01u8; 32];
+        let s = [0x02u8; 32];
+        let mut client = RdpSecurity::new(&c, &s, ENCRYPTION_FLAG_128BIT);
+        let mut server = RdpSecurity::new(&c, &s, ENCRYPTION_FLAG_128BIT);
+        let cek = client.encrypt_key.clone();
+        let cdk = client.decrypt_key.clone();
+        server.encrypt_key = cdk.clone();
+        server.decrypt_key = cek.clone();
+        server.enc_update_key = cdk;
+        server.dec_update_key = cek;
+        server.enc_rc4 = Rc4Stream::new(&server.encrypt_key[..server.key_len]);
+        server.dec_rc4 = Rc4Stream::new(&server.decrypt_key[..server.key_len]);
+
+        let pt = b"counter authenticated payload";
+        for expected_count in 0..3u32 {
+            let ct = server.encrypt(pt);
+            let mac_plain = client.mac(pt, None);
+            let mac_counter = client.mac(pt, Some(expected_count));
+            assert_ne!(mac_plain, mac_counter, "counter variant must differ from plain");
+            assert_eq!(
+                client.decrypt_checked(&ct, &mac_counter).unwrap(),
+                pt,
+                "counter={expected_count}"
+            );
+        }
+        assert_eq!(client.dec_total, 3);
+    }
+
+    /// Phantom keystream consumption: the server encrypts a PDU internally
+    /// without sending it (observed live after license PDUs). MAC-guided resync
+    /// must skip the burned keystream and keep later PDUs aligned.
+    #[test]
+    fn decrypt_checked_resyncs_past_phantom_keystream() {
+        let c = [0x01u8; 32];
+        let s = [0x02u8; 32];
+        let mut client = RdpSecurity::new(&c, &s, ENCRYPTION_FLAG_128BIT);
+        let mut server = RdpSecurity::new(&c, &s, ENCRYPTION_FLAG_128BIT);
+        let cek = client.encrypt_key.clone();
+        let cdk = client.decrypt_key.clone();
+        server.encrypt_key = cdk.clone();
+        server.decrypt_key = cek.clone();
+        server.enc_update_key = cdk;
+        server.dec_update_key = cek;
+        server.enc_rc4 = Rc4Stream::new(&server.encrypt_key[..server.key_len]);
+        server.dec_rc4 = Rc4Stream::new(&server.decrypt_key[..server.key_len]);
+
+        // Server burns 24 bytes of keystream on an internal PDU that is never sent.
+        let _phantom = server.encrypt(&[0xAAu8; 24]);
+        let pt = b"after phantom package";
+        let ct = server.encrypt(pt);
+        let mac = client.mac(pt, None);
+        assert_eq!(client.decrypt_checked(&ct, &mac).unwrap(), pt);
+        assert_eq!(client.dec_use, 2, "real PDU + skipped phantom counted as 2 packages");
+        assert_eq!(client.dec_total, 2);
+
+        // Next PDU must remain aligned (no double-skip / desync).
+        let pt2 = b"next pdu";
+        let ct2 = server.encrypt(pt2);
+        let mac2 = client.mac(pt2, None);
+        assert_eq!(client.decrypt_checked(&ct2, &mac2).unwrap(), pt2);
+        assert_eq!(client.dec_total, 3);
     }
 
     #[test]

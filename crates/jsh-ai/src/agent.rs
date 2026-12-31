@@ -13,10 +13,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::tools::{summarize_args, truncate_chars, ToolNameMap};
+use crate::tools::{
+    args_digest, summarize_args, truncate_chars, ToolNameMap, MAX_SUMMARY_ARGS_CHARS,
+};
 use crate::{
-    redact, CancelToken, ChatMessage, ChatRequest, LlmProvider, StreamEvent, ThinkingEffort,
-    ToolCall, ToolResult, ToolSpec,
+    redact, sanitize_for_display, CancelToken, ChatMessage, ChatRequest, LlmProvider, StreamEvent,
+    ThinkingEffort, ToolCall, ToolResult, ToolSpec,
 };
 
 /// 工具执行前需要用户确认。
@@ -48,8 +50,9 @@ pub trait AgentToolHost: Send + Sync {
     async fn tools(&self) -> Vec<ToolSpec>;
     /// 公开名 → 来源；未知或已被策略移除时返回 None。
     async fn resolve(&self, public_name: &str) -> Option<ResolvedTool>;
-    /// 静态授权判定（不阻塞、不弹框）。
-    async fn authorization(&self, tool: &ResolvedTool) -> Authorization;
+    /// 静态授权判定（不阻塞、不弹框）。`args` 为原始 JSON 参数，可用于
+    /// 判断目标会话是否本地/仅允许确认后读取本机文件等场景。
+    async fn authorization(&self, tool: &ResolvedTool, args: &str) -> Authorization;
     /// 请求用户确认并等待结果；true = 允许。实现方需自行支持取消。
     async fn confirm(&self, call_id: &str, tool: &ResolvedTool, args_summary: &str) -> bool;
     /// 执行工具（已授权）。错误会作为工具结果回填给模型。
@@ -350,21 +353,22 @@ pub async fn run_agent(
                 sink(AgentEvent::ToolUpdate(ToolCallView {
                     call_id: call.id.clone(),
                     server: String::new(),
-                    tool: call.name.clone(),
-                    args_summary: summarize_args(&call.arguments, 400),
+                    tool: sanitize_for_display(&call.name),
+                    args_summary: summarize_args(&call.arguments, MAX_SUMMARY_ARGS_CHARS),
                     risk: "Unknown".into(),
                     status: ToolCallStatus::Failed,
-                    result_summary: content.clone(),
+                    result_summary: sanitize_for_display(&content),
                 }));
                 push_result(&mut messages, &call, &content, true);
                 continue;
             };
 
-            let args_summary = summarize_args(&call.arguments, 400);
+            let args_summary = summarize_args(&call.arguments, MAX_SUMMARY_ARGS_CHARS);
+            let expected_args_digest = args_digest(&call.arguments);
             let mut view = ToolCallView {
                 call_id: call.id.clone(),
-                server: tool.server.clone(),
-                tool: tool.tool.clone(),
+                server: sanitize_for_display(&tool.server),
+                tool: sanitize_for_display(&tool.tool),
                 args_summary: args_summary.clone(),
                 risk: tool.risk.clone(),
                 status: ToolCallStatus::Running,
@@ -385,14 +389,14 @@ pub async fn run_agent(
             last_signature = Some(signature);
 
             // 授权：只读自动放行；写/危险必须用户确认；策略拒绝直接回填。
-            let authorization = host.authorization(&tool).await;
+            let authorization = host.authorization(&tool, &call.arguments).await;
             let mut allowed = true;
             match authorization {
                 Authorization::Allowed => {}
                 Authorization::Denied(reason) => {
                     allowed = false;
                     view.status = ToolCallStatus::Denied;
-                    view.result_summary = reason.clone();
+                    view.result_summary = sanitize_for_display(&reason);
                 }
                 Authorization::NeedsConfirmation => {
                     view.status = ToolCallStatus::PendingConfirmation;
@@ -423,6 +427,15 @@ pub async fn run_agent(
                     &format!("工具未执行：{}", view.result_summary),
                     true,
                 );
+                continue;
+            }
+            // 确认/授权期间参数被改动（或摘要绑定失效）时拒绝执行。
+            if args_digest(&call.arguments) != expected_args_digest {
+                let content = "工具参数在确认期间发生变化，已拒绝执行。";
+                view.status = ToolCallStatus::Denied;
+                view.result_summary = content.into();
+                sink(AgentEvent::ToolUpdate(view));
+                push_result(&mut messages, &call, content, true);
                 continue;
             }
 
@@ -463,7 +476,7 @@ pub async fn run_agent(
             } else {
                 format!("[{}/{}] {}", tool.server, tool.tool, safe)
             };
-            view.result_summary = truncate_chars(&safe, 2_000);
+            view.result_summary = truncate_chars(&sanitize_for_display(&safe), 2_000);
             sink(AgentEvent::ToolUpdate(view));
             push_result(&mut messages, &call, &body, is_error);
         }
@@ -552,6 +565,7 @@ mod tests {
         result: jsh_core::Result<String>,
         executed: Mutex<Vec<(String, String)>>,
         confirms: Mutex<usize>,
+        confirmation_summaries: Mutex<Vec<String>>,
     }
 
     impl FakeHost {
@@ -573,6 +587,7 @@ mod tests {
                 result: Ok("工具输出".into()),
                 executed: Mutex::new(Vec::new()),
                 confirms: Mutex::new(0),
+                confirmation_summaries: Mutex::new(Vec::new()),
             }
         }
     }
@@ -593,12 +608,16 @@ mod tests {
             })
         }
 
-        async fn authorization(&self, _tool: &ResolvedTool) -> Authorization {
+        async fn authorization(&self, _tool: &ResolvedTool, _args: &str) -> Authorization {
             self.authorization.clone()
         }
 
-        async fn confirm(&self, _call_id: &str, _tool: &ResolvedTool, _args_summary: &str) -> bool {
+        async fn confirm(&self, _call_id: &str, _tool: &ResolvedTool, args_summary: &str) -> bool {
             *self.confirms.lock().unwrap() += 1;
+            self.confirmation_summaries
+                .lock()
+                .unwrap()
+                .push(args_summary.to_string());
             self.confirm
         }
 
@@ -785,6 +804,43 @@ mod tests {
         let sink = Sink::default();
         run(provider, host.clone(), &sink, AgentLimits::default()).await;
         assert_eq!(host.executed.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn confirmation_receives_full_long_args_and_digest() {
+        let command = "x".repeat(1_500);
+        let args = format!(r#"{{"command":"{command}"}}"#);
+        let provider = Arc::new(FakeProvider::new(vec![
+            vec![call("c1", "srv__write", &args), StreamEvent::Done],
+            vec![StreamEvent::Done],
+        ]));
+        let mut host = FakeHost::new(&[("srv", "write")]);
+        host.authorization = Authorization::NeedsConfirmation;
+        let host = Arc::new(host);
+        let sink = Sink::default();
+        run(provider, host.clone(), &sink, AgentLimits::default()).await;
+        let sums = host.confirmation_summaries.lock().unwrap();
+        assert_eq!(sums.len(), 1);
+        assert!(sums[0].contains(&command), "确认卡片应展示完整危险参数");
+        assert!(
+            sums[0].contains(&format!("[sha256:{}]", args_digest(&args))),
+            "应包含完整参数摘要: {}",
+            sums[0]
+        );
+        // 卡片摘要与确认回调使用同一份文本。
+        let card = sink
+            .events()
+            .into_iter()
+            .find_map(|e| match e {
+                AgentEvent::ToolUpdate(v)
+                    if v.status == ToolCallStatus::PendingConfirmation =>
+                {
+                    Some(v.args_summary)
+                }
+                _ => None,
+            })
+            .expect("应有待确认卡片");
+        assert_eq!(card, sums[0]);
     }
 
     #[tokio::test]

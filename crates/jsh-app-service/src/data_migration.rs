@@ -25,6 +25,8 @@ pub const MIGRATION_MARKER_FILE: &str = ".jokershell-migration.json";
 pub const MIGRATION_LOCK_FILE: &str = ".jokershell-migration.lock";
 const MARKER_SCHEMA_VERSION: u32 = 1;
 const COPY_CHUNK: usize = 128 * 1024;
+/// 迁移标记文件大小上限（防止超大/异常文件耗尽内存）。
+const MAX_MARKER_BYTES: u64 = 1024 * 1024;
 
 /// 目标已存在条目时的显式策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -237,7 +239,96 @@ fn now_unique() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{}-{nanos}", std::process::id())
+    format!(
+        "{}-{nanos}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    )
+}
+
+/// 以 0700 创建单个新目录（已存在则失败，不静默复用）。
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)
+    }
+}
+
+/// 递归创建私有目录（已存在目录不改其既有内容；Unix 新建目录 0700）。
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)?;
+    }
+    Ok(())
+}
+
+/// 是否为真实目录（不跟随符号链接）。
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+/// 规范化路径用于重叠检测：存在则 canonicalize；不存在则规范化最近存在祖先再拼回后缀。
+fn normalize_for_compare(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut existing = abs.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.as_os_str().is_empty() && !existing.exists() {
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+            break;
+        };
+        tail.push(name);
+        if !existing.pop() {
+            break;
+        }
+    }
+    let base = fs::canonicalize(&existing).ok()?;
+    let mut out = base;
+    for name in tail.into_iter().rev() {
+        out.push(name);
+    }
+    Some(out)
+}
+
+/// 拒绝迁移源与目标重叠（相同、目标位于源内或源位于目标内）。
+fn validate_source_target(source: &Path, target: &Path) -> Result<(), MigrationError> {
+    let src = normalize_for_compare(source)
+        .ok_or_else(|| MigrationError::TargetInvalid(path_string(source)))?;
+    let tgt = normalize_for_compare(target)
+        .ok_or_else(|| MigrationError::TargetInvalid(path_string(target)))?;
+    if tgt == src || tgt.starts_with(&src) || src.starts_with(&tgt) {
+        return Err(MigrationError::TargetInvalid(format!(
+            "源目录与目标目录重叠（源={}，目标={}），拒绝迁移",
+            path_string(source),
+            path_string(target)
+        )));
+    }
+    Ok(())
 }
 
 /// 自动发现旧数据目录的候选列表（纯函数，便于测试注入）。
@@ -311,12 +402,13 @@ fn is_portable_data_dir(source: &Path) -> bool {
 
 fn logs_dirs(source: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
     let own = source.join("logs");
-    let own = own.is_dir().then_some(own);
+    // 不跟随符号链接目录：符号链接源目录跳过（nil）。
+    let own = is_real_dir(&own).then_some(own);
     let sibling = if is_portable_data_dir(source) {
         source
             .parent()
             .map(|p| p.join("logs"))
-            .filter(|p| p.is_dir())
+            .filter(|p| is_real_dir(p))
     } else {
         None
     };
@@ -325,6 +417,11 @@ fn logs_dirs(source: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
 }
 
 fn dir_stats(dir: &Path) -> Result<(u64, u64), MigrationError> {
+    // 根目录本身是符号链接/非目录时不跟随，按空统计处理。
+    let root_meta = fs::symlink_metadata(dir)?;
+    if !root_meta.file_type().is_dir() {
+        return Ok((0, 0));
+    }
     let mut bytes = 0u64;
     let mut files = 0u64;
     let mut stack = vec![dir.to_path_buf()];
@@ -362,11 +459,42 @@ fn target_kind_of(path: &Path) -> Option<(String, u64)> {
 
 fn read_marker(target: &Path) -> Result<Option<MigrationMarker>, MigrationError> {
     let path = target.join(MIGRATION_MARKER_FILE);
-    if !path.exists() {
-        return Ok(None);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(MigrationError::Verification(
+                    "迁移标记不能是符号链接".to_string(),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(MigrationError::Verification(format!(
+                "检查迁移标记失败: {e}"
+            )))
+        }
     }
-    let raw = fs::read_to_string(&path)
+    let file = File::open(&path)
         .map_err(|e| MigrationError::Verification(format!("读取迁移标记失败: {e}")))?;
+    let len = file
+        .metadata()
+        .map_err(|e| MigrationError::Verification(format!("读取迁移标记失败: {e}")))?
+        .len();
+    if len > MAX_MARKER_BYTES {
+        return Err(MigrationError::Verification(format!(
+            "迁移标记过大（{len} 字节，上限 {MAX_MARKER_BYTES} 字节）"
+        )));
+    }
+    let mut raw = String::new();
+    let mut limited = file.take(MAX_MARKER_BYTES + 1);
+    limited
+        .read_to_string(&mut raw)
+        .map_err(|e| MigrationError::Verification(format!("读取迁移标记失败: {e}")))?;
+    if raw.len() as u64 > MAX_MARKER_BYTES {
+        return Err(MigrationError::Verification(format!(
+            "迁移标记过大（上限 {MAX_MARKER_BYTES} 字节）"
+        )));
+    }
     let marker: MigrationMarker = serde_json::from_str(&raw)
         .map_err(|e| MigrationError::Verification(format!("解析迁移标记失败: {e}")))?;
     Ok(Some(marker))
@@ -389,6 +517,7 @@ pub fn plan_data_migration_with_options(
     if target.exists() && !target.is_dir() {
         return Err(MigrationError::TargetInvalid(path_string(target)));
     }
+    validate_source_target(source, target)?;
     let Some((db_name, db_path)) = find_source_database(source) else {
         return Err(MigrationError::NoDatabase(path_string(source)));
     };
@@ -432,7 +561,8 @@ pub fn plan_data_migration_with_options(
         });
     }
     let sessions = source.join("sessions");
-    if sessions.is_dir() {
+    // 不跟随符号链接：源 sessions 若为符号链接则跳过（不迁移链接指向的外部目录）。
+    if is_real_dir(&sessions) {
         let (bytes, files) = dir_stats(&sessions)?;
         let target_path = target.join("sessions");
         items.push(MigrationItem {
@@ -647,10 +777,24 @@ fn sha256_file(path: &Path) -> Result<String, MigrationError> {
 
 fn copy_file_verified(src: &Path, dst: &Path) -> Result<(u64, String), MigrationError> {
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
+        create_private_dir_all(parent)?;
     }
     let mut input = File::open(src)?;
-    let mut output = File::create(dst)?;
+    // Unix 上创建瞬间即 0600，避免敏感迁移文件（数据库/vault.key 等）出现可读窗口。
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut output = opts.open(dst)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // 已存在文件/umask 影响下也立即收紧到 0600 再写内容。
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o600))?;
+    }
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     let mut buf = [0u8; COPY_CHUNK];
@@ -680,7 +824,15 @@ fn copy_dir_verified(
     src: &Path,
     dst: &Path,
 ) -> Result<(u64, u64, String, Vec<String>), MigrationError> {
-    fs::create_dir_all(dst)?;
+    // 源目录自身若是符号链接或非普通目录，拒绝跟随以防迁移外部目录。
+    let root_meta = fs::symlink_metadata(src)?;
+    if !root_meta.file_type().is_dir() {
+        return Err(MigrationError::Verification(format!(
+            "迁移目录源不是普通目录（拒绝跟随符号链接）: {}",
+            path_string(src)
+        )));
+    }
+    create_private_dir_all(dst)?;
     let mut dirs: Vec<(String, PathBuf)> = Vec::new();
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut warnings = Vec::new();
@@ -714,7 +866,7 @@ fn copy_dir_verified(
     }
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
     for (rel, _) in &dirs {
-        fs::create_dir_all(dst.join(rel))?;
+        create_private_dir_all(&dst.join(rel))?;
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut digest = Sha256::new();
@@ -758,7 +910,14 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), MigrationError> {
         .unwrap_or("marker");
     let tmp = parent.join(format!(".{file_name}.tmp-{}", now_unique()));
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
@@ -791,31 +950,146 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), MigrationError> {
 
 struct MigrationLock {
     path: PathBuf,
+    token: String,
 }
 
 impl Drop for MigrationLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // 只删除仍属于本次持有的锁，避免误删已被判定过期后重建的新锁。
+        if let Ok(content) = fs::read_to_string(&self.path) {
+            if content.contains(&self.token) {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// 超过该年龄的迁移锁按过期处理（同时结合 PID 存活判断）。
+const MIGRATION_LOCK_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    let mut sys = sysinfo::System::new();
+    let target = sysinfo::Pid::from_u32(pid);
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), true);
+    sys.process(target).is_some()
+}
+
+/// 判断已有迁移锁是否来自已崩溃/过期的进程。
+/// - 锁内 PID 已不存在 → 立即判为过期；
+/// - 锁时间戳/文件 mtime 超过 `MIGRATION_LOCK_MAX_AGE` → 判为过期；
+/// - 无法解析且仍新鲜的锁保守视为“迁移进行中”，避免误删活动迁移。
+fn migration_lock_is_stale(path: &Path) -> bool {
+    let content = fs::read_to_string(path).unwrap_or_default();
+    let mut pid: Option<u32> = None;
+    let mut started: Option<chrono::DateTime<chrono::Utc>> = None;
+    for token in content.split_whitespace() {
+        if let Some(v) = token.strip_prefix("pid=") {
+            pid = v.parse::<u32>().ok();
+        } else if let Some(v) = token.strip_prefix("started=") {
+            started = chrono::DateTime::parse_from_rfc3339(v)
+                .ok()
+                .map(|d| d.with_timezone(&chrono::Utc));
+        }
+    }
+    let age = started
+        .map(|s| {
+            chrono::Utc::now()
+                .signed_duration_since(s)
+                .to_std()
+                .unwrap_or(Duration::ZERO)
+        })
+        .or_else(|| {
+            fs::metadata(path)
+                .ok()?
+                .modified()
+                .ok()?
+                .elapsed()
+                .ok()
+        });
+    if let Some(age) = age {
+        if age > MIGRATION_LOCK_MAX_AGE {
+            return true;
+        }
+    }
+    match pid {
+        Some(p) => !process_alive(p),
+        None => false,
     }
 }
 
 fn acquire_migration_lock(target: &Path) -> Result<MigrationLock, MigrationError> {
     let path = target.join(MIGRATION_LOCK_FILE);
-    match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut f) => {
-            let _ = writeln!(
-                f,
-                "pid={} started={}",
-                std::process::id(),
-                chrono::Local::now().to_rfc3339()
-            );
-            let _ = f.sync_all();
-            Ok(MigrationLock { path })
+    let token = format!("{}-{}", std::process::id(), now_unique());
+    for _ in 0..3 {
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                let _ = writeln!(
+                    f,
+                    "pid={} started={} token={}",
+                    std::process::id(),
+                    chrono::Local::now().to_rfc3339(),
+                    token
+                );
+                let _ = f.sync_all();
+                return Ok(MigrationLock { path, token });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if migration_lock_is_stale(&path) {
+                    tracing::warn!(
+                        "发现过期迁移锁（{}），清理后重试获取",
+                        path_string(&path)
+                    );
+                    match fs::remove_file(&path) {
+                        Ok(()) => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(MigrationError::Io(format!(
+                                "清理过期迁移锁失败（{}）: {e}",
+                                path_string(&path)
+                            )))
+                        }
+                    }
+                }
+                return Err(MigrationError::Locked(path_string(&path)));
+            }
+            Err(e) => return Err(MigrationError::Io(format!("创建迁移锁失败: {e}"))),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            Err(MigrationError::Locked(path_string(&path)))
+    }
+    Err(MigrationError::Locked(path_string(&path)))
+}
+
+/// 持有迁移锁后清理历史崩溃遗留的暂存目录（只删目录、不跟随符号链接）。
+/// 由于已独占迁移锁，此时不存在活动的迁移，删除是安全的。
+fn cleanup_abandoned_staging_dirs(target: &Path) {
+    let Ok(entries) = fs::read_dir(target) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(".jokershell-migration-staging-") {
+            continue;
         }
-        Err(e) => Err(MigrationError::Io(format!("创建迁移锁失败: {e}"))),
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        match fs::remove_dir_all(&path) {
+            Ok(()) => tracing::debug!("已清理遗留迁移暂存目录: {}", path_string(&path)),
+            Err(e) => tracing::warn!(
+                "清理遗留迁移暂存目录失败（{}）: {e}",
+                path_string(&path)
+            ),
+        }
     }
 }
 
@@ -904,7 +1178,7 @@ fn commit_staged_items(
                 continue;
             }
             if !backup_used {
-                fs::create_dir_all(backup_dir)?;
+                create_private_dir(backup_dir)?;
                 backup_used = true;
             }
             let name = stale.file_name().map(|n| n.to_os_string()).ok_or_else(|| {
@@ -939,7 +1213,7 @@ fn commit_staged_items(
                     }
                     MigrationConflictPolicy::Overwrite => {
                         if !backup_used {
-                            fs::create_dir_all(backup_dir)?;
+                            create_private_dir(backup_dir)?;
                             backup_used = true;
                         }
                         let backup_path = backup_dir.join(&item.name);
@@ -1005,9 +1279,11 @@ pub fn execute_data_migration(
     if target.exists() && !target.is_dir() {
         return Err(MigrationError::TargetInvalid(path_string(target)));
     }
+    // 拒绝源/目标重叠：目标位于源内（或相同/源位于目标内）会污染源或反复迁移自身。
+    validate_source_target(source, target)?;
     let target_existed = target.exists();
     if !target_existed {
-        fs::create_dir_all(target)?;
+        create_private_dir_all(target)?;
     }
     let result = execute_data_migration_inner(source, target, &options);
     if result.is_err() && !target_existed {
@@ -1024,6 +1300,7 @@ fn execute_data_migration_inner(
 ) -> Result<MigrationReport, MigrationError> {
     let started_at = chrono::Local::now().to_rfc3339();
     let _lock = acquire_migration_lock(target)?;
+    cleanup_abandoned_staging_dirs(target);
     let plan = plan_data_migration_with_options(source, target, options)?;
     let marker_path = target.join(MIGRATION_MARKER_FILE);
 
@@ -1075,8 +1352,9 @@ fn execute_data_migration_inner(
         }
     }
 
+    // 不可预测随机后缀 + create_dir（已存在即失败）+ Unix 0700。
     let staging_path = target.join(format!(".jokershell-migration-staging-{}", now_unique()));
-    fs::create_dir_all(&staging_path)?;
+    create_private_dir(&staging_path)?;
     let mut staging = StagingGuard {
         path: staging_path.clone(),
         keep: false,
@@ -1698,6 +1976,55 @@ mod tests {
     }
 
     #[test]
+    fn stale_migration_lock_is_recovered_and_abandoned_staging_cleaned() {
+        let (root, source, _conn) = build_source("stale-lock");
+        let target = root.join("new-data");
+        fs::create_dir_all(&target).unwrap();
+        // 崩溃遗留：已不存在 PID 的锁 + 旧时间戳锁都必须可恢复。
+        let now = chrono::Local::now().to_rfc3339();
+        fs::write(
+            target.join(MIGRATION_LOCK_FILE),
+            format!("pid=0 started={now} token=dead\n"),
+        )
+        .unwrap();
+        let abandoned = target.join(".jokershell-migration-staging-abandoned");
+        fs::create_dir_all(&abandoned).unwrap();
+        fs::write(abandoned.join("partial.db"), b"half-written").unwrap();
+
+        let report = execute_data_migration(&source, &target, DataMigrationOptions::default())
+            .expect("过期锁不得永久阻塞启动/迁移");
+        assert_eq!(report.status, "completed");
+        assert!(!abandoned.exists(), "崩溃遗留暂存目录应被安全清理");
+        assert!(!target.join(MIGRATION_LOCK_FILE).exists());
+
+        // 仅时间戳过期（无 PID）的锁同样可恢复。
+        let target2 = root.join("new-data-old-ts");
+        fs::create_dir_all(&target2).unwrap();
+        fs::write(
+            target2.join(MIGRATION_LOCK_FILE),
+            "started=2000-01-01T00:00:00+00:00\n",
+        )
+        .unwrap();
+        let report2 = execute_data_migration(&source, &target2, DataMigrationOptions::default())
+            .expect("过期时间戳锁应可恢复");
+        assert_eq!(report2.status, "completed");
+
+        // 活跃 PID（当前进程）的新鲜锁仍必须阻止并发迁移。
+        let target3 = root.join("new-data-active");
+        fs::create_dir_all(&target3).unwrap();
+        fs::write(
+            target3.join(MIGRATION_LOCK_FILE),
+            format!("pid={} started={now} token=live\n", std::process::id()),
+        )
+        .unwrap();
+        let err = execute_data_migration(&source, &target3, DataMigrationOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, MigrationError::Locked(_)), "{err}");
+        assert!(target3.join(MIGRATION_LOCK_FILE).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn portable_layout_reports_sibling_audit_logs_and_optional_copy() {
         let root = temp_dir("portable-logs");
         let app = root.join("app");
@@ -1757,6 +2084,91 @@ mod tests {
         assert!(found.contains(&local.join("JokerShell")));
         assert!(found.contains(&local.join("JockerShell")));
         assert!(!found.contains(&target), "目标自身不应作为旧数据源");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_target_overlap_is_rejected() {
+        let (root, source, _conn) = build_source("overlap");
+        // 目标等于源。
+        let err = plan_data_migration(&source, &source).unwrap_err();
+        assert!(matches!(err, MigrationError::TargetInvalid(_)), "{err}");
+        // 目标位于源目录内（尚不存在，也不得被创建）。
+        let nested = source.join("nested-target");
+        let err = execute_data_migration(&source, &nested, DataMigrationOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, MigrationError::TargetInvalid(_)), "{err}");
+        assert!(!nested.exists(), "重叠目标不得被创建");
+        // 源位于目标内同样拒绝。
+        let err = execute_data_migration(&source, &root, DataMigrationOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, MigrationError::TargetInvalid(_)), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_migration_marker_is_rejected() {
+        let (root, source, _conn) = build_source("big-marker");
+        let target = root.join("new-data");
+        fs::create_dir_all(&target).unwrap();
+        let marker = target.join(MIGRATION_MARKER_FILE);
+        let f = File::create(&marker).unwrap();
+        f.set_len(MAX_MARKER_BYTES + 1).unwrap();
+        drop(f);
+        let err = plan_data_migration(&source, &target).unwrap_err();
+        assert!(matches!(err, MigrationError::Verification(_)), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlink_sessions_dir_is_not_followed() {
+        let (root, source, _conn) = build_source("symlink-sessions");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "outside-secret").unwrap();
+        fs::remove_dir_all(source.join("sessions")).unwrap();
+        std::os::unix::fs::symlink(&outside, source.join("sessions")).unwrap();
+        let target = root.join("new-data");
+        fs::create_dir_all(&target).unwrap();
+        let plan = plan_data_migration(&source, &target).unwrap();
+        assert!(
+            !plan.items.iter().any(|i| i.name == "sessions"),
+            "符号链接 sessions 不应进入迁移计划: {:?}",
+            plan.items
+        );
+        let report = execute_data_migration(&source, &target, DataMigrationOptions::default())
+            .unwrap();
+        assert_eq!(report.status, "completed");
+        assert!(!target.join("sessions").exists());
+        assert!(!target.join("sessions").join("secret.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn migrated_files_are_private_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, source, _conn) = build_source("private-perms");
+        let target = root.join("new-data");
+        fs::create_dir_all(&target).unwrap();
+        let report = execute_data_migration(&source, &target, DataMigrationOptions::default())
+            .unwrap();
+        assert_eq!(report.status, "completed");
+        for rel in [
+            "jokershell.db",
+            "known_hosts",
+            "vault.key",
+            "sessions/rec.txt",
+        ] {
+            let mode = fs::metadata(target.join(rel))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{rel} 权限应为 0600");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

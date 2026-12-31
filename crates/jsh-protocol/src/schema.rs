@@ -235,6 +235,8 @@ pub enum Event {
     ProfileList {
         profiles: Vec<jsh_core::ConnectionProfile>,
     },
+    /// 设置已由服务端修改并持久化（例如 MCP `update_settings`）；前端应重新读取并应用主题/终端等设置。
+    SettingsChanged,
     Error {
         request_id: u64,
         error: jsh_core::DomainError,

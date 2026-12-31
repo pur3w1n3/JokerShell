@@ -170,17 +170,129 @@ fn events_from_block(
         if let Some(calls) = delta["tool_calls"].as_array() {
             for call in calls {
                 let index = call["index"].as_u64().unwrap_or(0) as usize;
-                assembler.push(
+                if let Err(e) = assembler.push(
                     index,
                     call["id"].as_str(),
                     call["function"]["name"].as_str(),
                     call["function"]["arguments"].as_str(),
                     events.len(),
-                );
+                ) {
+                    events.push(StreamEvent::Error(format!("工具调用数据无效: {e}")));
+                    return true;
+                }
             }
         }
     }
     false
+}
+
+/// 解析非流式 OpenAI chat/completions JSON 响应（部分网关忽略 `stream:true`）。
+fn events_from_json_response(body: &str) -> Vec<StreamEvent> {
+    let mut events = Vec::new();
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
+        events.push(StreamEvent::Error(
+            "LLM 返回了非流式响应，但内容不是合法 JSON".into(),
+        ));
+        return events;
+    };
+    if let Some(err) = json.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .or_else(|| err.as_str())
+            .unwrap_or("LLM 返回错误");
+        events.push(StreamEvent::Error(msg.to_string()));
+        return events;
+    }
+    let Some(choices) = json.get("choices").and_then(|c| c.as_array()) else {
+        events.push(StreamEvent::Error(
+            "LLM 返回的 JSON 响应缺少 choices".into(),
+        ));
+        return events;
+    };
+    let Some(first) = choices.first() else {
+        events.push(StreamEvent::Error(
+            "LLM 返回的 JSON 响应 choices 为空".into(),
+        ));
+        return events;
+    };
+    let message = &first["message"];
+    if let Some(thinking) = message["reasoning_content"]
+        .as_str()
+        .or_else(|| message["reasoning"].as_str())
+    {
+        if !thinking.is_empty() {
+            events.push(StreamEvent::Thinking(thinking.to_string()));
+        }
+    }
+    if let Some(content) = message["content"].as_str() {
+        if !content.is_empty() {
+            events.push(StreamEvent::Token(content.to_string()));
+        }
+    } else if let Some(parts) = message["content"].as_array() {
+        for part in parts {
+            if let Some(text) = part["text"].as_str() {
+                if !text.is_empty() {
+                    events.push(StreamEvent::Token(text.to_string()));
+                }
+            }
+        }
+    } else if let Some(text) = first["text"].as_str() {
+        if !text.is_empty() {
+            events.push(StreamEvent::Token(text.to_string()));
+        }
+    }
+    if let Some(calls) = message["tool_calls"].as_array() {
+        let mut assembler = ToolCallAssembler::default();
+        for call in calls {
+            let args = match &call["function"]["arguments"] {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            if let Err(e) = assembler.push_complete(
+                call["id"].as_str(),
+                call["function"]["name"].as_str(),
+                Some(&args),
+                events.len(),
+            ) {
+                events.push(StreamEvent::Error(format!("工具调用数据无效: {e}")));
+                return events;
+            }
+        }
+        for (_, call) in assembler.finish() {
+            events.push(StreamEvent::ToolCall(call));
+        }
+    }
+    events.push(StreamEvent::Done);
+    events
+}
+
+fn emit_sse_blocks(
+    decoder: &mut SseDecoder,
+    assembler: &mut ToolCallAssembler,
+    batch: &mut Vec<StreamEvent>,
+    on_event: &(dyn Fn(StreamEvent) + Send + Sync),
+) -> (bool, bool) {
+    let mut done = false;
+    while let Some(block) = decoder.next_block() {
+        batch.clear();
+        let had_error = events_from_block(&block, batch, assembler);
+        for ev in batch.drain(..) {
+            if matches!(ev, StreamEvent::Done) {
+                done = true;
+            } else {
+                on_event(ev);
+            }
+        }
+        if had_error {
+            return (done, true);
+        }
+        if done {
+            break;
+        }
+    }
+    (done, false)
 }
 
 /// OpenAI 工具声明：`{"type":"function","function":{name,description,parameters}}`。
@@ -213,6 +325,8 @@ impl OpenAiProvider {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(600))
+            // 不跟随重定向，避免 Authorization 头被转发到其它主机。
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| DomainError::protocol("ai", format!("创建 HTTP 客户端失败: {e}")))?;
         Ok(Self { config, client })
@@ -311,37 +425,69 @@ impl LlmProvider for OpenAiProvider {
             body["reasoning_effort"] = serde_json::json!(request.thinking_effort.as_str());
         }
 
-        let mut request = self
-            .client
-            .post(&url)
-            .json(&body)
-            .header("Content-Type", "application/json");
         let raw_key = self.config.api_key.trim();
         let key = raw_key
             .strip_prefix("Bearer ")
             .or_else(|| raw_key.strip_prefix("bearer "))
             .unwrap_or(raw_key)
             .trim();
-        if !key.is_empty() {
-            request = request.bearer_auth(key);
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| DomainError::network("ai", format!("请求 LLM 失败: {e}"), true))?;
+        let has_auth = !key.is_empty();
+        let response = crate::send_with_safe_redirects(
+            &self.client,
+            &url,
+            has_auth,
+            "请求 LLM 失败",
+            |client, url| {
+                let mut request = client
+                    .post(url)
+                    .json(&body)
+                    .header("Content-Type", "application/json");
+                if has_auth {
+                    request = request.bearer_auth(key);
+                }
+                request
+            },
+        )
+        .await?;
         if !response.status().is_success() {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
+            let bytes =
+                crate::read_response_prefix_limited(response, crate::MAX_AI_ERROR_BODY_BYTES)
+                    .await;
+            let text = String::from_utf8_lossy(&bytes);
             return Err(DomainError::protocol(
                 "ai",
                 format!("LLM 返回错误 {status}: {}", truncate_chars(&text, 200)),
             ));
         }
+        if response
+            .content_length()
+            .is_some_and(|n| n > crate::MAX_AI_STREAM_BYTES as u64)
+        {
+            return Err(DomainError::protocol("ai", "LLM 流式响应超过大小上限"));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        // 即使 Content-Type 标成 event-stream，也先嗅探首字节：部分网关在 HTTP 200
+        // 下直接回普通 JSON（含 {"error":...}），不能当成空 SSE 流吞掉。
+        let mut mode = if content_type.contains("json") && !content_type.contains("event-stream") {
+            ResponseMode::Json
+        } else {
+            ResponseMode::Sniff
+        };
 
         let mut stream = response.bytes_stream();
         let mut decoder = SseDecoder::default();
         let mut assembler = ToolCallAssembler::default();
         let mut batch = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut sniff_buf: Vec<u8> = Vec::new();
+        let mut json_buf: Vec<u8> = Vec::new();
+        let mut done_stream = false;
         // 空闲超时：连接建立后服务端长时间不发送数据时，不能无限挂起调用方。
         const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
         loop {
@@ -357,28 +503,72 @@ impl LlmProvider for OpenAiProvider {
                     ))
                 }
             };
-            decoder.push(&chunk)?;
-            let mut done = false;
-            while let Some(block) = decoder.next_block() {
-                batch.clear();
-                let had_error = events_from_block(&block, &mut batch, &mut assembler);
-                for ev in batch.drain(..) {
-                    if matches!(ev, StreamEvent::Done) {
-                        done = true;
-                    } else {
-                        on_event(ev);
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > crate::MAX_AI_STREAM_BYTES {
+                return Err(DomainError::protocol("ai", "LLM 流式响应超过大小上限"));
+            }
+            match mode {
+                ResponseMode::Sniff => {
+                    sniff_buf.extend_from_slice(&chunk);
+                    if let Some(first) = sniff_buf.iter().copied().find(|b| !b.is_ascii_whitespace())
+                    {
+                        if first == b'{' || first == b'[' {
+                            mode = ResponseMode::Json;
+                            json_buf.append(&mut sniff_buf);
+                        } else {
+                            mode = ResponseMode::Sse;
+                            decoder.push(&sniff_buf)?;
+                            sniff_buf.clear();
+                            let (done, stopped) = emit_sse_blocks(
+                                &mut decoder,
+                                &mut assembler,
+                                &mut batch,
+                                on_event,
+                            );
+                            if stopped {
+                                return Ok(());
+                            }
+                            done_stream = done;
+                        }
                     }
                 }
-                if had_error {
-                    return Ok(());
-                }
-                if done {
-                    break;
+                ResponseMode::Json => json_buf.extend_from_slice(&chunk),
+                ResponseMode::Sse => {
+                    decoder.push(&chunk)?;
+                    let (done, stopped) =
+                        emit_sse_blocks(&mut decoder, &mut assembler, &mut batch, on_event);
+                    if stopped {
+                        return Ok(());
+                    }
+                    done_stream = done;
                 }
             }
-            if done {
+            if done_stream {
                 break;
             }
+        }
+        if mode == ResponseMode::Sniff {
+            if sniff_buf.iter().all(|b| b.is_ascii_whitespace()) {
+                on_event(StreamEvent::Done);
+                return Ok(());
+            }
+            mode = ResponseMode::Json;
+            json_buf.append(&mut sniff_buf);
+        }
+        if mode == ResponseMode::Json {
+            let events = events_from_json_response(&String::from_utf8_lossy(&json_buf));
+            let has_error = events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::Error(_)));
+            for ev in events {
+                if !matches!(ev, StreamEvent::Done) {
+                    on_event(ev);
+                }
+            }
+            if !has_error {
+                on_event(StreamEvent::Done);
+            }
+            return Ok(());
         }
         if let Some(block) = decoder.finish() {
             batch.clear();
@@ -397,10 +587,20 @@ impl LlmProvider for OpenAiProvider {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponseMode {
+    Sniff,
+    Sse,
+    Json,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{MockRequest, MockResponse, MockServer};
     use crate::ToolCall;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
 
     #[test]
     fn to_wire_maps_roles() {
@@ -678,6 +878,183 @@ mod tests {
         assert_eq!(wire[0]["type"], "function");
         assert_eq!(wire[0]["function"]["name"], "srv__read_file");
         assert_eq!(wire[0]["function"]["parameters"]["required"][0], "path");
+    }
+
+    fn test_provider(base_url: &str, api_key: &str) -> OpenAiProvider {
+        OpenAiProvider::new(OpenAiConfig {
+            base_url: base_url.to_string(),
+            api_key: api_key.to_string(),
+            model: "test-model".into(),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn follows_same_origin_redirect_and_preserves_auth() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen_handler = seen.clone();
+        let server = MockServer::start(move |req: MockRequest| {
+            let auth = req
+                .headers
+                .get("authorization")
+                .cloned()
+                .unwrap_or_default();
+            seen_handler
+                .lock()
+                .unwrap()
+                .push((req.path.clone(), auth));
+            match req.path.as_str() {
+                "/v1/chat/completions" => MockResponse::redirect(307, "/v2/chat/completions"),
+                "/v2/chat/completions" => MockResponse::json(
+                    200,
+                    r#"{"choices":[{"message":{"role":"assistant","content":"redirected"}}]}"#,
+                ),
+                _ => MockResponse::new(404),
+            }
+        })
+        .await;
+        let provider = test_provider(&format!("{}/v1", server.base_url), "secret-key");
+        let events = provider
+            .chat_stream(&ChatRequest::text(vec![ChatMessage::User("hi".into())]))
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Token("redirected".into()),
+                StreamEvent::Done
+            ]
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[1].0, "/v2/chat/completions");
+        assert_eq!(seen[1].1, "Bearer secret-key");
+    }
+
+    #[tokio::test]
+    async fn rejects_cross_origin_redirect_without_leaking_api_key() {
+        let target_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = target_hits.clone();
+        let target = MockServer::start(move |_req: MockRequest| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            MockResponse::json(
+                200,
+                r#"{"choices":[{"message":{"content":"leaked"}}]}"#,
+            )
+        })
+        .await;
+        let target_url = format!("{}/v1/chat/completions", target.base_url);
+        let source = MockServer::start(move |_req: MockRequest| {
+            MockResponse::redirect(307, &target_url)
+        })
+        .await;
+        let provider = test_provider(&format!("{}/v1", source.base_url), "secret-key");
+        let err = provider
+            .chat_stream(&ChatRequest::text(vec![ChatMessage::User("hi".into())]))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("不同源") && msg.contains("API Key"), "{msg}");
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0, "目标源不应收到请求");
+    }
+
+    #[tokio::test]
+    async fn large_error_body_is_truncated_not_dropped() {
+        let body = format!("upstream failure detail {}", "x".repeat(70 * 1024));
+        let server = MockServer::start(move |_req: MockRequest| {
+            MockResponse::new(500)
+                .header("Content-Type", "text/plain")
+                .body(body.clone())
+        })
+        .await;
+        let provider = test_provider(&format!("{}/v1", server.base_url), "k");
+        let err = provider
+            .chat_stream(&ChatRequest::text(vec![ChatMessage::User("hi".into())]))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("upstream failure detail"), "{err}");
+        assert!(err.contains("500"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn parses_normal_json_response_and_error_when_stream_ignored() {
+        let server = MockServer::start(|req: MockRequest| {
+            if req.body.contains("error-test") {
+                MockResponse::json(200, r#"{"error":{"message":"model unavailable"}}"#)
+            } else {
+                MockResponse::json(
+                    200,
+                    r#"{"choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[{"id":"call_1","type":"function","function":{"name":"srv__read_file","arguments":"{\"path\":\"a\"}"}}]}}]}"#,
+                )
+            }
+        })
+        .await;
+        let provider = test_provider(&format!("{}/v1", server.base_url), "k");
+        let events = provider
+            .chat_stream(&ChatRequest::text(vec![ChatMessage::User("hi".into())]))
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Token("ok".into()),
+                StreamEvent::ToolCall(ToolCall {
+                    id: "call_1".into(),
+                    name: "srv__read_file".into(),
+                    arguments: "{\"path\":\"a\"}".into(),
+                }),
+                StreamEvent::Done,
+            ]
+        );
+        let err_events = provider
+            .chat_stream(&ChatRequest::text(vec![ChatMessage::User(
+                "error-test".into(),
+            )]))
+            .await
+            .unwrap();
+        assert_eq!(
+            err_events,
+            vec![StreamEvent::Error("model unavailable".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn parses_real_sse_over_http_and_json_error_with_sse_content_type() {
+        let server = MockServer::start(|req: MockRequest| {
+            if req.body.contains("error-test") {
+                MockResponse::new(200)
+                    .header("Content-Type", "text/event-stream")
+                    .body(r#"{"error":{"message":"gateway error"}}"#)
+            } else {
+                MockResponse::new(200)
+                    .header("Content-Type", "text/event-stream")
+                    .body(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"流\"}}]}\n\n\
+                         data: [DONE]\n\n",
+                    )
+            }
+        })
+        .await;
+        let provider = test_provider(&format!("{}/v1", server.base_url), "k");
+        let events = provider
+            .chat_stream(&ChatRequest::text(vec![ChatMessage::User("hi".into())]))
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![StreamEvent::Token("流".into()), StreamEvent::Done]
+        );
+        let err_events = provider
+            .chat_stream(&ChatRequest::text(vec![ChatMessage::User(
+                "error-test".into(),
+            )]))
+            .await
+            .unwrap();
+        assert_eq!(
+            err_events,
+            vec![StreamEvent::Error("gateway error".into())]
+        );
     }
 
     #[test]

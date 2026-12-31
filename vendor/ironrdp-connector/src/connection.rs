@@ -2052,7 +2052,10 @@ impl ClientConnector {
                 let plain = security
                     .lock()
                     .expect("RDP security mutex poisoned")
-                    .decrypt_checked(&data.user_data[12..], &mac);
+                    .decrypt_checked(&data.user_data[12..], &mac)
+                    .map_err(|e| {
+                        reason_err!("Initiation", "encrypted slow-path MAC verification failed: {e}")
+                    })?;
                 if flags & SEC_LICENSE_PKT != 0 {
                     let mut framed = Vec::with_capacity(BASIC_SECURITY_HEADER_SIZE + plain.len());
                     framed.extend_from_slice(&SEC_LICENSE_PKT.to_le_bytes());

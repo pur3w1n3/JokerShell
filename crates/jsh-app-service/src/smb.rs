@@ -10,7 +10,7 @@ use jsh_core::{
     ConnectionProfile, Credential, Secret, SessionEvent, SessionId, SessionState, TabId, TabKind,
 };
 use jsh_protocol::Event;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 use crate::commands::{check_edit_size, decode_file_content, FileContentDto};
@@ -83,14 +83,14 @@ pub struct SmbDownloadDto {
 
 /// 连接 SMB 并建立文件会话。凭证支持密码或 NT hash。
 pub async fn connect_smb(state: &AppState, profile: &ConnectionProfile) -> Result<(), String> {
-    connect_smb_with_headless(state, profile, false).await
+    connect_smb_with_headless(state, profile, false).await.map(|_| ())
 }
 
 pub async fn connect_smb_with_headless(
     state: &AppState,
     profile: &ConnectionProfile,
     headless: bool,
-) -> Result<(), String> {
+) -> Result<SessionId, String> {
     let cred: Credential = state
         .store
         .as_ref()
@@ -163,12 +163,22 @@ pub async fn connect_smb_with_headless(
             TabKind::FileManager,
         )
         .map_err(|e| e.to_string())?;
+    if headless {
+        // 必须在任何事件发布前标记无头，避免 MCP 会话出现在操作员窗口。
+        state.runtime.mark_headless_session(sid);
+        state.runtime.set_mcp_active_session(Some(sid));
+    }
     for ev in [
         SessionEvent::AuthOk,
         SessionEvent::Ready,
         SessionEvent::Activate,
     ] {
-        manager.drive(sid, ev).map_err(|e| e.to_string())?;
+        if let Err(e) = manager.drive(sid, ev) {
+            let _ = manager.close(sid);
+            state.runtime.clear_mcp_active_if_match(sid);
+            state.runtime.clear_headless_session(sid);
+            return Err(e.to_string());
+        }
     }
     let session_arc = Arc::new(Mutex::new(session));
     state.smb_sessions.insert(sid, session_arc.clone());
@@ -192,9 +202,6 @@ pub async fn connect_smb_with_headless(
             session_arc.clone(),
             share.clone(),
         );
-    }
-    if headless {
-        state.runtime.mark_headless_session(sid);
     }
     state.bus.publish(Event::SessionStateChanged {
         session_id: sid,
@@ -226,12 +233,18 @@ pub async fn connect_smb_with_headless(
                 })
                 .collect(),
         }),
-        Err(e) => state.bus.publish(Event::Error {
-            request_id: 0,
-            error: jsh_core::DomainError::protocol("smb", format!("列目录失败: {e}")),
-        }),
+        Err(e) => {
+            if headless {
+                tracing::warn!("MCP 无头 SMB 会话初始列目录失败 sid={sid}: {e}");
+            } else {
+                state.bus.publish(Event::Error {
+                    request_id: 0,
+                    error: jsh_core::DomainError::protocol("smb", format!("列目录失败: {e}")),
+                });
+            }
+        }
     }
-    Ok(())
+    Ok(sid)
 }
 
 pub async fn close_smb(state: &AppState, sid: SessionId) -> Result<(), String> {
@@ -252,10 +265,13 @@ pub async fn close_smb(state: &AppState, sid: SessionId) -> Result<(), String> {
     state.runtime.detach_channel_shell(sid);
     let _ = state.runtime.session_manager().close(sid);
     state.audit.finish_session(sid);
+    state.runtime.clear_active_if_match(sid).await;
+    state.runtime.clear_mcp_active_if_match(sid);
     state.bus.publish(Event::SessionStateChanged {
         session_id: sid,
         state: SessionState::Disconnected,
     });
+    state.runtime.clear_headless_session(sid);
     Ok(())
 }
 
@@ -808,13 +824,177 @@ pub(crate) async fn smb_download_dir_impl(
     Ok(out)
 }
 
-/// 单个文件下载中止/失败的区分：中止保留半成品（供用户检查），失败清理。
+/// 单个文件下载中止/失败的区分：两者都清理临时文件并保留已有目标。
+#[derive(Debug)]
 enum DownloadError {
     Aborted,
     Failed(String),
 }
 
-/// 流式写单个 SMB 文件到本地；失败时删掉半成品，避免留下截断文件。
+/// 与目标同目录的短随机临时文件名（固定 26 字节，避免长文件名触发 ENAMETOOLONG）。
+fn download_part_path(local: &Path) -> PathBuf {
+    let parent = local
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".jsh-{:016x}.part", rand::random::<u64>()))
+}
+
+async fn create_download_part(local: &Path) -> std::io::Result<(PathBuf, tokio::fs::File)> {
+    for _ in 0..8 {
+        let temp = download_part_path(local);
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .await
+        {
+            Ok(file) => return Ok((temp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "随机临时文件名冲突",
+    ))
+}
+
+/// 原子替换目标文件：
+/// - Unix: `rename` 原子覆盖；
+/// - Windows: 先尝试 `rename`（MoveFileEx 替换），目标存在但被占用等情况回退为
+///   “目标→同目录随机备份→临时→目标”，成功后删备份、失败恢复备份。
+async fn replace_file_atomic(temp: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        tokio::fs::rename(temp, dest).await
+    }
+    #[cfg(windows)]
+    {
+        match tokio::fs::rename(temp, dest).await {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                let is_file = tokio::fs::symlink_metadata(dest)
+                    .await
+                    .map(|m| m.is_file())
+                    .unwrap_or(false);
+                if !is_file {
+                    return Err(first_err);
+                }
+                let parent = dest
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let mut backup =
+                    parent.join(format!(".jsh-bak-{:016x}.tmp", rand::random::<u64>()));
+                for _ in 0..8 {
+                    if !tokio::fs::try_exists(&backup).await.unwrap_or(false) {
+                        break;
+                    }
+                    backup = parent.join(format!(".jsh-bak-{:016x}.tmp", rand::random::<u64>()));
+                }
+                tokio::fs::rename(dest, &backup).await?;
+                match tokio::fs::rename(temp, dest).await {
+                    Ok(()) => {
+                        let _ = tokio::fs::remove_file(&backup).await;
+                        Ok(())
+                    }
+                    Err(second_err) => {
+                        let _ = tokio::fs::rename(&backup, dest).await;
+                        Err(second_err)
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+trait DownloadChunkSource: Send {
+    async fn next_chunk(&mut self) -> Option<Result<Vec<u8>, String>>;
+}
+
+#[async_trait::async_trait]
+impl DownloadChunkSource for jsh_smb::SmbDownload {
+    async fn next_chunk(&mut self) -> Option<Result<Vec<u8>, String>> {
+        jsh_smb::SmbDownload::next_chunk(self)
+            .await
+            .map(|r| r.map_err(|e| e.to_string()))
+    }
+}
+
+/// 从分块源流式写入同目录临时文件，成功后才原子替换目标；
+/// 失败/取消都会清理临时文件并保持目标原样。
+async fn download_from_source(
+    remote: &str,
+    source: &mut dyn DownloadChunkSource,
+    local: &Path,
+    on_progress: &mut (dyn FnMut(u64) + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<u64, DownloadError> {
+    if cancel() {
+        return Err(DownloadError::Aborted);
+    }
+    let (temp_path, mut file) = create_download_part(local).await.map_err(|e| {
+        DownloadError::Failed(format!("创建本地临时文件失败（{}）: {e}", local.display()))
+    })?;
+    let result: Result<u64, DownloadError> = async {
+        let mut written = 0u64;
+        while let Some(chunk) = source.next_chunk().await {
+            if cancel() {
+                return Err(DownloadError::Aborted);
+            }
+            let chunk = chunk
+                .map_err(|e| DownloadError::Failed(format!("读取远端文件失败（{remote}）: {e}")))?;
+            if let Err(e) = file.write_all(&chunk).await {
+                return Err(DownloadError::Failed(format!(
+                    "写入本地文件失败（{}）: {e}",
+                    local.display()
+                )));
+            }
+            written += chunk.len() as u64;
+            on_progress(written);
+        }
+        if cancel() {
+            return Err(DownloadError::Aborted);
+        }
+        if let Err(e) = file.flush().await {
+            return Err(DownloadError::Failed(format!(
+                "写入本地文件失败（{}）: {e}",
+                local.display()
+            )));
+        }
+        if let Err(e) = file.sync_all().await {
+            return Err(DownloadError::Failed(format!(
+                "写入本地文件失败（{}）: {e}",
+                local.display()
+            )));
+        }
+        Ok(written)
+    }
+    .await;
+
+    // Windows 下必须先关闭临时文件句柄再删除/替换。
+    drop(file);
+    match result {
+        Ok(written) => match replace_file_atomic(&temp_path, local).await {
+            Ok(()) => Ok(written),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                Err(DownloadError::Failed(format!(
+                    "替换本地文件失败（{}）: {e}",
+                    local.display()
+                )))
+            }
+        },
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            Err(e)
+        }
+    }
+}
+
+/// 流式写单个 SMB 文件到本地临时文件，成功后再原子替换目标。
 async fn download_one(
     guard: &mut jsh_smb::SmbSession,
     share: &str,
@@ -824,7 +1004,7 @@ async fn download_one(
     cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<u64, DownloadError> {
     if cancel() {
-        // 取消/暂停必须先于创建或截断本地文件，避免已取消任务破坏目标。
+        // 取消/暂停必须先于创建临时文件，避免已取消任务破坏目标。
         return Err(DownloadError::Aborted);
     }
     let mut dl = guard
@@ -835,45 +1015,7 @@ async fn download_one(
         drop(dl);
         return Err(DownloadError::Aborted);
     }
-    let mut file = tokio::fs::File::create(local).await.map_err(|e| {
-        DownloadError::Failed(format!("创建本地文件失败（{}）: {e}", local.display()))
-    })?;
-    let mut written = 0u64;
-    while let Some(chunk) = dl.next_chunk().await {
-        if cancel() {
-            // 暂停/取消：保留已写入部分（不删除），SMB 恢复会重新覆盖。
-            return Err(DownloadError::Aborted);
-        }
-        let chunk = match chunk {
-            Ok(c) => c,
-            Err(e) => {
-                drop(file);
-                let _ = tokio::fs::remove_file(local).await;
-                return Err(DownloadError::Failed(format!(
-                    "读取远端文件失败（{remote}）: {e}"
-                )));
-            }
-        };
-        if let Err(e) = file.write_all(&chunk).await {
-            drop(file);
-            let _ = tokio::fs::remove_file(local).await;
-            return Err(DownloadError::Failed(format!(
-                "写入本地文件失败（{}）: {e}",
-                local.display()
-            )));
-        }
-        written += chunk.len() as u64;
-        on_progress(written);
-    }
-    if let Err(e) = file.flush().await {
-        drop(file);
-        let _ = tokio::fs::remove_file(local).await;
-        return Err(DownloadError::Failed(format!(
-            "写入本地文件失败（{}）: {e}",
-            local.display()
-        )));
-    }
-    Ok(written)
+    download_from_source(remote, &mut dl, local, on_progress, cancel).await
 }
 
 /// 远端条目名 → 本地文件名前的安全校验：拒绝路径穿越与本地文件系统非法名。
@@ -987,7 +1129,116 @@ fn begin_upload(
     id
 }
 
-/// 单文件上传：读取本地文件并写入 SMB 共享。
+/// 单个文件上传中止/失败的区分。
+enum UploadError {
+    Aborted,
+    Failed(String),
+}
+
+/// 流式上传分块大小：每次只读一块，内存占用与文件大小无关。
+const UPLOAD_CHUNK_SIZE: usize = 64 * 1024;
+
+/// 目录上传边界：默认值远高于常见目录，同时保留防失控递归的上限；可用环境变量覆盖。
+const DEFAULT_UPLOAD_MAX_DEPTH: usize = 256;
+const DEFAULT_UPLOAD_MAX_FILES: u64 = 1_000_000;
+const ENV_UPLOAD_MAX_DEPTH: &str = "JSH_SMB_UPLOAD_MAX_DEPTH";
+const ENV_UPLOAD_MAX_FILES: &str = "JSH_SMB_UPLOAD_MAX_FILES";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UploadLimits {
+    max_depth: usize,
+    max_files: u64,
+}
+
+impl UploadLimits {
+    fn from_env() -> Self {
+        Self::from_getter(|key| std::env::var(key).ok())
+    }
+
+    fn from_getter(get: impl Fn(&str) -> Option<String>) -> Self {
+        let max_depth = get(ENV_UPLOAD_MAX_DEPTH)
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_UPLOAD_MAX_DEPTH);
+        let max_files = get(ENV_UPLOAD_MAX_FILES)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_UPLOAD_MAX_FILES);
+        Self {
+            max_depth,
+            max_files,
+        }
+    }
+}
+
+/// 流式上传单个本地文件到 SMB：按 64KB 分块读取并写入，不把整文件读入内存。
+/// 取消/失败时中止远端写句柄。
+async fn upload_file_streaming(
+    guard: &mut jsh_smb::SmbSession,
+    share: &str,
+    local: &Path,
+    remote: &str,
+    on_progress: &mut (dyn FnMut(u64) + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<u64, UploadError> {
+    if cancel() {
+        return Err(UploadError::Aborted);
+    }
+    let mut file = tokio::fs::File::open(local)
+        .await
+        .map_err(|e| UploadError::Failed(format!("读取本地文件失败 {}: {e}", local.display())))?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|e| UploadError::Failed(format!("读取本地文件失败 {}: {e}", local.display())))?;
+    if !meta.is_file() {
+        return Err(UploadError::Failed(format!(
+            "上传源不是普通文件: {}",
+            local.display()
+        )));
+    }
+    let mut upload = guard
+        .open_upload(share, remote)
+        .await
+        .map_err(|e| UploadError::Failed(format!("上传 {remote} 失败: {e}")))?;
+    let mut buf = vec![0u8; UPLOAD_CHUNK_SIZE];
+    let mut written = 0u64;
+    loop {
+        if cancel() {
+            let _ = upload.abort().await;
+            return Err(UploadError::Aborted);
+        }
+        let n = match file.read(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = upload.abort().await;
+                return Err(UploadError::Failed(format!(
+                    "读取本地文件失败 {}: {e}",
+                    local.display()
+                )));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if let Err(e) = upload.write_chunk(&buf[..n]).await {
+            let _ = upload.abort().await;
+            return Err(UploadError::Failed(format!("上传 {remote} 失败: {e}")));
+        }
+        written += n as u64;
+        on_progress(written);
+    }
+    if cancel() {
+        let _ = upload.abort().await;
+        return Err(UploadError::Aborted);
+    }
+    upload
+        .finish()
+        .await
+        .map_err(|e| UploadError::Failed(format!("上传 {remote} 失败: {e}")))
+}
+
+/// 单文件上传：流式读取本地文件并写入 SMB 共享（不整文件入内存）。
 pub(crate) async fn smb_upload_file_impl(
     state: &AppState,
     sid: String,
@@ -1033,22 +1284,21 @@ pub(crate) async fn smb_upload_file_impl(
     if abort.as_ref().is_some_and(|a| a.is_aborted()) {
         return Err(settle_abort(state, id));
     }
-    let data = match tokio::fs::read(&local_path).await {
-        Ok(d) => d,
-        Err(e) => {
-            let msg = format!("读取本地文件失败: {e}");
-            registry.fail(id, msg.clone());
-            return Err(msg);
-        }
-    };
-    if abort.as_ref().is_some_and(|a| a.is_aborted()) {
-        return Err(settle_abort(state, id));
-    }
     let mut guard = s.lock().await;
-    match guard.write_file(&share, &remote, &data).await {
-        Ok(()) => {
-            let bytes = data.len() as u64;
-            registry.progress(id, bytes, bytes);
+    let result = upload_file_streaming(
+        &mut guard,
+        &share,
+        Path::new(&local_path),
+        &remote,
+        &mut |done| {
+            registry.progress(id, done, total.max(done));
+        },
+        &|| abort.as_ref().is_some_and(|a| a.is_aborted()),
+    )
+    .await;
+    match result {
+        Ok(bytes) => {
+            registry.progress(id, bytes, total.max(bytes));
             registry.complete(id);
             tracing::info!("smb_upload_file: {local_path} -> {remote} ({bytes} bytes)");
             Ok(SmbDownloadDto {
@@ -1057,17 +1307,17 @@ pub(crate) async fn smb_upload_file_impl(
                 skipped: 0,
             })
         }
-        Err(e) => {
-            let msg = e.to_string();
+        Err(UploadError::Aborted) => Err(settle_abort(state, id)),
+        Err(UploadError::Failed(msg)) => {
             registry.fail(id, msg.clone());
             Err(msg)
         }
     }
 }
 
-/// 目录上传文件数超限时统一使用明确错误，避免静默丢弃后续文件。
-fn upload_entry_limit_error(max_files: u32) -> String {
-    format!("目录文件数超过上限（最多 {max_files} 个），已中止上传")
+/// 目录上传文件数超限时统一使用明确原因，记录到报告而不是中止整棵目录树。
+fn upload_entry_limit_error(max_files: u64) -> String {
+    format!("目录文件数超过上限（最多 {max_files} 个），已跳过后续文件")
 }
 
 /// 目录条目读取错误映射：ReadDir::next_entry 的错误必须返回给调用方，不能当作读到末尾。
@@ -1083,9 +1333,7 @@ pub(crate) async fn smb_upload_dir_impl(
     remote_parent: String,
     existing: Option<TransferId>,
 ) -> Result<SmbDownloadDto, String> {
-    const MAX_DEPTH: usize = 16;
-    const MAX_FILES: u32 = 2000;
-
+    let limits = UploadLimits::from_env();
     let sid = parse_sid(&sid)?;
     crate::commands::validate_local_path(&local_dir)?;
     let root_path = PathBuf::from(&local_dir);
@@ -1134,13 +1382,20 @@ pub(crate) async fn smb_upload_dir_impl(
     };
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(root_path, remote_root.clone(), 0)];
     let mut guard = s.lock().await;
+    let mut files_seen = 0u64;
 
     while let Some((cur_local, cur_remote, depth)) = stack.pop() {
         if abort.as_ref().is_some_and(|a| a.is_aborted()) {
             return Err(settle_abort(state, id));
         }
-        if depth > MAX_DEPTH {
+        if depth > limits.max_depth {
             out.skipped += 1;
+            tracing::warn!(
+                "smb_upload_dir: 跳过超深目录 {}（depth={} > {}）",
+                cur_remote,
+                depth,
+                limits.max_depth
+            );
             continue;
         }
         // 目标目录不存在则创建；已存在忽略错误继续写入子项。
@@ -1183,24 +1438,35 @@ pub(crate) async fn smb_upload_dir_impl(
             if ft.is_dir() {
                 stack.push((entry.path(), child_remote, depth + 1));
             } else if ft.is_file() {
-                if out.files >= MAX_FILES {
-                    let msg = upload_entry_limit_error(MAX_FILES);
-                    return Err(fail_transfer(registry.as_ref(), id, msg));
+                if files_seen >= limits.max_files {
+                    out.skipped += 1;
+                    continue;
                 }
-                let data = match tokio::fs::read(entry.path()).await {
-                    Ok(d) => d,
-                    Err(e) => {
-                        let msg = format!("读取本地文件失败 {}: {e}", entry.path().display());
+                files_seen += 1;
+                let base = out.bytes;
+                let result = upload_file_streaming(
+                    &mut guard,
+                    &share,
+                    &entry.path(),
+                    &child_remote,
+                    &mut |done| {
+                        let total = base + done;
+                        registry.progress(id, total, total);
+                    },
+                    &|| abort.as_ref().is_some_and(|a| a.is_aborted()),
+                )
+                .await;
+                match result {
+                    Ok(bytes) => {
+                        out.files += 1;
+                        out.bytes += bytes;
+                        registry.progress(id, out.bytes, out.bytes);
+                    }
+                    Err(UploadError::Aborted) => return Err(settle_abort(state, id)),
+                    Err(UploadError::Failed(msg)) => {
                         return Err(fail_transfer(registry.as_ref(), id, msg));
                     }
-                };
-                if let Err(e) = guard.write_file(&share, &child_remote, &data).await {
-                    let msg = format!("上传 {child_remote} 失败: {e}");
-                    return Err(fail_transfer(registry.as_ref(), id, msg));
                 }
-                out.files += 1;
-                out.bytes += data.len() as u64;
-                registry.progress(id, out.bytes, out.bytes);
             }
         }
     }
@@ -1452,8 +1718,7 @@ pub(crate) async fn smb_upload_tree_impl(
     remote_parent: String,
     existing: Option<TransferId>,
 ) -> Result<TreeTransferReportDto, String> {
-    const MAX_DEPTH: usize = 64;
-    const MAX_FILES: u32 = 2000;
+    let limits = UploadLimits::from_env();
     let sid = parse_sid(&sid)?;
     crate::commands::validate_local_path(&local_dir)?;
     let root_path = PathBuf::from(&local_dir);
@@ -1498,18 +1763,18 @@ pub(crate) async fn smb_upload_tree_impl(
     let run: Result<TreeTransferReportDto, String> = async {
         let mut report = TreeTransferReportDto::default();
         let mut stack: Vec<(PathBuf, String, usize)> = vec![(root_path, remote_root.clone(), 0)];
+        let mut files_seen = 0u64;
         while let Some((cur_local, cur_remote, depth)) = stack.pop() {
             if abort.as_ref().is_some_and(|a| a.is_aborted()) {
                 let msg = settle_abort(state, id);
                 return Err(msg);
             }
-            if depth > MAX_DEPTH {
+            if depth > limits.max_depth {
+                let reason = format!("目录层级超过上限（{}）", limits.max_depth);
                 report.skipped_other += 1;
-                report.skipped.push(smb_issue(
-                    cur_remote,
-                    "directory",
-                    format!("目录层级超过上限（{MAX_DEPTH}）"),
-                ));
+                report
+                    .skipped
+                    .push(smb_issue(cur_remote, "directory", reason));
                 continue;
             }
             if let Err(create_err) = guard.create_dir(&share, &cur_remote).await {
@@ -1586,37 +1851,41 @@ pub(crate) async fn smb_upload_tree_impl(
                     report.directories += 1;
                     stack.push((entry.path(), child_remote, depth + 1));
                 } else if ft.is_file() {
-                    if report.files >= MAX_FILES as u64 {
-                        let msg = upload_entry_limit_error(MAX_FILES);
-                        return Err(fail_transfer(registry.as_ref(), id, msg));
+                    if files_seen >= limits.max_files {
+                        report.skipped_other += 1;
+                        report.skipped.push(smb_issue(
+                            child_remote,
+                            "file",
+                            upload_entry_limit_error(limits.max_files),
+                        ));
+                        continue;
                     }
-                    let data = match tokio::fs::read(entry.path()).await {
-                        Ok(d) => d,
-                        Err(e) => {
-                            report.failed.push(smb_issue(
-                                child_remote,
-                                "file",
-                                format!("读取本地文件失败: {e}"),
-                            ));
-                            continue;
-                        }
-                    };
-                    if abort.as_ref().is_some_and(|a| a.is_aborted()) {
-                        let msg = settle_abort(state, id);
-                        return Err(msg);
-                    }
-                    match guard.write_file(&share, &child_remote, &data).await {
-                        Ok(()) => {
+                    files_seen += 1;
+                    let base = report.bytes;
+                    let result = upload_file_streaming(
+                        &mut guard,
+                        &share,
+                        &entry.path(),
+                        &child_remote,
+                        &mut |done| {
+                            let total = base + done;
+                            registry.progress(id, total, total);
+                        },
+                        &|| abort.as_ref().is_some_and(|a| a.is_aborted()),
+                    )
+                    .await;
+                    match result {
+                        Ok(bytes) => {
                             report.files += 1;
-                            report.bytes += data.len() as u64;
+                            report.bytes += bytes;
                             registry.progress(id, report.bytes, report.bytes);
                         }
-                        Err(e) => {
-                            report.failed.push(smb_issue(
-                                child_remote,
-                                "file",
-                                format!("上传失败: {e}"),
-                            ));
+                        Err(UploadError::Aborted) => {
+                            let msg = settle_abort(state, id);
+                            return Err(msg);
+                        }
+                        Err(UploadError::Failed(msg)) => {
+                            report.failed.push(smb_issue(child_remote, "file", msg));
                         }
                     }
                 } else {
@@ -1825,6 +2094,49 @@ fn parse_wmi_output(bytes: &[u8], marker: &str) -> Option<String> {
     text.rfind(&lf).map(|pos| text[..pos].to_string())
 }
 
+/// WMI 交互命令默认等待上限（秒），可用环境变量覆盖；避免慢命令被短固定超时误判。
+const DEFAULT_WMI_TIMEOUT_SECS: u64 = 300;
+const ENV_WMI_TIMEOUT_SECS: &str = "JSH_SMB_WMI_TIMEOUT_SECS";
+
+fn wmi_timeout_secs_from(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_WMI_TIMEOUT_SECS)
+}
+
+/// 去掉 cd 参数前导 `/d` 开关（大小写不敏感，可重复），避免生成 `cd /d /d ...`。
+fn strip_cd_drive_switch(arg: &str) -> &str {
+    let mut arg = arg.trim();
+    loop {
+        if arg.len() >= 2 && arg.as_bytes()[..2].eq_ignore_ascii_case(b"/d") {
+            let rest = &arg[2..];
+            if rest.is_empty() {
+                return "";
+            }
+            if rest.chars().next().is_some_and(char::is_whitespace) {
+                arg = rest.trim_start();
+                continue;
+            }
+        }
+        return arg;
+    }
+}
+
+/// 构造 WMI 单条命令的 cmd 内层语句（供测试直接验证）。
+fn wmi_inner_command(cwd: &str, cmd: &str, is_cd: bool) -> String {
+    if is_cd {
+        let arg = strip_cd_drive_switch(cmd.get(2..).unwrap_or(""));
+        if arg.is_empty() {
+            format!("cd /d \"{cwd}\" && cd")
+        } else {
+            format!("cd /d \"{cwd}\" && cd /d {arg} && cd")
+        }
+    } else {
+        format!("cd /d \"{cwd}\" && ({cmd})")
+    }
+}
+
 /// 通过 DCOM/WMI 执行单条 cmd 命令，并经 SMB 回读并清理临时输出文件。
 async fn run_wmi_command(
     target: &jsh_smb::SmbTarget,
@@ -1835,7 +2147,8 @@ async fn run_wmi_command(
     is_cd: bool,
     tmp_name: &str,
 ) -> Result<String, String> {
-    // 优先使用 ADMIN$（指向 C:\Windows）的 Temp 目录，否则回退 C$\Windows\Temp。
+    // 输出文件固定写 C:\Windows\Temp，回读必须使用映射到 C:\Windows 的 ADMIN$ 或 C$；
+    // 普通共享无法映射该本地路径，宁可提前明确报错也不从错误共享读文件。
     let (read_share, read_rel, remote_win_path) = {
         let mut guard = session.lock().await;
         if guard.connect_share("ADMIN$").await.is_ok() {
@@ -1851,25 +2164,14 @@ async fn run_wmi_command(
                 format!("C:\\Windows\\Temp\\{tmp_name}"),
             )
         } else {
-            (
-                fallback_share.to_string(),
-                tmp_name.to_string(),
-                format!("C:\\Windows\\Temp\\{tmp_name}"),
-            )
+            return Err(format!(
+                "WMI 输出回读需要可访问的 ADMIN$ 或 C$ 管理共享；当前会话无法连接两者（备用共享 {fallback_share} 无法映射到 C:\\Windows\\Temp）"
+            ));
         }
     };
 
     // chcp 65001 切 UTF-8，确保中文 Windows 命令输出无乱码。
-    let inner = if is_cd {
-        let arg = cmd.get(2..).unwrap_or("").trim();
-        if arg.is_empty() {
-            format!("cd /d \"{cwd}\" && cd")
-        } else {
-            format!("cd /d \"{cwd}\" && cd /d {arg} && cd")
-        }
-    } else {
-        format!("cd /d \"{cwd}\" && ({cmd})")
-    };
+    let inner = wmi_inner_command(cwd, cmd, is_cd);
     let marker = wmi_end_marker();
     // 命令结束后追加唯一哨兵行并重定向到输出文件；轮询必须看到该哨兵才算完成，
     // 不能因输出 440ms 无增长就误判结束（长时间静默的命令会被截断）。
@@ -1887,8 +2189,8 @@ async fn run_wmi_command(
         ));
     }
 
-    // 轮询 SMB 等待输出文件出现结束哨兵（最多 12 秒）。
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+    let timeout_secs = wmi_timeout_secs_from(std::env::var(ENV_WMI_TIMEOUT_SECS).ok().as_deref());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     let mut content: Option<String> = None;
 
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -1906,17 +2208,18 @@ async fn run_wmi_command(
         tokio::time::sleep(std::time::Duration::from_millis(220)).await;
     }
 
-    // 清理临时文件，避免目标磁盘残留。
+    let Some(text) = content else {
+        // 超时不能确定远端命令已结束：不提前删除可能仍被写入的临时文件。
+        return Err(format!(
+            "命令已投递，但在 {timeout_secs} 秒内未从 {read_share}\\{read_rel} 读到结束哨兵（命令可能仍在执行；临时输出文件 {remote_win_path} 未删除，可设置 {ENV_WMI_TIMEOUT_SECS} 增大等待时间或稍后手动清理）"
+        ));
+    };
+
+    // 已完成并读到哨兵：清理临时文件，避免目标磁盘残留。
     {
         let mut guard = session.lock().await;
         let _ = guard.delete_file(&read_share, &read_rel).await;
     }
-
-    let text = content.ok_or_else(|| {
-        format!(
-            "命令已投递但未在 12 秒内从 {read_share}\\{read_rel} 读到结束哨兵（命令可能仍在执行，或目标未开启 ADMIN$/C$ 管理共享）"
-        )
-    })?;
     Ok(text)
 }
 
@@ -2176,6 +2479,197 @@ mod tests {
             parse_wmi_output(tricky.as_bytes(), &marker).as_deref(),
             Some(format!("echo {marker}\r\nreal-output\r\n").as_str())
         );
+    }
+
+    #[test]
+    fn upload_limits_defaults_are_generous_and_configurable() {
+        assert!(DEFAULT_UPLOAD_MAX_DEPTH >= 128);
+        assert!(DEFAULT_UPLOAD_MAX_FILES >= 100_000);
+        let defaults = UploadLimits::from_getter(|_| None);
+        assert_eq!(
+            defaults,
+            UploadLimits {
+                max_depth: DEFAULT_UPLOAD_MAX_DEPTH,
+                max_files: DEFAULT_UPLOAD_MAX_FILES,
+            }
+        );
+        let custom = UploadLimits::from_getter(|key| match key {
+            ENV_UPLOAD_MAX_DEPTH => Some(" 512 ".into()),
+            ENV_UPLOAD_MAX_FILES => Some(" 50000 ".into()),
+            _ => None,
+        });
+        assert_eq!(
+            custom,
+            UploadLimits {
+                max_depth: 512,
+                max_files: 50_000,
+            }
+        );
+        let invalid = UploadLimits::from_getter(|key| match key {
+            ENV_UPLOAD_MAX_DEPTH => Some("0".into()),
+            ENV_UPLOAD_MAX_FILES => Some("not-a-number".into()),
+            _ => None,
+        });
+        assert_eq!(invalid, defaults);
+        let skipped = upload_entry_limit_error(123);
+        assert!(
+            skipped.contains("123") && skipped.contains("跳过"),
+            "{skipped}"
+        );
+    }
+
+    #[test]
+    fn wmi_cd_switch_is_stripped_when_building_command() {
+        assert_eq!(strip_cd_drive_switch("/d D:\\tmp"), "D:\\tmp");
+        assert_eq!(strip_cd_drive_switch("/D /d D:\\tmp "), "D:\\tmp");
+        assert_eq!(strip_cd_drive_switch("/d"), "");
+        assert_eq!(strip_cd_drive_switch("D:\\tmp"), "D:\\tmp");
+        assert_eq!(
+            strip_cd_drive_switch("\"D:\\Program Files\""),
+            "\"D:\\Program Files\""
+        );
+        assert_eq!(
+            wmi_inner_command("C:\\", "cd /d D:\\tmp", true),
+            "cd /d \"C:\\\" && cd /d D:\\tmp && cd"
+        );
+        assert_eq!(
+            wmi_inner_command("C:\\", "CD /D /d D:\\tmp", true),
+            "cd /d \"C:\\\" && cd /d D:\\tmp && cd"
+        );
+        assert_eq!(
+            wmi_inner_command("C:\\", "cd", true),
+            "cd /d \"C:\\\" && cd"
+        );
+        assert_eq!(
+            wmi_inner_command("C:\\", "dir", false),
+            "cd /d \"C:\\\" && (dir)"
+        );
+    }
+
+    #[test]
+    fn wmi_timeout_is_longer_and_configurable() {
+        assert!(DEFAULT_WMI_TIMEOUT_SECS >= 120);
+        assert_eq!(wmi_timeout_secs_from(None), DEFAULT_WMI_TIMEOUT_SECS);
+        assert_eq!(wmi_timeout_secs_from(Some("45")), 45);
+        assert_eq!(wmi_timeout_secs_from(Some(" 0 ")), DEFAULT_WMI_TIMEOUT_SECS);
+        assert_eq!(
+            wmi_timeout_secs_from(Some("invalid")),
+            DEFAULT_WMI_TIMEOUT_SECS
+        );
+    }
+
+    struct FakeDownloadSource {
+        chunks: std::collections::VecDeque<Result<Vec<u8>, String>>,
+    }
+
+    impl FakeDownloadSource {
+        fn new(chunks: Vec<Result<Vec<u8>, String>>) -> Self {
+            Self {
+                chunks: chunks.into(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DownloadChunkSource for FakeDownloadSource {
+        async fn next_chunk(&mut self) -> Option<Result<Vec<u8>, String>> {
+            self.chunks.pop_front()
+        }
+    }
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jsh-smb-test-{tag}-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn dir_entry_names(dir: &Path) -> Vec<String> {
+        let mut rd = tokio::fs::read_dir(dir).await.unwrap();
+        let mut names = Vec::new();
+        while let Some(entry) = rd.next_entry().await.unwrap() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn smb_download_preserves_existing_target_on_failure_and_cancel() {
+        let dir = unique_test_dir("download");
+        let dest = dir.join("target.bin");
+        tokio::fs::write(&dest, b"ORIGINAL").await.unwrap();
+
+        // 模拟远端读取失败：已有目标必须原样保留，临时文件清理。
+        let mut src = FakeDownloadSource::new(vec![
+            Ok(b"PARTIAL".to_vec()),
+            Err("simulated read failure".into()),
+        ]);
+        let r = download_from_source("remote.bin", &mut src, &dest, &mut |_| {}, &|| false).await;
+        assert!(matches!(r, Err(DownloadError::Failed(_))), "{r:?}");
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"ORIGINAL");
+        assert_eq!(dir_entry_names(&dir).await, vec!["target.bin"]);
+
+        // 模拟取消：写入若干块后取消，已有目标不受影响，临时文件清理。
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let mut src =
+            FakeDownloadSource::new(vec![Ok(b"PARTIAL".to_vec()), Ok(b"NEVER-WRITTEN".to_vec())]);
+        let r = download_from_source(
+            "remote.bin",
+            &mut src,
+            &dest,
+            &mut |_| flag.store(true, std::sync::atomic::Ordering::SeqCst),
+            &|| flag.load(std::sync::atomic::Ordering::SeqCst),
+        )
+        .await;
+        assert!(matches!(r, Err(DownloadError::Aborted)), "{r:?}");
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"ORIGINAL");
+        assert_eq!(dir_entry_names(&dir).await, vec!["target.bin"]);
+
+        // 成功：原子替换已有目标，无残留临时文件。
+        let mut src = FakeDownloadSource::new(vec![Ok(b"NEW".to_vec()), Ok(b"CONTENT".to_vec())]);
+        let bytes = download_from_source("remote.bin", &mut src, &dest, &mut |_| {}, &|| false)
+            .await
+            .unwrap();
+        assert_eq!(bytes, 10);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"NEWCONTENT");
+        assert_eq!(dir_entry_names(&dir).await, vec!["target.bin"]);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn smb_download_replace_failure_keeps_existing_and_cleans_temp() {
+        let dir = unique_test_dir("replace-fail");
+        // 目标是目录，替换必然失败：目录必须保留，临时文件必须清理。
+        let dest = dir.join("target");
+        tokio::fs::create_dir(&dest).await.unwrap();
+        let mut src = FakeDownloadSource::new(vec![Ok(b"data".to_vec())]);
+        let r = download_from_source("remote.bin", &mut src, &dest, &mut |_| {}, &|| false).await;
+        assert!(matches!(r, Err(DownloadError::Failed(_))), "{r:?}");
+        assert!(dest.is_dir());
+        assert_eq!(dir_entry_names(&dir).await, vec!["target"]);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn download_part_path_is_short_and_sibling() {
+        let local = Path::new("/tmp/out/file.bin");
+        let temp = download_part_path(local);
+        assert_eq!(temp.parent(), local.parent());
+        let name = temp.file_name().unwrap().to_string_lossy();
+        assert!(
+            name.starts_with(".jsh-") && name.ends_with(".part"),
+            "{name}"
+        );
+        assert!(name.len() <= 32, "临时文件名必须短且有界: {name}");
+        assert_ne!(temp, download_part_path(local));
+        let long = Path::new("/tmp/out").join("a".repeat(250));
+        let long_temp = download_part_path(&long);
+        assert!(long_temp.file_name().unwrap().to_string_lossy().len() <= 32);
     }
 
     #[cfg(windows)]

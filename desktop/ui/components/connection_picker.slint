@@ -152,9 +152,12 @@ export component ConnectionPicker inherits Rectangle {
                     border-radius: 8px;
                     border-width: 1px;
                     border-color: picker-input.has-focus
-                        ? Theme.accent.with-alpha(0.6)
+                        ? Theme.accent.with-alpha(0.75)
                         : Theme.line.with-alpha(0.8);
                     background: Theme.input.with-alpha(0.85);
+                    drop-shadow-blur: picker-input.has-focus ? 10px : 0px;
+                    drop-shadow-color: picker-input.has-focus ? Theme.accent.with-alpha(0.18) : transparent;
+                    animate border-color, drop-shadow-color { duration: 130ms; easing: ease-out; }
 
                     HorizontalLayout {
                         x: 9px;
@@ -165,47 +168,58 @@ export component ConnectionPicker inherits Rectangle {
                         cross-axis-alignment: center;
 
                         Icon { name: "search"; size: 13px; stroke-w: 1.4px; tint: Theme.accent; }
-                        if root.query == "" : Text {
-                            text: "搜索名称 / 地址 / 用户 / 分组…";
-                            font-size: 12px * Theme.text-scale;
-                            color: Theme.txt3;
+                        Rectangle {
                             horizontal-stretch: 1;
-                            overflow: elide;
-                            vertical-alignment: center;
-                        }
-                        picker-input := TextInput {
-                            text <=> root.query;
-                            font-family: Theme.ui-font-family;
-                            font-size: 12.5px * Theme.text-scale;
-                            color: Theme.txt1;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                            single-line: true;
-                            selection-background-color: Theme.accent.with-alpha(0.32);
-                            edited => { root.query-edited(picker-input.text); }
-                            key-pressed(event) => {
-                                if (event.text == Key.Escape) {
-                                    root.close();
-                                    return accept;
-                                }
-                                if (event.text == Key.DownArrow) {
-                                    root.selection-moved(1);
-                                    return accept;
-                                }
-                                if (event.text == Key.UpArrow) {
-                                    root.selection-moved(-1);
-                                    return accept;
-                                }
-                                if (event.text == Key.Return) {
-                                    if (root.items.length > 0) {
-                                        root.connect(root.selected);
+                            height: parent.height;
+                            clip: true;
+                            if root.query == "" : Text {
+                                x: 0;
+                                y: 0;
+                                width: parent.width;
+                                height: parent.height;
+                                text: "搜索名称 / 地址 / 用户 / 分组…";
+                                font-size: 12px * Theme.text-scale;
+                                color: Theme.txt3;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            picker-input := TextInput {
+                                x: 0;
+                                y: 0;
+                                width: parent.width;
+                                height: parent.height;
+                                text <=> root.query;
+                                font-family: Theme.ui-font-family;
+                                font-size: 12.5px * Theme.text-scale;
+                                color: Theme.txt1;
+                                vertical-alignment: center;
+                                single-line: true;
+                                selection-background-color: Theme.accent.with-alpha(0.32);
+                                edited => { root.query-edited(picker-input.text); }
+                                key-pressed(event) => {
+                                    if (event.text == Key.Escape) {
+                                        root.close();
+                                        return accept;
                                     }
-                                    return accept;
+                                    if (event.text == Key.DownArrow) {
+                                        root.selection-moved(1);
+                                        return accept;
+                                    }
+                                    if (event.text == Key.UpArrow) {
+                                        root.selection-moved(-1);
+                                        return accept;
+                                    }
+                                    if (event.text == Key.Return) {
+                                        if (root.items.length > 0) {
+                                            root.connect(root.selected);
+                                        }
+                                        return accept;
+                                    }
+                                    if (event.text == Key.Tab) {
+                                        return accept;
+                                    }
+                                    return reject;
                                 }
-                                if (event.text == Key.Tab) {
-                                    return accept;
-                                }
-                                return reject;
                             }
                         }
                         if root.query != "" : Rectangle {
@@ -253,7 +267,8 @@ export component ConnectionPicker inherits Rectangle {
 
             // 连接列表
             if root.items.length > 0 : picker-scroll := ScrollView {
-                content-y: -root.scroll-y * 1px;
+                property <float> synced-scroll-y: root.scroll-y;
+                changed synced-scroll-y => { self.content-y = -root.scroll-y * 1px; }
                 width: parent.width;
                 height: parent.height - 58px - 48px - 46px;
                 vertical-scrollbar-policy: as-needed;
@@ -278,6 +293,7 @@ export component ConnectionPicker inherits Rectangle {
                         background: item.index == root.selected
                             ? Theme.accent-dim
                             : (row-ta.has-hover ? Theme.raised.with-alpha(0.75) : transparent);
+                        animate background, border-color { duration: 90ms; easing: ease-out; }
 
                         row-ta := TouchArea {
                             mouse-cursor: pointer;
@@ -337,7 +353,7 @@ export component ConnectionPicker inherits Rectangle {
                                     spacing: 6px;
                                     cross-axis-alignment: center;
                                     Text {
-                                        text: item.protocol + " · " + item.login + "@" + item.address;
+                                        text: item.protocol + " · " + (item.login != "" ? item.login + "@" + item.address : item.address);
                                         font-family: "Consolas";
                                         font-size: 10px * Theme.text-scale;
                                         color: Theme.txt3;

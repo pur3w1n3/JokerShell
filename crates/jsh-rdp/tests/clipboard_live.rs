@@ -6,13 +6,18 @@
 //! ClipboardText 事件（本地 → 远端 → 本地闭环）。全程只操作虚拟机，不碰本机鼠标。
 //!
 //! 环境变量：RDP_HOST / RDP_PORT / RDP_USER / RDP_PASS / RDP_DOMAIN
+//! 可选：RDP_TLS_MIN（Win7 需显式 1.0）、RDP_STRICT_TLS=1（严格校验证书；
+//! 默认真机测试显式启用接受自签名证书选项）、RDP_ALLOW_STANDARD_SECURITY=1。
+//! 测试通过 per-connection `RdpConnectOptions` 显式开启远端剪贴板文件接收
+//! （`clipboard.allow_remote_files = true`），不再依赖 `JSH_RDP_ALLOW_REMOTE_CLIPBOARD_FILES`。
 //! 运行：cargo test -p jsh-rdp --test clipboard_live -- --ignored --nocapture
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use jsh_core::InputEvent;
-use jsh_rdp::client::{run_client, RdpClientParams, RdpEvent, RdpInput, RdpSecret};
+use jsh_rdp::client::{run_client_with_options, RdpClientParams, RdpEvent, RdpInput, RdpSecret};
+use jsh_rdp::{RdpConnectOptions, RdpTlsCertPolicy, RdpTlsMinVersion};
 use jsh_smb::{SmbSecret, SmbSession, SmbTarget};
 use tokio::sync::mpsc;
 
@@ -33,6 +38,29 @@ fn env_required(key: &str) -> Option<String> {
 /// 可选环境变量：缺失或空白返回 None。
 fn env_optional(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn env_flag(key: &str) -> bool {
+    std::env::var(key)
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false)
+}
+
+/// 真机剪贴板测试选项：显式允许远端文件剪贴板（本测试核心目标），并默认
+/// 接受自签名测试机证书（`RDP_STRICT_TLS=1` 可恢复严格校验）。
+fn live_options() -> RdpConnectOptions {
+    let mut options = RdpConnectOptions::default();
+    if !env_flag("RDP_STRICT_TLS") {
+        options.tls_cert_policy = RdpTlsCertPolicy::AcceptInvalid;
+    }
+    if let Some(min) = env_optional("RDP_TLS_MIN").and_then(|v| RdpTlsMinVersion::parse(&v)) {
+        options.min_tls_version = min;
+    }
+    if env_flag("RDP_ALLOW_STANDARD_SECURITY") {
+        options.allow_standard_security_fallback = true;
+    }
+    options.clipboard.allow_remote_files = true;
+    options
 }
 
 #[derive(Default)]
@@ -332,7 +360,8 @@ async fn rdp_keyboard_and_clipboard_roundtrip() {
         event_tx,
     };
     println!("[clipboard] 连接 {host}:{port} user={user} ...");
-    let client = tokio::spawn(async move { run_client(params).await });
+    let client =
+        tokio::spawn(async move { run_client_with_options(params, live_options()).await });
 
     // 独立任务持续消费事件：避免事件通道满后客户端停止读输入（互相等待死锁）。
     let screen: Shared = Arc::new(Mutex::new(Screen::new()));
@@ -691,7 +720,8 @@ async fn rdp_remote_file_clipboard_to_local() {
         event_tx,
     };
     println!("[clipboard] 连接 {host}:{port} user={user} ...");
-    let client = tokio::spawn(async move { run_client(params).await });
+    let client =
+        tokio::spawn(async move { run_client_with_options(params, live_options()).await });
 
     let screen: Shared = Arc::new(Mutex::new(Screen::new()));
     let screen_task = screen.clone();

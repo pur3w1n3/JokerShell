@@ -32,18 +32,21 @@ component NavSub inherits Rectangle {
     height: 30px;
     border-radius: 8px;
     background: root.current == root.page ? Theme.accent-dim : (ta.has-hover ? Theme.raised.with-alpha(0.55) : transparent);
+    animate background { duration: 120ms; easing: ease-out; }
 
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.selected(root.page); }
     }
-    if root.current == root.page : Rectangle {
+    Rectangle {
         x: 0;
-        y: (parent.height - 14px) / 2;
-        width: 2px;
-        height: 14px;
-        border-radius: 1px;
+        y: (parent.height - self.height) / 2;
+        width: 2.5px;
+        height: root.current == root.page ? 15px : 0px;
+        border-radius: 2px;
         background: Theme.accent;
+        opacity: root.current == root.page ? 1.0 : 0.0;
+        animate height, opacity { duration: 150ms; easing: ease-out; }
     }
     Text {
         x: 14px;
@@ -51,7 +54,8 @@ component NavSub inherits Rectangle {
         text: root.label;
         font-size: 12px * Theme.text-scale;
         font-weight: root.current == root.page ? 600 : 400;
-        color: root.current == root.page ? Theme.accent : Theme.txt2;
+        color: root.current == root.page ? Theme.accent : (ta.has-hover ? Theme.txt1 : Theme.txt2);
+        animate color { duration: 110ms; easing: ease-out; }
     }
 }
 
@@ -65,18 +69,21 @@ component NavTop inherits Rectangle {
     height: 32px;
     border-radius: 8px;
     background: root.current == root.page ? Theme.accent-dim : (ta.has-hover ? Theme.raised.with-alpha(0.55) : transparent);
+    animate background { duration: 120ms; easing: ease-out; }
 
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.selected(root.page); }
     }
-    if root.current == root.page : Rectangle {
+    Rectangle {
         x: 0;
-        y: (parent.height - 14px) / 2;
-        width: 2px;
-        height: 14px;
-        border-radius: 1px;
+        y: (parent.height - self.height) / 2;
+        width: 2.5px;
+        height: root.current == root.page ? 15px : 0px;
+        border-radius: 2px;
         background: Theme.accent;
+        opacity: root.current == root.page ? 1.0 : 0.0;
+        animate height, opacity { duration: 150ms; easing: ease-out; }
     }
     HorizontalLayout {
         alignment: start;
@@ -85,13 +92,205 @@ component NavTop inherits Rectangle {
         height: parent.height;
         spacing: 8px;
         cross-axis-alignment: center;
-        Icon { name: root.icon; size: 13px; tint: root.current == root.page ? Theme.accent : Theme.txt3; }
+        Icon {
+            name: root.icon;
+            size: 13px;
+            tint: root.current == root.page ? Theme.accent : (ta.has-hover ? Theme.txt1 : Theme.txt3);
+            animate tint { duration: 110ms; easing: ease-out; }
+        }
         Text {
             text: root.label;
             font-size: 12px * Theme.text-scale;
             font-weight: root.current == root.page ? 600 : 400;
-            color: root.current == root.page ? Theme.accent : Theme.txt2;
+            color: root.current == root.page ? Theme.accent : (ta.has-hover ? Theme.txt1 : Theme.txt2);
+            animate color { duration: 110ms; easing: ease-out; }
         }
+    }
+}
+
+// ── window opacity slider + manual numeric input (40%–100%) ───────────────
+component OpacityControl inherits HorizontalLayout {
+    in property <int> value: 100;
+    callback changed-value(int);
+
+    property <int> min-val: 40;
+    property <int> max-val: 100;
+    property <int> clamped-val: Math.max(root.min-val, Math.min(root.max-val, root.value));
+    property <float> ratio: ((root.clamped-val - root.min-val) * 1.0) / ((root.max-val - root.min-val) * 1.0);
+    property <string> draft-text: "" + root.clamped-val;
+    property <int> synced-val: root.clamped-val;
+
+    changed synced-val => {
+        if (!num-input.has-focus) {
+            root.draft-text = "" + root.synced-val;
+        }
+    }
+
+    function commit-text() {
+        if (root.draft-text.is-float()) {
+            let parsed = Math.max(root.min-val, Math.min(root.max-val, Math.round(root.draft-text.to-float())));
+            root.draft-text = "" + parsed;
+            if (parsed != root.clamped-val) {
+                root.changed-value(parsed);
+            }
+        } else {
+            root.draft-text = "" + root.clamped-val;
+        }
+    }
+
+    spacing: 10px;
+    cross-axis-alignment: center;
+
+    // 滑动条（支持点击跳转、拖动实时预览与滚轮微调）
+    Rectangle {
+        width: 168px;
+        height: 28px;
+        background: transparent;
+
+        property <length> thumb-r: 7px;
+        property <length> usable-w: Math.max(1px, self.width - self.thumb-r * 2);
+        property <length> thumb-cx: self.thumb-r + self.usable-w * root.ratio;
+
+        // 轨道背景
+        Rectangle {
+            x: 0;
+            y: (parent.height - self.height) / 2;
+            width: parent.width;
+            height: 5px;
+            border-radius: 3px;
+            background: Theme.line.with-alpha(0.85);
+        }
+
+        // 已填充进度条
+        Rectangle {
+            x: 0;
+            y: (parent.height - self.height) / 2;
+            width: Math.max(5px, parent.thumb-cx);
+            height: 5px;
+            border-radius: 3px;
+            background: slider-ta.has-hover || slider-ta.dragging ? Theme.accent-bright : Theme.accent;
+            animate background { duration: 110ms; easing: ease-out; }
+        }
+
+        // 滑块圆点
+        Rectangle {
+            x: parent.thumb-cx - parent.thumb-r;
+            y: (parent.height - self.height) / 2;
+            width: parent.thumb-r * 2;
+            height: parent.thumb-r * 2;
+            border-radius: parent.thumb-r;
+            background: slider-ta.has-hover || slider-ta.dragging ? Theme.accent-bright : Theme.accent;
+            border-width: 2px;
+            border-color: Theme.panel;
+            drop-shadow-blur: slider-ta.has-hover || slider-ta.dragging ? 12px : 5px;
+            drop-shadow-color: Theme.accent-glow;
+            animate background, drop-shadow-blur { duration: 120ms; easing: ease-out; }
+        }
+
+        slider-ta := TouchArea {
+            width: parent.width;
+            height: parent.height;
+            mouse-cursor: pointer;
+            property <bool> dragging: false;
+
+            function apply-x(mx: length) {
+                let r = Math.max(0.0, Math.min(1.0, (mx - parent.thumb-r) / parent.usable-w));
+                let next = Math.round(root.min-val + r * (root.max-val - root.min-val));
+                if (next != root.clamped-val) {
+                    root.changed-value(next);
+                }
+            }
+
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                    self.dragging = true;
+                    self.apply-x(self.mouse-x);
+                }
+                if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                    self.dragging = false;
+                }
+            }
+            moved => {
+                if (self.dragging) {
+                    self.apply-x(self.mouse-x);
+                }
+            }
+            scroll-event(e) => {
+                if (e.delta-y != 0px) {
+                    let step = e.delta-y > 0px ? 1 : -1;
+                    let next = Math.max(root.min-val, Math.min(root.max-val, root.clamped-val + step));
+                    if (next != root.clamped-val) {
+                        root.changed-value(next);
+                    }
+                    return accept;
+                }
+                reject
+            }
+        }
+    }
+
+    // 手工数字输入框（40–100%）
+    Rectangle {
+        width: 68px;
+        height: 28px;
+        border-radius: 7px;
+        border-width: 1px;
+        border-color: num-input.has-focus ? Theme.accent.with-alpha(0.75) : Theme.line.with-alpha(0.8);
+        background: Theme.input.with-alpha(0.85);
+        drop-shadow-blur: num-input.has-focus ? 10px : 0px;
+        drop-shadow-color: num-input.has-focus ? Theme.accent.with-alpha(0.18) : transparent;
+        animate border-color, drop-shadow-color { duration: 130ms; easing: ease-out; }
+        clip: true;
+
+        num-input := TextInput {
+            x: 8px;
+            y: 0;
+            width: parent.width - 28px;
+            height: parent.height;
+            text <=> root.draft-text;
+            font-family: "Consolas";
+            font-size: 11.5px * Theme.text-scale;
+            color: Theme.txt1;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            single-line: true;
+            input-type: InputType.number;
+            selection-background-color: Theme.accent.with-alpha(0.3);
+            edited => {
+                if (self.text.is-float()) {
+                    let v = Math.round(self.text.to-float());
+                    if (v >= root.min-val && v <= root.max-val && v != root.clamped-val) {
+                        root.changed-value(v);
+                    }
+                }
+            }
+            accepted => { root.commit-text(); }
+            changed has-focus => {
+                if (!self.has-focus) {
+                    root.commit-text();
+                }
+            }
+        }
+        Text {
+            x: parent.width - 18px;
+            y: 0;
+            width: 12px;
+            height: parent.height;
+            text: "%";
+            font-family: "Consolas";
+            font-size: 11px * Theme.text-scale;
+            color: Theme.txt3;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+
+    // 快捷还原 100%
+    Chip {
+        label: "100%";
+        mono: true;
+        active: root.clamped-val == 100;
+        clicked => { root.changed-value(100); }
     }
 }
 
@@ -698,6 +897,7 @@ export component SettingsDialog inherits Rectangle {
         border-radius: 16px;
         border-width: 1px;
         border-color: Theme.linehi.with-alpha(0.6);
+        clip: true;
         // 液态玻璃设置面板：半透明面板 + 毛玻璃 + 顶部高光 + 深度投影
         background: Theme.panel.with-alpha(0.95);
         backdrop-blur: Theme.blur-panel;
@@ -752,7 +952,7 @@ export component SettingsDialog inherits Rectangle {
                     alignment: start;
                     spacing: 1px;
                     Text { text: "系统设置"; font-size: 13px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
-                    Text { text: "v0.0.6"; font-family: "Consolas"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                    Text { text: root.about-form.version != "" ? root.about-form.version : "v0.0.7"; font-family: "Consolas"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
                 }
             }
 
@@ -1111,7 +1311,7 @@ export component SettingsDialog inherits Rectangle {
                                 cross-axis-alignment: center;
                                 spacing: 8px;
                                 Icon { name: "moon"; size: 14px; tint: Theme.accent; }
-                                Text { text: "背景配色（16 种）"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
+                                Text { text: "背景配色（24 种）"; font-size: 12px * Theme.text-scale; font-weight: 600; color: Theme.txt1; }
                                 Rectangle { horizontal-stretch: 1; }
                                 Rectangle {
                                     height: 24px;
@@ -1393,20 +1593,18 @@ export component SettingsDialog inherits Rectangle {
                             HorizontalLayout {
                                 width: parent.width;
                                 cross-axis-alignment: center;
-                                spacing: 8px;
+                                spacing: 10px;
                                 VerticalLayout {
                                     alignment: start;
                                     horizontal-stretch: 1;
                                     spacing: 2px;
                                     Text { text: "窗口整体透明度"; font-size: 12px * Theme.text-scale; color: Theme.txt1; }
-                                    Text { text: "调节整个窗口的不透明度，文字、终端与面板一并生效"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                                    Text { text: "调节整个窗口的不透明度（40%–100%），支持拖动、滚轮微调或手工输入"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
                                 }
-                                Chip { label: "100%"; mono: true; active: root.draft.window-opacity == 100; clicked => { root.set-window-opacity(100); } }
-                                Chip { label: "95%"; mono: true; active: root.draft.window-opacity == 95; clicked => { root.set-window-opacity(95); } }
-                                Chip { label: "90%"; mono: true; active: root.draft.window-opacity == 90; clicked => { root.set-window-opacity(90); } }
-                                Chip { label: "85%"; mono: true; active: root.draft.window-opacity == 85; clicked => { root.set-window-opacity(85); } }
-                                Chip { label: "80%"; mono: true; active: root.draft.window-opacity == 80; clicked => { root.set-window-opacity(80); } }
-                                Chip { label: "70%"; mono: true; active: root.draft.window-opacity == 70; clicked => { root.set-window-opacity(70); } }
+                                OpacityControl {
+                                    value: root.draft.window-opacity;
+                                    changed-value(v) => { root.set-window-opacity(v); }
+                                }
                             }
 
                             Rectangle { height: 1px; background: Theme.line.with-alpha(0.45); }
@@ -1417,7 +1615,7 @@ export component SettingsDialog inherits Rectangle {
                                 width: parent.width;
                                 spacing: 4px;
                                 Text { text: "终端配色"; font-size: 12px * Theme.text-scale; color: Theme.txt1; }
-                                Text { text: "当前：" + root.draft.term-theme-name + " · 完整 28 套可在「终端设置」选择"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
+                                Text { text: "当前：" + root.draft.term-theme-name + " · 完整 36 套可在「终端设置」选择"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
                             }
                             HorizontalLayout {
                                 width: parent.width;
@@ -1832,7 +2030,7 @@ export component SettingsDialog inherits Rectangle {
                             spacing: 8px;
 
                             Text {
-                                text: "配色方案（共 28 套内置，支持跟随界面明暗联动）";
+                                text: "配色方案（共 36 套内置，支持跟随界面明暗联动）";
                                 font-size: 11px * Theme.text-scale;
                                 color: Theme.txt3;
                             }
@@ -2051,6 +2249,7 @@ export component SettingsDialog inherits Rectangle {
                         font-size: 11px * Theme.text-scale;
                         color: Theme.txt3;
                         horizontal-stretch: 1;
+                        overflow: elide;
                     }
 
                     Rectangle {

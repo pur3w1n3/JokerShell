@@ -2,6 +2,8 @@
 //! 跨包 IAC 分片缓冲、CRLF 映射、空闲保活。输出的数据交给 jsh-pty 的终端网格。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use jsh_core::{DomainError, Result};
@@ -49,6 +51,40 @@ enum OptState {
     WantNo,
 }
 
+/// 读侧协商器与独立写句柄共享的当前窗口尺寸/NAWS 协商状态。
+/// writer.resize 只更新尺寸，只有 NAWS 已协商为 Yes 时才写子协商；
+/// 服务器后来 DO NAWS 时读侧会回复这里的最新尺寸而不是初始尺寸。
+#[derive(Debug)]
+struct SharedWindow {
+    size: Mutex<(u16, u16)>,
+    naws_enabled: AtomicBool,
+}
+
+impl SharedWindow {
+    fn new(width: u16, height: u16) -> Arc<Self> {
+        Arc::new(Self {
+            size: Mutex::new((width, height)),
+            naws_enabled: AtomicBool::new(false),
+        })
+    }
+
+    fn get(&self) -> (u16, u16) {
+        *self.size.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set(&self, width: u16, height: u16) {
+        *self.size.lock().unwrap_or_else(|e| e.into_inner()) = (width, height);
+    }
+
+    fn naws_enabled(&self) -> bool {
+        self.naws_enabled.load(Ordering::Relaxed)
+    }
+
+    fn set_naws_enabled(&self, enabled: bool) {
+        self.naws_enabled.store(enabled, Ordering::Relaxed);
+    }
+}
+
 /// Telnet 选项协商状态机（纯逻辑，可单测）。
 /// 维护跨包分片缓冲：IAC 序列被拆在两次 read 中不会丢字节。
 #[derive(Debug, Default)]
@@ -60,6 +96,8 @@ pub struct TelnetNegotiator {
     /// 对端是否启用某选项（由对端的 WILL/WONT 驱动）。
     him: HashMap<u8, OptState>,
     window: (u16, u16),
+    /// 会话模式下与独立 TelnetWriter 共享窗口尺寸/NAWS 状态。
+    shared: Option<Arc<SharedWindow>>,
 }
 
 impl TelnetNegotiator {
@@ -67,8 +105,27 @@ impl TelnetNegotiator {
         Self::default()
     }
 
+    fn with_shared_window(shared: Arc<SharedWindow>) -> Self {
+        let window = shared.get();
+        Self {
+            window,
+            shared: Some(shared),
+            ..Self::default()
+        }
+    }
+
     pub fn set_window(&mut self, width: u16, height: u16) {
         self.window = (width, height);
+        if let Some(shared) = &self.shared {
+            shared.set(width, height);
+        }
+    }
+
+    fn current_window(&self) -> (u16, u16) {
+        match &self.shared {
+            Some(shared) => shared.get(),
+            None => self.window,
+        }
     }
 
     fn state_us(&self, opt: u8) -> OptState {
@@ -80,6 +137,11 @@ impl TelnetNegotiator {
             self.us.remove(&opt);
         } else {
             self.us.insert(opt, state);
+        }
+        if opt == OPT_NAWS {
+            if let Some(shared) = &self.shared {
+                shared.set_naws_enabled(state == OptState::Yes);
+            }
         }
     }
 
@@ -109,9 +171,10 @@ impl TelnetNegotiator {
     fn on_us_enabled(&self, opt: u8, out: &mut TelnetOutput) {
         match opt {
             OPT_TTYPE => out.replies.push(Self::ttype_is_pdu()),
-            OPT_NAWS => out
-                .replies
-                .push(Self::naws_pdu(self.window.0, self.window.1)),
+            OPT_NAWS => {
+                let (width, height) = self.current_window();
+                out.replies.push(Self::naws_pdu(width, height));
+            }
             _ => {}
         }
     }
@@ -340,6 +403,7 @@ impl TelnetNegotiator {
 #[derive(Clone)]
 pub struct TelnetWriter {
     writer: std::sync::Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
+    window: Arc<SharedWindow>,
 }
 
 impl TelnetWriter {
@@ -384,14 +448,25 @@ impl TelnetWriter {
             .map_err(|e| DomainError::network("telnet", format!("刷新写缓冲失败: {e}"), true))
     }
 
-    /// 发送 NAWS 窗口尺寸子协商。
+    /// 更新窗口尺寸；只有服务器已协商启用 NAWS（Yes）时才发送子协商，
+    /// 未协商时仅记录最新尺寸，待收到 DO NAWS 时由读侧发送当前尺寸。
     pub async fn resize(&self, width: u16, height: u16) -> Result<()> {
         use tokio::io::AsyncWriteExt;
-        let pdu = TelnetNegotiator::naws_pdu(width, height);
-        let mut w = self.writer.lock().await;
-        w.write_all(&pdu)
+        self.window.set(width, height);
+        if !self.window.naws_enabled() {
+            return Ok(());
+        }
+        let (w, h) = self.window.get();
+        let pdu = TelnetNegotiator::naws_pdu(w, h);
+        let mut guard = self.writer.lock().await;
+        guard
+            .write_all(&pdu)
             .await
-            .map_err(|e| DomainError::network("telnet", format!("发送 NAWS 失败: {e}"), true))
+            .map_err(|e| DomainError::network("telnet", format!("发送 NAWS 失败: {e}"), true))?;
+        guard
+            .flush()
+            .await
+            .map_err(|e| DomainError::network("telnet", format!("刷新 NAWS 失败: {e}"), true))
     }
 
     /// 主动半关闭写端，促使对端与本地读循环尽快退出。
@@ -406,7 +481,7 @@ pub struct TelnetSession {
     reader: tokio::net::tcp::OwnedReadHalf,
     writer: std::sync::Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
     negotiator: TelnetNegotiator,
-    window: (u16, u16),
+    window: Arc<SharedWindow>,
     last_activity: Instant,
 }
 
@@ -421,14 +496,14 @@ impl TelnetSession {
         let _ = stream.set_nodelay(true);
         let (reader, write_half) = stream.into_split();
         let writer = std::sync::Arc::new(tokio::sync::Mutex::new(write_half));
+        let shared = SharedWindow::new(window.0, window.1);
         let mut session = Self {
             reader,
             writer,
-            negotiator: TelnetNegotiator::new(),
-            window,
+            negotiator: TelnetNegotiator::with_shared_window(shared.clone()),
+            window: shared,
             last_activity: Instant::now(),
         };
-        session.negotiator.set_window(window.0, window.1);
         session.negotiator.mark_client_init();
         use tokio::io::AsyncWriteExt;
         let init = TelnetNegotiator::client_init(window);
@@ -446,6 +521,7 @@ impl TelnetSession {
     pub fn writer(&self) -> TelnetWriter {
         TelnetWriter {
             writer: self.writer.clone(),
+            window: self.window.clone(),
         }
     }
 
@@ -480,19 +556,17 @@ impl TelnetSession {
         self.writer().write(data).await
     }
 
-    /// 窗口尺寸变化：重新发送 NAWS。
+    /// 窗口尺寸变化：更新共享尺寸，仅在 NAWS 已启用时重新发送子协商。
     pub async fn resize(&mut self, width: u16, height: u16) -> Result<()> {
         use tokio::io::AsyncWriteExt;
-        self.window = (width, height);
         if let Some(pdu) = self.negotiator.resize(width, height) {
-            self.writer
-                .lock()
-                .await
-                .write_all(&pdu)
-                .await
-                .map_err(|e| {
-                    DomainError::network("telnet", format!("发送 NAWS 失败: {e}"), true)
-                })?;
+            let mut w = self.writer.lock().await;
+            w.write_all(&pdu).await.map_err(|e| {
+                DomainError::network("telnet", format!("发送 NAWS 失败: {e}"), true)
+            })?;
+            w.flush().await.map_err(|e| {
+                DomainError::network("telnet", format!("刷新 NAWS 失败: {e}"), true)
+            })?;
         }
         Ok(())
     }
@@ -515,7 +589,7 @@ impl TelnetSession {
     }
 
     pub fn window(&self) -> (u16, u16) {
-        self.window
+        self.window.get()
     }
 }
 
@@ -762,5 +836,76 @@ mod tests {
         // 通过 wire 序列验证：无法直接读 socket，这里验证解析器对 NUL 的透传。
         let out = TelnetNegotiator::new().parse(b"a\0b");
         assert_eq!(out.data, b"a\0b");
+    }
+
+    #[test]
+    fn shared_window_uses_latest_size_when_server_enables_naws() {
+        let shared = SharedWindow::new(100, 30);
+        let mut neg = TelnetNegotiator::with_shared_window(shared.clone());
+        neg.mark_client_init();
+        assert!(!shared.naws_enabled());
+
+        // writer.resize 在 DO NAWS 之前：只更新共享尺寸，不发送子协商。
+        shared.set(132, 43);
+        assert!(!shared.naws_enabled());
+        let out = neg.parse(&[IAC, DO, OPT_NAWS]);
+        assert_eq!(out.replies, vec![TelnetNegotiator::naws_pdu(132, 43)]);
+        assert!(shared.naws_enabled());
+
+        // 已启用后 resize 返回当前尺寸子协商。
+        let pdu = neg.resize(140, 50).unwrap();
+        assert_eq!(pdu, TelnetNegotiator::naws_pdu(140, 50));
+        assert_eq!(shared.get(), (140, 50));
+
+        // DONT 关闭后 resize 不再发子协商，且共享状态同步关闭。
+        let _ = neg.parse(&[IAC, DONT, OPT_NAWS]);
+        assert!(!shared.naws_enabled());
+        assert!(neg.resize(160, 60).is_none());
+        assert_eq!(shared.get(), (160, 60));
+    }
+
+    #[tokio::test]
+    async fn writer_resize_only_sends_naws_after_negotiation_with_current_size() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut init = vec![0u8; 15];
+            sock.read_exact(&mut init).await.unwrap();
+            assert_eq!(init.as_slice(), TelnetNegotiator::client_init((100, 30)));
+            // 服务器确认客户端 WILL NAWS。
+            sock.write_all(&[IAC, DO, OPT_NAWS]).await.unwrap();
+            // 若客户端在协商前误发 NAWS，这里读到的首包就不是预期尺寸子协商。
+            let mut first = vec![0u8; 9];
+            sock.read_exact(&mut first).await.unwrap();
+            assert_eq!(first, TelnetNegotiator::naws_pdu(120, 40));
+            // 协商后 resize 立即发送新的 NAWS 子协商。
+            let mut second = vec![0u8; 9];
+            sock.read_exact(&mut second).await.unwrap();
+            assert_eq!(second, TelnetNegotiator::naws_pdu(130, 50));
+        });
+
+        let mut session = TelnetSession::connect("127.0.0.1", port, (100, 30))
+            .await
+            .unwrap();
+        let writer = session.writer();
+        // 协商前 resize：只记录尺寸，不应往 socket 写 NAWS。
+        writer.resize(120, 40).await.unwrap();
+        // 读取 DO NAWS，触发协商响应（使用共享的最新尺寸 120x40）。
+        let data = tokio::time::timeout(Duration::from_secs(3), session.read_chunk())
+            .await
+            .expect("等待 DO NAWS 超时")
+            .unwrap();
+        assert!(data.is_empty());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        writer.resize(130, 50).await.unwrap();
+        assert_eq!(session.window(), (130, 50));
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("服务器校验 NAWS 超时")
+            .unwrap();
     }
 }

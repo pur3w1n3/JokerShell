@@ -20,6 +20,14 @@ use jsh_gfx::ffmpeg_abi::{
     PROBE_FLAG_HARDWARE, PROBE_FLAG_YUV420, STATUS_DECODE_ERROR, STATUS_OK, STATUS_UNSUPPORTED,
 };
 
+/// 本组件声明的最大输出尺寸（probe 同步上报）。
+const MAX_FRAME_WIDTH: usize = 4096;
+const MAX_FRAME_HEIGHT: usize = 2304;
+const MAX_FRAME_PIXELS: usize = MAX_FRAME_WIDTH * MAX_FRAME_HEIGHT;
+/// 行距硬上限（每像素最多 4 字节 + 对齐余量）。
+const MAX_STRIDE: usize = MAX_FRAME_WIDTH * 4;
+const MAX_PLANE_BYTES: usize = MAX_FRAME_PIXELS * 2;
+
 /// 单实例解码上下文。
 struct DecoderCtx {
     codec: *mut ff::AVCodecContext,
@@ -83,8 +91,8 @@ pub fn probe(out: &mut FfmpegProbeResult) -> i32 {
         }
     }
     out.flags = flags;
-    out.max_width = 4096;
-    out.max_height = 2304;
+    out.max_width = MAX_FRAME_WIDTH as u32;
+    out.max_height = MAX_FRAME_HEIGHT as u32;
     STATUS_OK
 }
 
@@ -223,6 +231,16 @@ unsafe fn copy_planes(
         if width == 0 || height == 0 {
             return Err(STATUS_DECODE_ERROR);
         }
+        // 码流 SPS 可声明任意尺寸：在分配任何平面缓冲前先按声明上限拒绝。
+        if width > MAX_FRAME_WIDTH || height > MAX_FRAME_HEIGHT {
+            return Err(STATUS_UNSUPPORTED);
+        }
+        if width
+            .checked_mul(height)
+            .map_or(true, |pixels| pixels > MAX_FRAME_PIXELS)
+        {
+            return Err(STATUS_UNSUPPORTED);
+        }
         let format = (*frame).format;
         if format == ff::AVPixelFormat::AV_PIX_FMT_YUV420P as i32 {
             let (y, y_stride) = copy_plane(frame, 0, height)?;
@@ -246,8 +264,17 @@ unsafe fn copy_planes(
             let uv_stride = usize::try_from(uv_linesize).map_err(|_| STATUS_DECODE_ERROR)?;
             let chroma_w = width.div_ceil(2);
             let chroma_h = height.div_ceil(2);
-            let mut u = vec![0u8; uv_stride * chroma_h];
-            let mut v = vec![0u8; uv_stride * chroma_h];
+            if uv_stride == 0 || uv_stride > MAX_STRIDE || uv_stride < chroma_w * 2 {
+                return Err(STATUS_DECODE_ERROR);
+            }
+            let uv_len = uv_stride
+                .checked_mul(chroma_h)
+                .ok_or(STATUS_DECODE_ERROR)?;
+            if uv_len > MAX_PLANE_BYTES {
+                return Err(STATUS_UNSUPPORTED);
+            }
+            let mut u = vec![0u8; uv_len];
+            let mut v = vec![0u8; uv_len];
             for row in 0..chroma_h {
                 for col in 0..chroma_w {
                     let src = uv_ptr.add(row * uv_stride + col * 2);
@@ -296,7 +323,13 @@ unsafe fn copy_plane(
             return Err(STATUS_DECODE_ERROR);
         }
         let stride = usize::try_from(linesize).map_err(|_| STATUS_DECODE_ERROR)?;
+        if stride == 0 || stride > MAX_STRIDE || rows > MAX_FRAME_HEIGHT {
+            return Err(STATUS_UNSUPPORTED);
+        }
         let len = stride.checked_mul(rows).ok_or(STATUS_DECODE_ERROR)?;
+        if len > MAX_PLANE_BYTES {
+            return Err(STATUS_UNSUPPORTED);
+        }
         let mut buf = vec![0u8; len];
         ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), len);
         Ok((buf, stride))

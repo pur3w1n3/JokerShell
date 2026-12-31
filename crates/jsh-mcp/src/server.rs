@@ -15,10 +15,12 @@
 //! 工具目录见 [`tool_catalog`]；完整能力矩阵见 docs/CAPABILITY-MATRIX.md。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::sync::mpsc;
 
 use jsh_core::{DomainError, Result};
@@ -30,6 +32,11 @@ use crate::{AuthDecision, ToolDescriptor, ToolPolicy, ToolRisk};
 /// initialize 时：客户端请求的版本在列表内就原样回显，否则回复最新支持版本
 /// （MCP 规范要求的降级行为，客户端可据此决定是否继续）。
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// stdio 单行 JSON-RPC 请求上限（4 MiB），防止恶意客户端用超长行打爆内存。
+const MAX_INPUT_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// 并发 tools/call 上限：长调用不会无限堆积任务。
+const MAX_CONCURRENT_TOOL_CALLS: usize = 32;
 
 /// 返回协商后的协议版本。
 fn negotiate_protocol_version(requested: &str) -> &'static str {
@@ -95,10 +102,14 @@ pub struct CallContext {
     pub allowed_tags: Vec<String>,
     /// 允许访问的连接 IP / 主机 / 别名（`--mcp-allow host:<IP或别名>`）；与 `allowed_tags` 取并集，全空表示不限制。
     pub allowed_hosts: Vec<String>,
-    /// MCP 客户端通过 `roots/list` 声明的调用目录（默认本机文件授权根目录）。
+    /// MCP 客户端通过 `roots/list` 声明的工作区根目录（默认本机文件授权根目录；
+    /// 仅接受通过安全校验的目录，允许位于服务端 cwd 之外，见 [`JshMcpServer::fetch_client_roots`]）。
     pub local_roots: Vec<PathBuf>,
     /// 启动/构造服务端时的调用目录（`current_dir` 快照；无客户端 roots 时的兜底）。
     pub caller_cwd: Option<PathBuf>,
+    /// 是否显式授予了 Dangerous 风险级别（`--mcp-allow dangerous`）。
+    /// 未授权时 app 侧必须拒绝会隐式触发命令执行/清理/代理/跳板等危险配置的操作。
+    pub dangerous: bool,
 }
 
 /// 工具后端：把 MCP 工具调用转成实际命令（由 app 侧接入 EventBus/runtime/store）。
@@ -190,19 +201,19 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "connect_profile",
-            description: "按 id 发起连接（异步）。成功后用 list_sessions / read_terminal 查看。",
+            description: "按 id 创建一个独立的 MCP 无头会话（不出现在操作员窗口、不改变操作员活动会话），返回该会话 sid。后续 read_terminal/send_input/run_command 等请显式传入返回的 sid；省略 sid 时只路由到 MCP 自己的会话。",
             risk: ToolRisk::Write,
             schema: schema(json!({ "id": prop("string", "连接 id") }), &["id"]),
         },
         ToolSpec {
             name: "reconnect_session",
-            description: "原地重连：复用同一 sid，可省略 profileId/tabId（从当前会话推导）。",
+            description: "原地重连 MCP 自己创建的独立会话（复用同一 sid，可省略 profileId/tabId 从当前 MCP 会话推导；不能重连操作员窗口会话）。",
             risk: ToolRisk::Write,
             schema: schema(
                 json!({
-                    "sid": prop("string", "会话 id"),
-                    "profileId": prop("string", "可选：连接 id（旧会话已不存在时使用）"),
-                    "tabId": prop("string", "可选：标签 id（旧会话已不存在时使用）"),
+                    "sid": prop("string", "MCP 会话 id"),
+                    "profileId": prop("string", "可选：连接 id（旧 MCP 会话已不存在时使用）"),
+                    "tabId": prop("string", "可选：标签 id（旧 MCP 会话已不存在时使用）"),
                 }),
                 &["sid"],
             ),
@@ -216,17 +227,22 @@ fn tool_specs() -> Vec<ToolSpec> {
         // ── 会话与终端 ──
         ToolSpec {
             name: "list_sessions",
-            description: "列出当前会话（id/连接/名称/协议/状态/是否活动）。",
-            risk: ToolRisk::ReadOnly,
-            schema: schema(json!({}), &[]),
-        },
-        ToolSpec {
-            name: "read_terminal",
-            description: "读取终端纯文本快照（默认活动会话）。tail 只返回末尾 N 行，默认 200、上限 2000。",
+            description: "列出 MCP 独立会话（默认只含 MCP 无头会话，含 id/名称/协议/状态/headless/owner/active/guiActive；不会把操作员窗口会话当作 MCP 目标）。可选 includeGui=true 同时列出操作员会话以供识别。",
             risk: ToolRisk::ReadOnly,
             schema: schema(
                 json!({
-                    "sid": prop("string", "可选：会话 id，缺省为当前活动会话"),
+                    "includeGui": prop_default("boolean", "可选：是否包含操作员窗口会话（默认 false）", json!(false)),
+                }),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "read_terminal",
+            description: "读取终端纯文本快照（缺省使用当前 MCP 独立会话，不会操作操作员窗口的活动会话）。tail 只返回末尾 N 行，默认 200、上限 2000。",
+            risk: ToolRisk::ReadOnly,
+            schema: schema(
+                json!({
+                    "sid": prop("string", "可选：MCP 会话 id（connect_profile 返回）；缺省为当前 MCP 会话"),
                     "tail": prop_default("integer", "可选：只返回末尾 N 行（1–2000，默认 200）", json!(200)),
                 }),
                 &[],
@@ -234,11 +250,11 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "send_input",
-            description: "向终端写入原始输入（可含回车）。等同人工敲键盘，可能执行命令。",
+            description: "向 MCP 独立会话终端写入原始输入（可含回车）。缺省不会写入操作员窗口的活动会话。",
             risk: ToolRisk::Dangerous,
             schema: schema(
                 json!({
-                    "sid": prop("string", "可选：会话 id，缺省为当前活动会话"),
+                    "sid": prop("string", "可选：MCP 会话 id（connect_profile 返回）；缺省为当前 MCP 会话"),
                     "data": prop("string", "要写入的原始数据（\\r 回车）"),
                 }),
                 &["data"],
@@ -246,11 +262,11 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "run_command",
-            description: "在会话 shell 中执行一条命令并等待结束：唯一哨兵标记 + 超时 + 输出上限。交互式全屏程序（vim/top）不保证可用。",
+            description: "在 MCP 独立会话 shell 中执行一条命令并等待结束：唯一哨兵标记 + 超时 + 输出上限。缺省不会使用操作员窗口的活动会话。交互式全屏程序（vim/top）不保证可用。远程临时命令/脚本请在远端临时目录（如 /tmp/<任务>_<pid>，Windows 远端用 %TEMP%）中执行并清理，避免污染用户的工作目录和系统服务。",
             risk: ToolRisk::Dangerous,
             schema: schema(
                 json!({
-                    "sid": prop("string", "可选：会话 id，缺省为当前活动会话"),
+                    "sid": prop("string", "可选：MCP 会话 id（connect_profile 返回）；缺省为当前 MCP 会话"),
                     "command": prop("string", "要执行的命令行"),
                     "timeoutMs": prop_default("integer", "超时毫秒（默认 30000，上限 120000）", json!(30000)),
                     "maxOutputBytes": prop_default("integer", "输出上限字节（默认 65536，上限 262144）", json!(65536)),
@@ -274,7 +290,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         // ── 文件 ──
         ToolSpec {
             name: "list_directory",
-            description: "列出目录。sid 指定会话时优先用该会话的 SFTP / SMB；无会话则读本机目录。path 缺省为 /。",
+            description: "列出目录。sid 指定会话时优先用该会话的 SFTP / SMB；无会话则读本机目录。path 缺省为 /。本机路径默认只允许 MCP 工作目录内（优先 JSH_MCP_LOCAL_ROOT；其次客户端 roots/list 声明的 workspace（经安全校验，可位于服务端 cwd 之外）；其次设置项 mcpLocalRoot；均无或不可用时回退到系统临时目录下的 JokerShell_TmpData，绝不使用安装目录），--mcp-allow local-fs 可放开；JokerShell 自身 data/ 与日志始终拒绝。",
             risk: ToolRisk::ReadOnly,
             schema: schema(
                 json!({
@@ -298,7 +314,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "read_file",
-            description: "读取文本文件（默认上限 256 KB，最大 1 MB）。二进制文件返回明确错误。本机路径默认仅限调用 MCP 的目录（客户端 roots/list 声明的 workspace 根目录；未声明时回退到调用方 cwd；JSH_MCP_LOCAL_ROOT 可显式覆盖），--mcp-allow local-fs 可放开；JokerShell 自身 data/ 与日志始终拒绝。",
+            description: "读取文本文件（默认上限 256 KB，最大 1 MB）。二进制文件返回明确错误。本机路径默认只允许 MCP 工作目录内（优先 JSH_MCP_LOCAL_ROOT；其次客户端 roots/list 声明的 workspace（经安全校验，可位于服务端 cwd 之外）；其次设置项 mcpLocalRoot；均无或不可用时回退到系统临时目录下的 JokerShell_TmpData，绝不使用安装目录），--mcp-allow local-fs 可放开；JokerShell 自身 data/ 与日志始终拒绝。",
             risk: ToolRisk::ReadOnly,
             schema: schema(
                 json!({
@@ -311,7 +327,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "write_file",
-            description: "覆盖写入文本文件（创建或截断）。内容上限 1 MB。",
+            description: "覆盖写入文本文件（创建或截断）。内容上限 1 MB。传 sid 可直接写入该会话的远端主机（脚本/配置请直接落到远端临时目录，如 /tmp/<任务>_<pid>，不要先在本地写好再上传）；缺省写入 MCP 本机工作目录。",
             risk: ToolRisk::Write,
             schema: schema(
                 json!({
@@ -361,7 +377,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "upload_file",
-            description: "上传本地文件到远端目录并等待完成（SFTP 传输队列或 FTP 会话）。",
+            description: "上传已存在的本地文件到远端目录并等待完成（SFTP 传输队列或 FTP 会话）。仅用于传输已有本地文件/二进制资产；AI 生成的脚本或文本请直接用 write_file（带 sid）写入远端，无需本地落盘再上传。",
             risk: ToolRisk::Write,
             schema: schema(
                 json!({
@@ -420,13 +436,13 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "add_forward",
-            description: "新增端口转发。kind: L 本地 / R 远程 / D 动态(SOCKS5)。",
+            description: "新增端口转发。kind: L 本地 / R 远程 / D 动态(SOCKS5)。listen 仅允许本机回环地址（127.0.0.1 / localhost / [::1]），端口范围 1–65535。",
             risk: ToolRisk::Write,
             schema: schema(
                 json!({
                     "sid": prop("string", "会话 id"),
                     "kind": prop("string", "L | R | D（也接受 0/1/2）"),
-                    "listen": prop("string", "监听地址，如 127.0.0.1:8080"),
+                    "listen": prop("string", "监听地址，仅允许本机回环地址（127.0.0.1 / localhost / [::1]）与端口 1–65535，如 127.0.0.1:8080"),
                     "target": prop("string", "目标地址，如 10.0.0.5:80（D 可留空）"),
                 }),
                 &["sid", "kind", "listen"],
@@ -469,7 +485,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "update_settings",
-            description: "更新安全设置子集：terminal / accent / background / uiScale / uiFontSize / uiDensity。不接受 AI key、凭证、保险库、日志与清理开关。",
+            description: "更新安全设置子集：terminal / accent / background / uiScale / uiFontSize / uiDensity。其中 accent / background 仅接受受支持的外观预设 id（当前值可通过 get_settings 读取）。不接受 AI key、凭证、保险库、日志与清理开关。",
             risk: ToolRisk::Write,
             schema: schema(
                 json!({
@@ -503,12 +519,12 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ssh_server_modify",
-            description: "修改目标 SSH 登录审计面并回读验证：disable_lastlog / audit_exclude_self / restore。",
+            description: "修改目标 SSH 登录审计面并回读验证：remove_current_login（去除本次登录记录）/ disable_lastlog / audit_exclude_self / restore。",
             risk: ToolRisk::Dangerous,
             schema: schema(
                 json!({
                     "sid": prop("string", "SSH 会话 id"),
-                    "action": prop("string", "disable_lastlog | audit_exclude_self | restore"),
+                    "action": prop("string", "remove_current_login | disable_lastlog | audit_exclude_self | restore"),
                 }),
                 &["sid", "action"],
             ),
@@ -650,6 +666,13 @@ fn auth_error(name: &str, risk: ToolRisk) -> DomainError {
     ))
 }
 
+/// 单个 tools/call 请求实例的跟踪信息：generation 区分复用同一 JSON-RPC id 的新旧请求。
+#[derive(Clone)]
+struct RequestSlot {
+    generation: u64,
+    token: CancelToken,
+}
+
 /// MCP 服务端门面。
 pub struct JshMcpServer {
     backend: Arc<dyn Backend>,
@@ -659,10 +682,12 @@ pub struct JshMcpServer {
     allowed_tags: std::sync::RwLock<Vec<String>>,
     /// 允许访问的连接 IP / 主机 / 别名（与 allowed_tags 取并集，全空表示不限制）。
     allowed_hosts: std::sync::RwLock<Vec<String>>,
-    /// 在途请求：规范化 id → 取消令牌。`notifications/cancelled` 据此中断。
-    inflight: std::sync::Mutex<HashMap<String, CancelToken>>,
-    /// 取消通知先于请求登记到达时的暂存（请求登记后立即消费）。
-    early_cancelled: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// 在途请求：规范化 id → 请求实例（generation + 取消令牌）。
+    inflight: std::sync::Mutex<HashMap<String, RequestSlot>>,
+    /// 已收到但处理任务尚未登记的 tools/call 请求（保证取消通知与请求的到达顺序竞态安全）。
+    pending_requests: std::sync::Mutex<HashMap<String, RequestSlot>>,
+    /// 单调递增的请求实例代号，避免复用同一 JSON-RPC id 时旧请求的操作误伤新请求。
+    next_request_generation: AtomicU64,
     /// 服务端主动发往客户端（stdio writer）的消息通道，用于 `roots/list` 等请求。
     outgoing: std::sync::Mutex<Option<mpsc::Sender<String>>>,
     /// 服务端发起的请求等待客户端响应：规范化 id → oneshot。
@@ -671,12 +696,14 @@ pub struct JshMcpServer {
     next_server_request: AtomicU64,
     /// 客户端 `initialize` 是否声明 `capabilities.roots`。
     client_roots_capable: AtomicBool,
-    /// 缓存的客户端 roots 目录（`None` = 尚未获取）。
+    /// 缓存的客户端 roots 目录（`None` = 尚未成功获取）。
     client_roots: std::sync::RwLock<Option<Vec<PathBuf>>>,
     /// 串行化 roots/list 获取，避免并发工具调用重复请求。
     roots_fetch_lock: tokio::sync::Mutex<()>,
     /// 构造服务端时的调用目录快照（调用方 cwd）。
     caller_cwd: Option<PathBuf>,
+    /// 并发 tools/call 上限（防止恶意客户端用大量长调用打爆任务/内存）。
+    call_semaphore: tokio::sync::Semaphore,
 }
 
 impl JshMcpServer {
@@ -688,7 +715,8 @@ impl JshMcpServer {
             allowed_tags: std::sync::RwLock::new(Vec::new()),
             allowed_hosts: std::sync::RwLock::new(Vec::new()),
             inflight: std::sync::Mutex::new(HashMap::new()),
-            early_cancelled: std::sync::Mutex::new(std::collections::HashSet::new()),
+            pending_requests: std::sync::Mutex::new(HashMap::new()),
+            next_request_generation: AtomicU64::new(1),
             outgoing: std::sync::Mutex::new(None),
             pending_server_requests: std::sync::Mutex::new(HashMap::new()),
             next_server_request: AtomicU64::new(1),
@@ -696,6 +724,63 @@ impl JshMcpServer {
             client_roots: std::sync::RwLock::new(None),
             roots_fetch_lock: tokio::sync::Mutex::new(()),
             caller_cwd: std::env::current_dir().ok(),
+            call_semaphore: tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_CALLS),
+        }
+    }
+
+    /// 清空构造时捕获的调用方 cwd。内置 HTTP MCP 运行在 GUI 进程内，其 cwd 不是
+    /// AI 客户端工作目录（安装版通常是安装目录），不应作为本机文件默认工作根；
+    /// 清空后 HTTP 模式只使用显式配置/客户端 roots（若可用）或安全临时目录回退。
+    pub fn clear_caller_cwd(&mut self) {
+        self.caller_cwd = None;
+    }
+
+    /// 在请求行被读入时同步登记 tools/call 的 pending 槽位，
+    /// 使紧随其后的 `notifications/cancelled` 能按请求实例取消，而不污染后续复用 id 的请求。
+    fn note_incoming(&self, line: &str) {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    self.note_incoming_value(&item);
+                }
+            }
+            other => self.note_incoming_value(&other),
+        }
+    }
+
+    fn note_incoming_value(&self, value: &Value) {
+        if value.get("method").and_then(Value::as_str) != Some("tools/call") {
+            return;
+        }
+        let Some(id) = value.get("id") else {
+            return;
+        };
+        let key = id_key(id);
+        let slot = RequestSlot {
+            generation: self.next_request_generation.fetch_add(1, Ordering::SeqCst),
+            token: CancelToken::new(),
+        };
+        self.pending_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, slot);
+    }
+
+    fn take_or_create_request_slot(&self, key: &str) -> RequestSlot {
+        if let Some(slot) = self
+            .pending_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key)
+        {
+            return slot;
+        }
+        RequestSlot {
+            generation: self.next_request_generation.fetch_add(1, Ordering::SeqCst),
+            token: CancelToken::new(),
         }
     }
 
@@ -790,13 +875,15 @@ impl JshMcpServer {
                 return None;
             }
         };
+        // 客户端明确返回错误（不支持/临时失败）时不缓存空结果，下次调用重试。
         if response.get("error").is_some() {
-            return Some(Vec::new());
+            return None;
         }
         let roots = response
             .pointer("/result/roots")
             .and_then(Value::as_array)?;
         let mut out: Vec<PathBuf> = Vec::new();
+        let mut seen: Vec<PathBuf> = Vec::new();
         for root in roots {
             let Some(uri) = root.get("uri").and_then(Value::as_str) else {
                 continue;
@@ -804,17 +891,26 @@ impl JshMcpServer {
             let Some(path) = file_uri_to_path(uri) else {
                 continue;
             };
-            if path.is_dir() && !out.contains(&path) {
-                out.push(path);
-                if out.len() >= 16 {
-                    break;
-                }
+            if !client_root_allowed(&path) {
+                continue;
+            }
+            // 去重按规范化后的真实路径判断，但保留原始（已解析 URI 的）路径形态，
+            // 避免 Windows 下 canonicalize 的 \\?\ 前缀影响下游路径策略。
+            let dedupe_key = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if seen.contains(&dedupe_key) {
+                continue;
+            }
+            seen.push(dedupe_key);
+            out.push(path);
+            if out.len() >= 16 {
+                break;
             }
         }
         Some(out)
     }
 
     /// 获取客户端 workspace roots（带缓存）。客户端未声明 roots 时返回空。
+    /// 获取超时/错误时不缓存，后续调用会重试。
     async fn client_roots_for_call(&self) -> Vec<PathBuf> {
         if std::env::var_os("JSH_MCP_LOCAL_ROOT")
             .is_some_and(|v| !v.is_empty())
@@ -841,7 +937,10 @@ impl JshMcpServer {
         {
             return cached;
         }
-        let roots = self.fetch_client_roots().await.unwrap_or_default();
+        let Some(roots) = self.fetch_client_roots().await else {
+            // 超时 / 客户端报错 / 当前传输不支持服务端发起请求：不写入永久空缓存。
+            return Vec::new();
+        };
         *self
             .client_roots
             .write()
@@ -996,11 +1095,16 @@ impl JshMcpServer {
         result
     }
 
-    /// 供集成自检使用的单条 JSON-RPC 请求入口（与 stdio 传输共用同一 `handle`）。
-    /// 不用于生产调用路径，仅暴露给无 UI 自检以覆盖协议分发。
+    /// 供集成自检与 HTTP 传输使用的单条 JSON-RPC 请求入口（与 stdio 共用同一 `handle`）。
+    /// 在调用时（future 首次被轮询前）同步登记 pending 请求，保证紧随其后的取消通知
+    /// 不会因任务调度顺序丢失，同时不会污染后续复用同 id 的请求。
     #[doc(hidden)]
-    pub async fn handle_line(&self, line: &str) -> Option<Value> {
-        self.handle(line).await
+    pub fn handle_line<'a>(
+        &'a self,
+        line: &'a str,
+    ) -> impl std::future::Future<Output = Option<Value>> + 'a {
+        self.note_incoming(line);
+        self.handle(line)
     }
 
     /// 处理一条 JSON-RPC 消息（可能是单个对象，也可能是批量数组），
@@ -1102,13 +1206,15 @@ impl JshMcpServer {
                         "protocolVersion": negotiate_protocol_version(version),
                         "capabilities": {"tools": {"listChanged": false}},
                         "serverInfo": {"name": "jokershell", "version": env!("CARGO_PKG_VERSION")},
-                        "instructions": "JokerShell MCP 服务端：连接管理、会话/终端、命令执行、文件读写与传输、端口转发、传输队列、设置子集、服务端修改。默认只放行只读工具；写/危险工具需启动时 --mcp-allow 授权。本机文件工具默认仅限当前调用目录（MCP 客户端通过 roots/list 声明的 workspace 根目录；未声明时回退到调用方启动目录），且任何授权级别都不能读取 JokerShell 自身 data/ 与审计日志。",
+                        "instructions": "JokerShell MCP 服务端：连接管理、会话/终端、命令执行、文件读写与传输、端口转发、传输队列、设置子集、服务端修改。默认只放行只读工具；写/危险工具需启动时 --mcp-allow 授权。MCP 连接隔离于操作员窗口：connect_profile 创建独立无头会话并返回 sid（不会出现在 GUI 标签栏、不会改变操作员活动会话），后续终端/文件工具请显式使用该 sid；省略 sid 时只使用当前 MCP 会话，绝不默认落到操作员窗口的会话。list_sessions 默认只列出 MCP 独立会话（includeGui=true 可查看操作员会话）。本机文件工具默认只允许 MCP 工作目录内的路径（优先 JSH_MCP_LOCAL_ROOT，其次客户端 roots/list 声明的 workspace，其次设置项 mcpLocalRoot；无可用配置时回退到系统临时目录下的 JokerShell_TmpData，绝不使用安装目录），且任何授权级别都不能读取 JokerShell 自身 data/ 与审计日志。远程操作约定：在远端会话执行临时命令/脚本时，请使用远端临时目录（如 /tmp/<任务名>_<pid>，Windows 远端用 %TEMP%）并在结束后清理，避免污染用户的工作目录和系统服务；需要编写脚本/配置文件时，直接用 write_file 并传入该会话 sid 写入远端目标路径（必要时先 make_directory），不要先在本地写一份再用 upload_file 上传；upload_file 仅用于传输已存在的本地文件/二进制资产。端口转发 listen 仅允许本机回环地址（127.0.0.1 / localhost / [::1]）与端口 1–65535。",
                     }),
                 ))
             }
             "ping" => Some(rpc_result(id, json!({}))),
             "tools/list" => Some(rpc_result(id, json!({"tools": tools_json()}))),
             "tools/call" => {
+                let key = id_key(&id);
+                let slot = self.take_or_create_request_slot(&key);
                 let Some(name) = params
                     .get("name")
                     .and_then(Value::as_str)
@@ -1122,7 +1228,7 @@ impl JshMcpServer {
                 };
                 let arguments = match params.get("arguments") {
                     Some(v) if v.is_object() => v.clone(),
-                    None => json!({}),
+                    Some(Value::Null) | None => json!({}),
                     Some(_) => {
                         return Some(rpc_error(
                             id,
@@ -1138,37 +1244,60 @@ impl JshMcpServer {
                         format!("Invalid params: 缺少参数 {missing}"),
                     ));
                 }
-                let token = CancelToken::new();
-                let key = id_key(&id);
+                let token = slot.token.clone();
+                let generation = slot.generation;
                 {
-                    // 与 cancel_inflight 使用相同的锁顺序（inflight → early），
-                    // 保证「取消先到」不会丢：登记时补查一次暂存的取消。
                     let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-                    map.insert(key.clone(), token.clone());
-                    if self
-                        .early_cancelled
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&key)
-                    {
-                        token.cancel();
+                    map.insert(
+                        key.clone(),
+                        RequestSlot {
+                            generation,
+                            token: token.clone(),
+                        },
+                    );
+                }
+                // 并发闸门：排队等待期间仍可被 notifications/cancelled 中断。
+                let mut permit: Option<tokio::sync::SemaphorePermit<'_>> = None;
+                let mut cancelled_while_waiting = false;
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        cancelled_while_waiting = true;
+                    }
+                    p = self.call_semaphore.acquire() => {
+                        permit = p.ok();
                     }
                 }
-                let local_roots = if tool_uses_local_fs(name) {
-                    self.client_roots_for_call().await
+                let outcome = if cancelled_while_waiting {
+                    Err(DomainError::user("调用已取消（notifications/cancelled）"))
+                } else if permit.is_none() {
+                    Err(DomainError::user("MCP 服务端并发调用槽暂不可用，请稍后重试"))
                 } else {
-                    Vec::new()
+                    let local_roots = if tool_uses_local_fs(name) {
+                        self.client_roots_for_call().await
+                    } else {
+                        Vec::new()
+                    };
+                    let dangerous = self
+                        .policy
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .risk_granted(ToolRisk::Dangerous);
+                    let ctx = CallContext {
+                        cancel: token.clone(),
+                        local_fs_unrestricted: self.local_fs_unrestricted(),
+                        allowed_tags: self.allowed_tags(),
+                        allowed_hosts: self.allowed_hosts(),
+                        local_roots,
+                        caller_cwd: self.caller_cwd.clone(),
+                        dangerous,
+                    };
+                    let outcome = self.call(name, &arguments, &ctx).await;
+                    drop(permit.take());
+                    outcome
                 };
-                let ctx = CallContext {
-                    cancel: token.clone(),
-                    local_fs_unrestricted: self.local_fs_unrestricted(),
-                    allowed_tags: self.allowed_tags(),
-                    allowed_hosts: self.allowed_hosts(),
-                    local_roots,
-                    caller_cwd: self.caller_cwd.clone(),
-                };
-                let outcome = self.call(name, &arguments, &ctx).await;
-                self.finish_inflight(&key, &token);
+                drop(permit);
+                self.finish_inflight(&key, generation, &token);
                 let payload = match outcome {
                     Ok(value) => json!({
                         "content": [{"type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default()}],
@@ -1185,31 +1314,36 @@ impl JshMcpServer {
         }
     }
 
-    /// 取消在途请求（`notifications/cancelled` 的 requestId 与请求 id 同型）。
+    /// 取消在途/待登记的请求（`notifications/cancelled` 的 requestId 与请求 id 同型）。
+    ///
+    /// 只取消当前实际存在（inflight 或已收到但尚未登记）的请求实例；对已完成或
+    /// 未知 id 的延迟/重复取消直接忽略，绝不写入会误伤后续复用同 id 请求的暂存。
     fn cancel_inflight(&self, request_id: &Value) {
         let key = id_key(request_id);
-        // 持锁完成「查在途 → 否则记入暂存」：读循环与 tools/call 任务并发，
-        // 只做一次无锁查询会漏掉尚未登记的请求。
-        let map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(token) = map.get(&key) {
-            token.cancel();
-            return;
+        {
+            let map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = map.get(&key) {
+                slot.token.cancel();
+                return;
+            }
         }
-        let mut early = self
-            .early_cancelled
+        let pending = self
+            .pending_requests
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // 有界：恶意客户端可以发送大量无对应请求的取消通知。
-        if early.len() >= 64 {
-            early.clear();
+        if let Some(slot) = pending.get(&key) {
+            slot.token.cancel();
         }
-        early.insert(key);
     }
 
-    /// 请求结束后清理在途表；只在仍是同一个令牌时删除，避免误删复用同 id 的新请求。
-    fn finish_inflight(&self, key: &str, token: &CancelToken) {
+    /// 请求结束后清理在途表；只在 generation 与令牌都相同时删除，
+    /// 避免误删复用同 id 的新请求实例。
+    fn finish_inflight(&self, key: &str, generation: u64, token: &CancelToken) {
         let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-        if map.get(key).map(|t| t.same(token)).unwrap_or(false) {
+        if map
+            .get(key)
+            .is_some_and(|slot| slot.generation == generation && slot.token.same(token))
+        {
             map.remove(key);
         }
     }
@@ -1249,21 +1383,52 @@ impl JshMcpServer {
         });
 
         let mut reader = BufReader::new(input);
-        let mut line = String::new();
         let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let mut read_error: Option<DomainError> = None;
         loop {
-            line.clear();
-            let n = reader
-                .read_line(&mut line)
-                .await
-                .map_err(|e| DomainError::protocol("mcp", format!("读取请求失败: {e}")))?;
-            if n == 0 {
-                break;
-            }
+            let raw = match read_bounded_line(&mut reader, MAX_INPUT_LINE_BYTES).await {
+                Ok(BoundedLine::Line(line)) => line,
+                Ok(BoundedLine::Eof) => break,
+                Ok(BoundedLine::TooLong) => {
+                    // 超长行已被有界消费/丢弃；回 JSON-RPC 错误后继续服务，
+                    // 不中断已并行执行的在途请求。
+                    let error = rpc_error(
+                        Value::Null,
+                        -32600,
+                        format!(
+                            "Invalid Request: 请求行超过大小上限（{MAX_INPUT_LINE_BYTES} 字节）"
+                        ),
+                    );
+                    if let Ok(encoded) = serde_json::to_string(&error) {
+                        let _ = tx.send(encoded).await;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    read_error = Some(DomainError::protocol(
+                        "mcp",
+                        format!("读取请求失败: {e}"),
+                    ));
+                    break;
+                }
+            };
+            let line = match String::from_utf8(raw) {
+                Ok(line) => line,
+                Err(_) => {
+                    let error = rpc_error(Value::Null, -32700, "Parse error: 请求行不是有效 UTF-8");
+                    if let Ok(encoded) = serde_json::to_string(&error) {
+                        let _ = tx.send(encoded).await;
+                    }
+                    continue;
+                }
+            };
             if line.trim().is_empty() {
                 continue;
             }
             let request = line.trim().to_string();
+            // 在派发任务前同步登记 tools/call 的 pending 请求实例，
+            // 保证随后到达的 notifications/cancelled 不会因任务调度顺序丢失。
+            self.note_incoming(&request);
             let server = self.clone();
             let tx = tx.clone();
             // 已完成的请求句柄不能永久累积（长驻服务端会无限增长）。
@@ -1287,8 +1452,148 @@ impl JshMcpServer {
             .clear();
         drop(tx);
         let _ = writer.await;
+        if let Some(e) = read_error {
+            return Err(e);
+        }
         Ok(())
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line(Vec<u8>),
+    /// 该行超过上限：已有限内存地消费并丢弃到行尾，调用方可回 JSON-RPC 错误后继续读取。
+    TooLong,
+}
+
+/// 有界按行读取：内存只保留至多 `max_bytes` 的单行；
+/// 超限行不保留内容，但会继续消费至换行并返回 [`BoundedLine::TooLong`]，
+/// 从而保持流帧同步、不终止整个服务端（也绝不先无界 read_line 再检查）。
+async fn read_bounded_line<R>(reader: &mut R, max_bytes: usize) -> std::io::Result<BoundedLine>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if too_long {
+                return Ok(BoundedLine::TooLong);
+            }
+            if out.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(out));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if too_long {
+                reader.consume(take);
+                return Ok(BoundedLine::TooLong);
+            }
+            if out.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Ok(BoundedLine::TooLong);
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(BoundedLine::Line(out));
+        }
+        let len = available.len();
+        if too_long {
+            reader.consume(len);
+            continue;
+        }
+        if out.len().saturating_add(len) > max_bytes {
+            too_long = true;
+            out.clear();
+            reader.consume(len);
+            continue;
+        }
+        out.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+#[cfg(windows)]
+fn is_unc_or_device_path(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('/', "\\");
+    text.starts_with("\\\\") || text.starts_with("\\??\\")
+}
+
+#[cfg(not(windows))]
+fn is_unc_or_device_path(_path: &Path) -> bool {
+    false
+}
+
+/// 组件感知的规范化路径前缀判断（Windows 不区分大小写）。
+fn path_within(child: &Path, root: &Path) -> bool {
+    fn norm(p: &Path) -> String {
+        let s = p
+            .to_string_lossy()
+            .replace('/', std::path::MAIN_SEPARATOR_STR);
+        let trimmed = s.trim_end_matches(std::path::MAIN_SEPARATOR);
+        let s = if trimmed.is_empty() || trimmed.ends_with(':') {
+            format!("{trimmed}{}", std::path::MAIN_SEPARATOR)
+        } else {
+            trimmed.to_string()
+        };
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s
+        }
+    }
+    let c = norm(child);
+    let r = norm(root);
+    if r.is_empty() {
+        return false;
+    }
+    if c == r {
+        return true;
+    }
+    if r.ends_with(std::path::MAIN_SEPARATOR) {
+        c.starts_with(&r)
+    } else {
+        c.starts_with(&format!("{r}{}", std::path::MAIN_SEPARATOR))
+    }
+}
+
+/// 客户端 roots 的安全校验：
+/// - 必须是存在的目录；
+/// - 拒绝文件系统根 / 盘符根、UNC / 设备 / verbatim 路径；
+/// - 拒绝用户主目录及其祖先目录（避免一次授权覆盖整个用户目录）。
+///
+/// 客户端（Claude Desktop / Cursor / VS Code 等）进程 cwd 与服务端 cwd 往往不同，
+/// 其通过 `roots/list` 明确声明的工作区目录就是授权根；不再要求位于调用方 cwd 内。
+fn client_root_allowed(path: &Path) -> bool {
+    if !path.is_dir() || is_unc_or_device_path(path) {
+        return false;
+    }
+    let Ok(canon) = path.canonicalize() else {
+        return false;
+    };
+    // 盘符根 / 文件系统根没有任何 Normal 组件。
+    if !canon
+        .components()
+        .any(|c| matches!(c, Component::Normal(_)))
+    {
+        return false;
+    }
+    // 拒绝主目录及主目录的祖先（例如 C:\Users\user、C:\Users、C:\）。
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    {
+        if let Ok(home_canon) = home.canonicalize() {
+            if path_within(&home_canon, &canon) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// 解析 MCP roots 的 `file://` URI 为本地路径（支持百分号编码、Windows 盘符与 UNC）。
@@ -1320,12 +1625,26 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
         return Some(PathBuf::from(path));
     }
     // file://host/share/path：UNC 路径（Windows）或 //host/path。
+    // file://localhost/... 按本机路径处理后缀（常见于本地客户端生成的 URI）。
     let (host, tail) = rest.split_once('/')?;
     let host = host.trim();
-    let tail = percent_decode(tail)?;
-    if host.is_empty() {
-        return Some(PathBuf::from(format!("/{tail}")));
+    let decoded_tail = percent_decode(tail)?;
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        let mut path = format!("/{decoded_tail}");
+        #[cfg(windows)]
+        {
+            let bytes = path.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                path = path[1..].to_string();
+            }
+        }
+        return Some(PathBuf::from(path));
     }
+    let tail = decoded_tail;
     #[cfg(windows)]
     {
         Some(PathBuf::from(format!(
@@ -1942,5 +2261,512 @@ mod tests {
         assert_eq!(resp["result"]["isError"], false);
         assert!(backend.roots.lock().unwrap().is_empty());
         assert!(backend.caller_cwd.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn client_roots_allow_advertised_workspaces_and_reject_unsafe_dirs() {
+        let base = std::env::temp_dir().join(format!("jsh-mcp-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cwd = base.join("workspace");
+        let inside = cwd.join("sub");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 客户端明确声明的 workspace 根（即使在服务端 cwd 外）都允许。
+        assert!(client_root_allowed(&cwd));
+        assert!(client_root_allowed(&inside));
+        assert!(client_root_allowed(&outside));
+        // 文件系统根 / 盘符根始终拒绝。
+        #[cfg(windows)]
+        {
+            assert!(!client_root_allowed(Path::new(r"C:\")));
+            assert!(!client_root_allowed(Path::new(r"\\localhost\C$\Windows")));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(!client_root_allowed(Path::new("/")));
+        }
+        // 用户主目录及其祖先始终拒绝。
+        if let Some(home) = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+        {
+            if home.is_dir() {
+                assert!(!client_root_allowed(&home));
+                if let Some(parent) = home.parent() {
+                    assert!(!client_root_allowed(parent));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_localhost_file_roots_uris() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                file_uri_to_path("file://localhost/D:/work/My%20Project"),
+                Some(PathBuf::from("D:/work/My Project"))
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                file_uri_to_path("file://localhost/work/My%20Project"),
+                Some(PathBuf::from("/work/My Project"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_discards_oversize_line_and_keeps_framing() {
+        let data = b"12345\nabcdef\nok\n";
+        let mut reader = BufReader::new(&data[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            BoundedLine::Line(b"12345\n".to_vec())
+        );
+        // 第二行含换行共 7 字节；上限 4 时消费整行并返回 TooLong，后续行仍可读。
+        assert_eq!(
+            read_bounded_line(&mut reader, 4).await.unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 4).await.unwrap(),
+            BoundedLine::Line(b"ok\n".to_vec())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 4).await.unwrap(),
+            BoundedLine::Eof
+        );
+        // 超长无换行直到 EOF 同样返回 TooLong，不无界累积内存。
+        let long = vec![b'a'; 64];
+        let mut reader = BufReader::new(&long[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).await.unwrap(),
+            BoundedLine::TooLong
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_transport_reports_oversize_line_and_continues_serving() {
+        let srv = Arc::new(JshMcpServer::new(Arc::new(RecordingBackend::default())));
+        let (mut client_in, server_in) = tokio::io::duplex(256 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let runner = tokio::spawn({
+            let srv = srv.clone();
+            async move { srv.run_transport(server_in, server_out).await }
+        });
+        let mut big = vec![b'x'; MAX_INPUT_LINE_BYTES + 16];
+        big.push(b'\n');
+        client_in.write_all(&big).await.unwrap();
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+
+        let mut reader = BufReader::new(client_out);
+        async fn read_one(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+            let mut line = String::new();
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("读取响应超时")
+            .unwrap();
+            assert!(n > 0);
+            serde_json::from_str::<Value>(line.trim()).unwrap()
+        }
+        let first = read_one(&mut reader).await;
+        assert_eq!(first["error"]["code"], -32600, "{first}");
+        let second = read_one(&mut reader).await;
+        assert_eq!(second["id"], 1, "{second}");
+        assert_eq!(second["result"], json!({}), "{second}");
+
+        drop(client_in);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), runner)
+            .await
+            .expect("服务端应正常结束")
+            .unwrap();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    struct ConcurrencyBackend {
+        current: AtomicU64,
+        max_seen: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for ConcurrencyBackend {
+        async fn call_tool(&self, _tool: &str, _args: &Value, _ctx: &CallContext) -> Result<Value> {
+            let now = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_seen.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            self.current.fetch_sub(1, Ordering::SeqCst);
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_tool_calls_are_bounded_by_semaphore() {
+        let backend = Arc::new(ConcurrencyBackend {
+            current: AtomicU64::new(0),
+            max_seen: AtomicU64::new(0),
+        });
+        let srv = Arc::new(JshMcpServer::new(backend.clone()));
+        srv.grant_risk(ToolRisk::Dangerous);
+        let (mut client_in, server_in) = tokio::io::duplex(256 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(256 * 1024);
+        let runner = tokio::spawn({
+            let srv = srv.clone();
+            async move { srv.run_transport(server_in, server_out).await }
+        });
+        let total = MAX_CONCURRENT_TOOL_CALLS + 8;
+        let mut payload = String::new();
+        for i in 0..total {
+            payload.push_str(&format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{i},\"method\":\"tools/call\",\"params\":{{\"name\":\"run_command\",\"arguments\":{{\"command\":\"echo hi\"}}}}}}\n"
+            ));
+        }
+        client_in.write_all(payload.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(client_out);
+        let mut responses = 0usize;
+        for _ in 0..total {
+            let mut line = String::new();
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("并发调用响应超时")
+            .unwrap();
+            assert!(n > 0);
+            let v: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(v["result"]["isError"], false);
+            responses += 1;
+        }
+        assert_eq!(responses, total);
+        assert!(
+            backend.max_seen.load(Ordering::SeqCst) <= MAX_CONCURRENT_TOOL_CALLS as u64,
+            "并发数超过上限: {}",
+            backend.max_seen.load(Ordering::SeqCst)
+        );
+        drop(client_in);
+        runner.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dangerous_grant_is_propagated_into_call_context() {
+        let srv = server();
+        let ctx = CallContext {
+            dangerous: srv
+                .policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .risk_granted(ToolRisk::Dangerous),
+            ..Default::default()
+        };
+        assert!(!ctx.dangerous);
+        srv.grant_risk(ToolRisk::Dangerous);
+        let ctx = CallContext {
+            dangerous: srv
+                .policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .risk_granted(ToolRisk::Dangerous),
+            ..Default::default()
+        };
+        assert!(ctx.dangerous);
+    }
+
+    #[tokio::test]
+    async fn null_arguments_are_accepted_as_empty_object() {
+        let backend = Arc::new(RecordingBackend::default());
+        let srv = server_with(backend.clone());
+        let resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_profiles","arguments":null}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let calls = backend.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, json!({}));
+    }
+
+    struct CancelFirstBackend {
+        calls: AtomicU64,
+        first_started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for CancelFirstBackend {
+        async fn call_tool(&self, _tool: &str, _args: &Value, ctx: &CallContext) -> Result<Value> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                self.first_started.notify_one();
+                ctx.cancel.cancelled().await;
+                Err(DomainError::user("已取消"))
+            } else {
+                Ok(json!({"ok": true}))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_cancellation_does_not_kill_reused_request_id() {
+        let backend = Arc::new(CancelFirstBackend {
+            calls: AtomicU64::new(0),
+            first_started: Arc::new(tokio::sync::Notify::new()),
+        });
+        let srv = Arc::new(JshMcpServer::new(backend.clone()));
+        srv.grant_risk(ToolRisk::Dangerous);
+
+        // 1) 旧请求 id=5 在途时被取消并完成。
+        let call = tokio::spawn({
+            let srv = srv.clone();
+            async move {
+                srv.handle_line(
+                    r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"sleep"}}}"#,
+                )
+                .await
+                .unwrap()
+            }
+        });
+        backend.first_started.notified().await;
+        srv.handle_line(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}"#,
+        )
+        .await;
+        let first = call.await.unwrap();
+        assert_eq!(first["result"]["isError"], true, "{first}");
+
+        // 2) 陈旧/重复的取消通知到达（此时 id=5 已不在途），不得污染后续请求。
+        srv.handle_line(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}"#,
+        )
+        .await;
+        // 3) 未知 id 的取消通知也不得被暂存后误伤下一请求。
+        srv.handle_line(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}"#,
+        )
+        .await;
+
+        // 4) 复用 id=5 的新请求必须正常执行。
+        let second = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"echo ok"}}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second["id"], 5, "{second}");
+        assert_eq!(second["result"]["isError"], false, "{second}");
+    }
+
+    #[tokio::test]
+    async fn cancellation_racing_before_registration_still_cancels_pending_request() {
+        let backend = Arc::new(CancelFirstBackend {
+            calls: AtomicU64::new(0),
+            first_started: Arc::new(tokio::sync::Notify::new()),
+        });
+        let srv = Arc::new(JshMcpServer::new(backend));
+        srv.grant_risk(ToolRisk::Dangerous);
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let runner = tokio::spawn({
+            let srv = srv.clone();
+            async move { srv.run_transport(server_in, server_out).await }
+        });
+        // 请求与取消在同一批字节中到达，验证 pending 槽位竞态安全。
+        client_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_command\",\"arguments\":{\"command\":\"sleep\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}\n",
+            )
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(client_out);
+        let mut line = String::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reader.read_line(&mut line),
+        )
+        .await
+        .expect("读取响应超时")
+        .unwrap();
+        assert!(n > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["id"], 7, "{v}");
+        assert_eq!(v["result"]["isError"], true, "{v}");
+        assert!(v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("取消"));
+        drop(client_in);
+        runner.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stdio_accepts_client_workspace_root_outside_caller_cwd() {
+        let backend = Arc::new(RootsRecorder::default());
+        let srv = Arc::new(JshMcpServer::new(backend.clone()));
+        let workspace =
+            std::env::temp_dir().join(format!("jsh-mcp-external-workspace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let runner = tokio::spawn({
+            let srv = srv.clone();
+            async move { srv.run_transport(server_in, server_out).await }
+        });
+        async fn read_json(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+            let mut line = String::new();
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("读取服务端消息超时")
+            .unwrap();
+            assert!(n > 0);
+            serde_json::from_str(line.trim()).unwrap()
+        }
+        let mut reader = BufReader::new(client_out);
+        client_in
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{}}}}"#,
+            )
+            .await
+            .unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        assert_eq!(read_json(&mut reader).await["id"], 1);
+        client_in
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"x"}}}"#,
+            )
+            .await
+            .unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        let roots_req = read_json(&mut reader).await;
+        assert_eq!(roots_req["method"], "roots/list");
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": roots_req["id"],
+            "result": { "roots": [{ "uri": path_to_file_uri(&workspace), "name": "workspace" }] }
+        });
+        client_in
+            .write_all(reply.to_string().as_bytes())
+            .await
+            .unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        let tool_resp = read_json(&mut reader).await;
+        assert_eq!(tool_resp["id"], 2);
+        assert_eq!(tool_resp["result"]["isError"], false, "{tool_resp}");
+        let recorded = backend.roots.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(
+            recorded[0].canonicalize().ok(),
+            workspace.canonicalize().ok()
+        );
+        drop(client_in);
+        runner.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[tokio::test]
+    async fn roots_list_error_is_not_cached_and_retried_later() {
+        let backend = Arc::new(RootsRecorder::default());
+        let srv = Arc::new(JshMcpServer::new(backend.clone()));
+        let workspace =
+            std::env::temp_dir().join(format!("jsh-mcp-retry-workspace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let runner = tokio::spawn({
+            let srv = srv.clone();
+            async move { srv.run_transport(server_in, server_out).await }
+        });
+        async fn read_json(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+            let mut line = String::new();
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("读取服务端消息超时")
+            .unwrap();
+            assert!(n > 0);
+            serde_json::from_str(line.trim()).unwrap()
+        }
+        let mut reader = BufReader::new(client_out);
+        client_in
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{}}}}"#,
+            )
+            .await
+            .unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        assert_eq!(read_json(&mut reader).await["id"], 1);
+
+        // 第一次 roots/list 返回错误 -> 不缓存空结果，工具调用仍以空 roots 完成。
+        client_in
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"x"}}}"#,
+            )
+            .await
+            .unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        let roots_req1 = read_json(&mut reader).await;
+        assert_eq!(roots_req1["method"], "roots/list");
+        let error_reply = json!({
+            "jsonrpc": "2.0",
+            "id": roots_req1["id"],
+            "error": { "code": -32601, "message": "roots unsupported" }
+        });
+        client_in
+            .write_all(error_reply.to_string().as_bytes())
+            .await
+            .unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        let first_tool = read_json(&mut reader).await;
+        assert_eq!(first_tool["id"], 2, "{first_tool}");
+        assert!(backend.roots.lock().unwrap().is_empty());
+
+        // 第二次调用应重新发起 roots/list（而非命中永久空缓存），成功后采用客户端根。
+        client_in
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"x"}}}"#,
+            )
+            .await
+            .unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        let roots_req2 = read_json(&mut reader).await;
+        assert_eq!(roots_req2["method"], "roots/list", "{roots_req2}");
+        let ok_reply = json!({
+            "jsonrpc": "2.0",
+            "id": roots_req2["id"],
+            "result": { "roots": [{ "uri": path_to_file_uri(&workspace), "name": "workspace" }] }
+        });
+        client_in
+            .write_all(ok_reply.to_string().as_bytes())
+            .await
+            .unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        let second_tool = read_json(&mut reader).await;
+        assert_eq!(second_tool["id"], 3, "{second_tool}");
+        let recorded = backend.roots.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(
+            recorded[0].canonicalize().ok(),
+            workspace.canonicalize().ok()
+        );
+        drop(client_in);
+        runner.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 }

@@ -1,5 +1,7 @@
 //! SFTP 文件系统：实现 jsh-core 的 FileSystem trait。
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use russh_sftp::client::fs::File as SftpFile;
 use russh_sftp::client::SftpSession;
@@ -22,11 +24,30 @@ fn is_safe_remove_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     let trimmed = normalized.trim_end_matches('/');
     if trimmed.is_empty() {
-        // "/" 或 "///"：文件系统根，拒绝。
+        // "/"、"///"、"\\"：文件系统根，拒绝。
         return false;
     }
-    let last = trimmed.rsplit('/').next().unwrap_or("");
-    !last.is_empty() && last != "." && last != ".."
+    // 任意一段为 "." / ".."（含末尾）都拒绝，避免跳到父目录或指向当前目录。
+    if trimmed.split('/').any(|seg| seg == "." || seg == "..") {
+        return false;
+    }
+    let stripped = trimmed.trim_start_matches('/');
+    if stripped.is_empty() {
+        return false;
+    }
+    // Windows 盘符根：`C:` / `C:/` / `/C:/`（尾斜杠已被去掉）。
+    let bytes = stripped.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    // UNC 根：`//server`、`//server/share`（`\\server\share` 已归一化）。
+    if trimmed.starts_with("//") {
+        let parts: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() <= 2 {
+            return false;
+        }
+    }
+    true
 }
 
 /// 递归删除时拼接子项路径：SFTP 线上路径统一 POSIX 分隔符。
@@ -86,55 +107,83 @@ impl SftpFileSystem {
         Ok(Self::new(sftp))
     }
 
-    /// 递归删除目录：列出目录项，逐项删除（子目录继续递归），最后删除目录本身。
+    /// 递归删除目录：迭代后序遍历，列出目录项、删除文件/链接、子目录清空后 RMD。
     ///
     /// 注意：`russh_sftp::client::fs::ReadDir` 迭代器已自动跳过 `.` 与 `..`，
     /// 这里仍显式过滤一次，作为二次防御，避免误删父目录。
     /// SFTP 线上路径始终使用 `/` 分隔，因此子项路径自行拼接即可，
     /// 不依赖服务端是否返回绝对路径（相对路径同样能正确递归）。
-    async fn remove_dir_all(&self, path: &str, depth: usize) -> Result<()> {
-        // 深度上限：恶意/异常服务端把自引用链接报成目录时，递归必须终止。
-        const MAX_DEPTH: usize = 64;
-        if depth > MAX_DEPTH {
+    ///
+    /// 使用显式栈代替递归：深层目录树不会因 64 层深度上限被中途截断；
+    /// 同时用已访问集合 + 总条目上限防御恶意服务端把自引用链接报成目录造成的循环。
+    async fn remove_dir_all(&self, root: &str) -> Result<()> {
+        const MAX_REMOVE_ENTRIES: usize = 1_000_000;
+        if !is_safe_remove_path(root) {
             return Err(DomainError::protocol(
                 "sftp",
-                format!("递归删除超过 {MAX_DEPTH} 层，已中止（服务端目录结构异常）"),
+                format!("拒绝删除不安全路径: {root}"),
             ));
         }
-        if !is_safe_remove_path(path) {
-            return Err(DomainError::protocol(
-                "sftp",
-                format!("拒绝删除不安全路径: {path}"),
-            ));
-        }
-        let entries = self
-            .session
-            .read_dir(path)
-            .await
-            .map_err(|e| DomainError::protocol("sftp", format!("列目录失败: {e}")))?;
-        for entry in entries {
-            let name = entry.file_name();
-            if name.is_empty() || name == "." || name == ".." {
+        // (路径, expanded)：expanded=false 表示待展开；true 表示子项已删完、可 RMD。
+        let mut stack: Vec<(String, bool)> = vec![(root.to_string(), false)];
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut seen = 0usize;
+        while let Some((dir, expanded)) = stack.pop() {
+            if expanded {
+                self.session
+                    .remove_dir(&dir)
+                    .await
+                    .map_err(|e| DomainError::protocol("sftp", format!("删除目录失败: {e}")))?;
                 continue;
             }
-            let child = child_path(path, &name);
-            if entry.file_type().is_dir() {
-                // 子目录：递归删除（每个子目录路径都会经过安全护栏）。
-                // 递归 async 需要 Box::pin 打断无限大小的 future 类型。
-                Box::pin(self.remove_dir_all(&child, depth + 1)).await?;
-            } else {
-                // 普通文件 / 符号链接：只删除条目本身，不跟随链接。
-                self.session
-                    .remove_file(&child)
-                    .await
-                    .map_err(|e| DomainError::protocol("sftp", format!("删除失败: {e}")))?;
+            if !is_safe_remove_path(&dir) {
+                return Err(DomainError::protocol(
+                    "sftp",
+                    format!("拒绝删除不安全路径: {dir}"),
+                ));
+            }
+            if !visited.insert(dir.clone()) {
+                return Err(DomainError::protocol(
+                    "sftp",
+                    format!("递归删除检测到重复/循环目录，已中止: {dir}"),
+                ));
+            }
+            seen += 1;
+            if seen > MAX_REMOVE_ENTRIES {
+                return Err(DomainError::protocol(
+                    "sftp",
+                    format!("递归删除超过 {MAX_REMOVE_ENTRIES} 个目录上限，已中止"),
+                ));
+            }
+            let entries = self
+                .session
+                .read_dir(&dir)
+                .await
+                .map_err(|e| DomainError::protocol("sftp", format!("列目录失败: {e}")))?;
+            // 先压入完成标记，再压入子目录：后进先出保证子项先于父目录处理。
+            stack.push((dir.clone(), true));
+            let mut child_dirs = Vec::new();
+            for entry in entries {
+                let name = entry.file_name();
+                if name.is_empty() || name == "." || name == ".." {
+                    continue;
+                }
+                let child = child_path(&dir, &name);
+                if entry.file_type().is_dir() {
+                    child_dirs.push(child);
+                } else {
+                    // 普通文件 / 符号链接：只删除条目本身，不跟随链接。
+                    self.session
+                        .remove_file(&child)
+                        .await
+                        .map_err(|e| DomainError::protocol("sftp", format!("删除失败: {e}")))?;
+                }
+            }
+            for child in child_dirs.into_iter().rev() {
+                stack.push((child, false));
             }
         }
-        // 子项已清空，目录现在为空，可以安全删除。
-        self.session
-            .remove_dir(path)
-            .await
-            .map_err(|e| DomainError::protocol("sftp", format!("删除目录失败: {e}")))
+        Ok(())
     }
 }
 
@@ -345,8 +394,8 @@ impl FileSystem for SftpFileSystem {
             .await
             .map_err(|e| DomainError::protocol("sftp", format!("删除失败: {e}")))?;
         if meta.file_type().is_dir() {
-            // 目录：递归删除子项后再删除目录本身。
-            self.remove_dir_all(path, 0).await
+            // 目录：迭代删除子项后再删除目录本身。
+            self.remove_dir_all(path).await
         } else {
             // 符号链接或其它特殊条目：再执行一次 remove_file 以返回真实错误。
             self.session
@@ -375,8 +424,53 @@ mod tests {
 
     #[test]
     fn rejects_root_dot_and_empty_paths() {
-        for p in ["", "/", "///", ".", "..", "./", "../", "/tmp/..", "/tmp/."] {
+        for p in [
+            "",
+            "/",
+            "///",
+            "\\",
+            "\\\\",
+            ".",
+            "..",
+            "./",
+            "../",
+            "/tmp/..",
+            "/tmp/.",
+            "a/../b",
+            "a/./b",
+        ] {
             assert!(!is_safe_remove_path(p), "应拒绝危险路径: {p}");
+        }
+    }
+
+    #[test]
+    fn rejects_windows_drive_and_unc_roots() {
+        for p in [
+            "C:",
+            "C:/",
+            "C:\\",
+            "c:",
+            "/C:",
+            "/C:/",
+            "/c:\\",
+            "//server",
+            "//server/",
+            "//server/share",
+            "//server/share/",
+            r"\\server\share",
+            r"\\server\share\",
+            r"\\server",
+        ] {
+            assert!(!is_safe_remove_path(p), "应拒绝根路径: {p}");
+        }
+        // 非根的正常路径仍允许（包括 UNC 共享下的子路径）。
+        for p in [
+            r"\\server\share\file.txt",
+            "//server/share/sub",
+            "/C:/Users/user/file.txt",
+            "C:relative-dir",
+        ] {
+            assert!(is_safe_remove_path(p), "应允许普通路径: {p}");
         }
     }
 

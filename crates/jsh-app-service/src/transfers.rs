@@ -208,13 +208,15 @@ impl TreeTransferReportDto {
 }
 
 /// 本地文件名安全校验（远端条目名 → 本地子路径前）：
-/// 拒绝空名、`.`/`..`、路径分隔符、控制字符；Windows 额外拒绝非法字符、
-/// 尾随点/空格与保留设备名，防止恶意远端条目借路径拼接逃出下载根目录。
-pub(crate) fn safe_local_entry_name(name: &str) -> Result<&str, String> {
+/// 拒绝空名、`.`/`..`、路径分隔符、控制字符；
+/// Unix 仅 `/` 是路径分隔符（`\`、`:` 等是合法字符）；
+/// Windows 额外拒绝 `/`、`\`、非法字符、尾随点/空格与保留设备名，
+/// 防止恶意远端条目借路径拼接逃出下载根目录。
+pub fn safe_local_entry_name(name: &str) -> Result<&str, String> {
     if name.is_empty() || name == "." || name == ".." {
         return Err(format!("条目名为空或非法: {name:?}"));
     }
-    if name.contains('/') || name.contains('\\') {
+    if name.contains('/') {
         return Err(format!("条目名含路径分隔符: {name:?}"));
     }
     if name.chars().any(char::is_control) {
@@ -222,6 +224,9 @@ pub(crate) fn safe_local_entry_name(name: &str) -> Result<&str, String> {
     }
     #[cfg(windows)]
     {
+        if name.contains('\\') {
+            return Err(format!("条目名含路径分隔符: {name:?}"));
+        }
         if name
             .chars()
             .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
@@ -1114,15 +1119,22 @@ mod tests {
 
     #[test]
     fn safe_local_entry_name_rejects_traversal_and_separators() {
-        for bad in ["", ".", "..", "a/b", "a\\b", "a\nb", "a\0b"] {
+        for bad in ["", ".", "..", "a/b", "a\nb", "a\0b"] {
             assert!(safe_local_entry_name(bad).is_err(), "{bad:?}");
         }
         assert!(safe_local_entry_name("ok.txt").is_ok());
         #[cfg(windows)]
         {
-            for bad in ["CON", "a:b", "trail."] {
+            for bad in ["a\\b", "CON", "a:b", "trail."] {
                 assert!(safe_local_entry_name(bad).is_err(), "{bad:?}");
             }
+        }
+        #[cfg(not(windows))]
+        {
+            // Unix 文件名允许反斜杠与冒号（仅 `/` 与 NUL 是分隔符/非法字符）。
+            assert_eq!(safe_local_entry_name("a\\b").unwrap(), "a\\b");
+            assert_eq!(safe_local_entry_name("a:b").unwrap(), "a:b");
+            assert_eq!(safe_local_entry_name("CON").unwrap(), "CON");
         }
     }
 

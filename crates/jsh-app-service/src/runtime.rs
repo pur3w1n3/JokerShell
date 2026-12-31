@@ -279,10 +279,21 @@ impl McpRegistry {
     /// 查询某服务器上的工具授权决策（UI 据此决定是否需要弹原生确认框）。
     /// 授权按 (server, tool) 隔离，防止同名工具跨服务器越权。
     pub fn decision(&self, server: &str, tool: &str) -> AuthDecision {
+        self.decision_for_risk(server, tool, jsh_mcp::infer_tool_risk(tool))
+    }
+
+    /// 使用调用方已确定的风险级别（如工具目录条目携带的 risk）做授权决策，
+    /// 避免在授权路径上重复推断导致前后不一致。
+    pub fn decision_for_risk(
+        &self,
+        server: &str,
+        tool: &str,
+        risk: jsh_mcp::ToolRisk,
+    ) -> AuthDecision {
         let descriptor = ToolDescriptor {
             name: tool.to_string(),
             description: String::new(),
-            risk: jsh_mcp::infer_tool_risk(tool),
+            risk,
         };
         self.policy.lock().unwrap().decide_for(server, &descriptor)
     }
@@ -338,6 +349,34 @@ impl McpRegistry {
             .await
     }
 
+    /// 用户手动调用工具（设置页/MCP 面板）：审计来源记为 `mcp-manual`，
+    /// 与 AI 自动调用的 `ai-auto` 区分。
+    pub async fn call_tool_manual(
+        &self,
+        id: &str,
+        tool: &str,
+        args: serde_json::Value,
+        user_confirmed: bool,
+    ) -> jsh_core::Result<McpToolCallOutcome> {
+        self.call_tool_with(id, tool, args, user_confirmed, "mcp-manual")
+            .await
+    }
+
+    /// 记录未执行的手动 MCP 调用（scope 拒绝 / 等待确认），审计来源统一为 `mcp-manual`。
+    pub fn record_manual_denial(
+        &self,
+        server: &str,
+        tool: &str,
+        decision: AuthDecision,
+        reason: &str,
+    ) {
+        let summary = format!("mcp-manual on {server}: {reason}");
+        self.audit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(tool, decision, &summary);
+    }
+
     async fn call_tool_with(
         &self,
         id: &str,
@@ -366,7 +405,11 @@ impl McpRegistry {
             AuthDecision::RequiresConfirmation if user_confirmed => AuthDecision::Allowed,
             other => {
                 let msg = format!("工具 {id}/{tool}（{risk:?}）需要用户确认后才能调用");
-                self.audit.lock().unwrap().record(tool, other, &msg);
+                self.audit.lock().unwrap().record(
+                    tool,
+                    other,
+                    &format!("{source} on {id}: {msg}"),
+                );
                 return Err(jsh_core::DomainError::user(msg));
             }
         };
@@ -779,8 +822,14 @@ struct SessionRuntime {
     telnet: Option<Arc<Mutex<TelnetSession>>>,
     /// VNC 无锁输入写句柄（读写分离，不与帧解码抢锁）。
     vnc: Option<VncWriter>,
+    /// VNC 取消句柄（关闭会话时中断 read_update 并释放 socket）。
+    vnc_cancel: Option<jsh_vnc::VncCancelHandle>,
     /// RDP 输入通道。
     rdp_input_tx: Option<mpsc::Sender<jsh_rdp::client::RdpInput>>,
+    /// RDP 取消令牌（队列满时也能可靠关闭并中断重激活）。
+    rdp_cancel: Option<jsh_rdp::RdpCancelToken>,
+    /// 会话后台任务（读/转发/客户端包装）的中止句柄，关闭时统一 abort。
+    abort_handles: Vec<tokio::task::AbortHandle>,
     /// SSH 端口转发器（L/R/D）。用 Arc 包裹：分发 AddForward 时先克隆出
     /// 句柄、释放 DashMap 写锁，再 await 启动（写锁跨 await 会阻塞其它命令）。
     forwarder: Option<Arc<jsh_forward::Forwarder>>,
@@ -791,6 +840,81 @@ struct SessionRuntime {
     forward_handles: std::collections::HashMap<u64, (Arc<jsh_forward::ForwarderHandle>, String)>,
     /// 会话存活标志（pump 任务轮询检查，关闭时置 false）。
     alive: Arc<AtomicBool>,
+}
+
+/// 连接配置 `extra` 键：VNC 固定证书模式（`vnc_tls_policy = "pinned"`）使用的 PEM 证书。
+pub const VNC_PINNED_PEM_EXTRA: &str = "vnc_tls_pinned_pem";
+
+/// 解析一个或多个 PEM `CERTIFICATE` 块为 DER 列表（供 VNC Pinned 校验证书使用）。
+fn parse_vnc_pinned_pem(pem: &str) -> Result<Vec<Vec<u8>>, String> {
+    use base64::Engine as _;
+    let mut certs = Vec::new();
+    let mut in_cert = false;
+    let mut b64 = String::new();
+    for line in pem.lines() {
+        let t = line.trim();
+        if t.starts_with("-----BEGIN CERTIFICATE-----") {
+            in_cert = true;
+            b64.clear();
+            continue;
+        }
+        if t.starts_with("-----END CERTIFICATE-----") {
+            if in_cert {
+                let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+                let der = base64::engine::general_purpose::STANDARD
+                    .decode(cleaned.as_bytes())
+                    .map_err(|e| format!("固定证书 PEM 解码失败: {e}"))?;
+                if der.is_empty() {
+                    return Err("固定证书 PEM 内容为空".into());
+                }
+                certs.push(der);
+                in_cert = false;
+                b64.clear();
+            }
+            continue;
+        }
+        if in_cert {
+            b64.push_str(t);
+        }
+    }
+    if in_cert {
+        return Err("固定证书 PEM 缺少 END CERTIFICATE 结束行".into());
+    }
+    if certs.is_empty() {
+        return Err("固定证书模式需要至少一个 PEM CERTIFICATE 块".into());
+    }
+    Ok(certs)
+}
+
+/// 将 profile/UI 的 VNC TLS 策略转换为库策略；`pinned` 需要有效 PEM 证书。
+pub fn build_vnc_tls_policy(policy: &str, pinned_pem: &str) -> Result<VncTlsPolicy, String> {
+    let raw = policy.trim();
+    let normalized = raw.to_ascii_lowercase().replace(['_', '-', ' '], "");
+    match normalized.as_str() {
+        "pinned" | "pin" => Ok(VncTlsPolicy::Pinned(parse_vnc_pinned_pem(pinned_pem)?)),
+        _ => Ok(VncTlsPolicy::from_config_str(raw)),
+    }
+}
+
+/// VNC 连接失败时的提示：严格证书校验失败时指出 profile 的 `vnc_tls_policy` 设置。
+pub(crate) fn vnc_connect_error_hint(
+    err: jsh_core::DomainError,
+    policy: &VncTlsPolicy,
+) -> jsh_core::DomainError {
+    let text = err.to_string();
+    if matches!(policy, VncTlsPolicy::SystemRoots)
+        && text.to_ascii_lowercase().contains("tls")
+        && !text.contains("vnc_tls_policy")
+    {
+        jsh_core::DomainError::protocol(
+            "vnc",
+            format!(
+                "{text}（若目标使用自签证书，请在连接设置 vnc_tls_policy 中显式选择 acceptAny，或改用受信任证书）"
+            ),
+        )
+    } else {
+        err
+    }
 }
 
 #[derive(Clone)]
@@ -817,6 +941,11 @@ pub struct AppRuntime {
     sessions: Arc<SessionManager>,
     runtimes: DashMap<SessionId, SessionRuntime>,
     active: Arc<Mutex<Option<SessionId>>>,
+    /// 与 `AppState.active_sid` 共享的句柄（由 service 注入）：GUI 操作员的活动会话，
+    /// 只由 GUI/标签切换更新；MCP 的默认会话单独记录在 `mcp_active`，互不抢占。
+    active_sid_shared: std::sync::Mutex<Option<Arc<std::sync::Mutex<Option<SessionId>>>>>,
+    /// MCP 自己的默认会话（最近一次 MCP 创建/重连的 headless 会话），与操作员活动会话隔离。
+    mcp_active: std::sync::Mutex<Option<SessionId>>,
     shell: String,
     /// 显式的 --local 强制本地模式（不再承担“启动时是否已有 SSH profile”的静态判断）。
     local_only: bool,
@@ -885,6 +1014,7 @@ fn rdp_restricted_admin_target(
 }
 
 /// 异步清理活动会话标记（RDP 异步终止/reap 等绕过 close_session 的路径共用）。
+#[allow(dead_code)]
 async fn clear_active_if_match_async(
     active: &tokio::sync::Mutex<Option<SessionId>>,
     sid: SessionId,
@@ -892,6 +1022,23 @@ async fn clear_active_if_match_async(
     let mut guard = active.lock().await;
     if *guard == Some(sid) {
         *guard = None;
+    }
+}
+
+/// 同上，并同步清除共享给 `AppState.active_sid` 的活动会话标记。
+async fn clear_active_if_match_async_with_shared(
+    active: &tokio::sync::Mutex<Option<SessionId>>,
+    shared: Option<Arc<std::sync::Mutex<Option<SessionId>>>>,
+    sid: SessionId,
+) {
+    let mut guard = active.lock().await;
+    if *guard == Some(sid) {
+        *guard = None;
+        if let Some(shared) = shared {
+            if let Ok(mut g) = shared.lock() {
+                *g = None;
+            }
+        }
     }
 }
 
@@ -931,6 +1078,8 @@ impl AppRuntime {
             sessions,
             runtimes: DashMap::new(),
             active: Arc::new(Mutex::new(None)),
+            active_sid_shared: std::sync::Mutex::new(None),
+            mcp_active: std::sync::Mutex::new(None),
             shell,
             local_only,
             transfer_queues: DashMap::new(),
@@ -953,6 +1102,95 @@ impl AppRuntime {
             headless_tabs: dashmap::DashSet::new(),
             headless_sessions: dashmap::DashSet::new(),
             container_sessions: DashMap::new(),
+        }
+    }
+
+    /// 绑定与 `AppState.active_sid` 共享的活动会话句柄（在包装成 Arc 前调用）。
+    pub fn attach_active_state(&mut self, shared: Arc<std::sync::Mutex<Option<SessionId>>>) {
+        let current = self
+            .active
+            .try_lock()
+            .ok()
+            .and_then(|guard| *guard);
+        if let Ok(mut guard) = shared.lock() {
+            *guard = current;
+        }
+        *self
+            .active_sid_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(shared);
+    }
+
+    fn shared_active(&self) -> Option<Arc<std::sync::Mutex<Option<SessionId>>>> {
+        self.active_sid_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn sync_shared_active_value(&self, sid: Option<SessionId>) {
+        if let Some(shared) = self.shared_active() {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = sid;
+        }
+    }
+
+    async fn set_active_synced(&self, sid: Option<SessionId>) {
+        *self.active.lock().await = sid;
+        self.sync_shared_active_value(sid);
+    }
+
+    /// 设置 MCP 自己的默认会话（与 GUI 操作员活动会话隔离）。
+    pub fn set_mcp_active_session(&self, sid: Option<SessionId>) {
+        *self
+            .mcp_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = sid;
+    }
+
+    /// 当前 MCP 默认会话；若该会话已关闭则返回 None（并清理引用）。
+    pub fn mcp_active_session_id(&self) -> Option<SessionId> {
+        let sid = (*self
+            .mcp_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()))?;
+        if self.sessions.sessions().iter().any(|s| s.id == sid) {
+            Some(sid)
+        } else {
+            let mut guard = self
+                .mcp_active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard == Some(sid) {
+                *guard = None;
+            }
+            None
+        }
+    }
+
+    /// 清除会话的无头标记（FTP/SMB 等独立会话关闭收尾用）。
+    pub fn clear_headless_session(&self, sid: SessionId) {
+        self.headless_sessions.remove(&sid);
+    }
+
+    /// 若 MCP 默认会话等于 `sid` 则清除。
+    pub fn clear_mcp_active_if_match(&self, sid: SessionId) {
+        let mut guard = self
+            .mcp_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *guard == Some(sid) {
+            *guard = None;
+        }
+    }
+
+    /// 若当前活动会话等于 `sid` 则清空（同时同步共享状态）。
+    pub async fn clear_active_if_match(&self, sid: SessionId) {
+        let mut guard = self.active.lock().await;
+        if *guard == Some(sid) {
+            *guard = None;
+            drop(guard);
+            self.sync_shared_active_value(None);
         }
     }
 
@@ -1074,7 +1312,7 @@ impl AppRuntime {
                 runtime,
                 session_id,
                 host_name.clone(),
-                policy,
+                policy.clone(),
                 run.clone(),
                 session_hosts.clone(),
             ));
@@ -1084,6 +1322,7 @@ impl AppRuntime {
                 run.clone(),
                 mcp_entries,
                 session_hosts,
+                policy,
             ));
             let host: Arc<dyn jsh_ai::AgentToolHost> =
                 Arc::new(crate::ai_agent::CompositeAgentHost::new(vec![
@@ -1284,6 +1523,11 @@ impl AppRuntime {
     /// 启动时恢复持久化布局（若存在且合法）。
     pub fn restore_layout(&self) {
         let path = self.layout_path();
+        const MAX_LAYOUT_BYTES: u64 = 1024 * 1024;
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LAYOUT_BYTES) {
+            tracing::warn!("layout.json 过大，已忽略恢复");
+            return;
+        }
         if let Ok(text) = std::fs::read_to_string(path) {
             match LayoutNode::deserialize(&text) {
                 Ok(root) => {
@@ -1553,6 +1797,10 @@ impl AppRuntime {
                         };
                         if let Err(e) = r {
                             tracing::warn!("VNC 输入发送失败: {e}");
+                            self.bus.publish(Event::Error {
+                                request_id,
+                                error: jsh_core::DomainError::protocol("vnc", e.to_string()),
+                            });
                         }
                     }
                 }
@@ -2012,6 +2260,46 @@ impl AppRuntime {
         extra_init_commands: Vec<String>,
         container: Option<ContainerBinding>,
     ) -> jsh_core::Result<SessionId> {
+        self.open_session_with_id_notify(
+            profile_id,
+            tab_id,
+            reuse,
+            extra_init_commands,
+            container,
+            None,
+        )
+        .await
+    }
+
+    /// 供 MCP 建独立无头会话：在会话 id 注册完成（网络握手开始前）立即通过
+    /// `sid_notify` 回传 sid，连接建立继续在后台进行；该会话不会成为 GUI 活动会话。
+    pub(crate) async fn open_headless_session_notify(
+        &self,
+        profile_id: ProfileId,
+        tab_id: jsh_core::TabId,
+        sid_notify: Option<tokio::sync::oneshot::Sender<SessionId>>,
+    ) -> jsh_core::Result<SessionId> {
+        self.mark_headless_tab(tab_id);
+        self.open_session_with_id_notify(
+            profile_id,
+            tab_id,
+            None,
+            Vec::new(),
+            None,
+            sid_notify,
+        )
+        .await
+    }
+
+    async fn open_session_with_id_notify(
+        &self,
+        profile_id: ProfileId,
+        tab_id: jsh_core::TabId,
+        reuse: Option<SessionId>,
+        extra_init_commands: Vec<String>,
+        container: Option<ContainerBinding>,
+        sid_notify: Option<tokio::sync::oneshot::Sender<SessionId>>,
+    ) -> jsh_core::Result<SessionId> {
         // 解析 profile 与凭证（标题用于自动补建标签）。
         // 不存在的 profile 必须明确报错，不能把 None 当作本地 shell 静默降级。
         let mut profile = self
@@ -2033,9 +2321,27 @@ impl AppRuntime {
         };
         // 自动确保标签存在（GUI/MCP/smoke 发来的都是临时 TabId）——
         // 旧版直接 begin_connect 会因 tab 未注册报「目标标签不存在」。
-        let sid = self
+        let sid = match self
             .sessions
-            .begin_connect_with_tab_and_session(profile_id, tab_id, reuse, title, kind)?;
+            .begin_connect_with_tab_and_session(profile_id, tab_id, reuse, title, kind)
+        {
+            Ok(sid) => sid,
+            Err(e) => {
+                // begin_connect 失败时不会走到下方 remove，显式清掉无头 tab 标记避免泄漏。
+                self.headless_tabs.remove(&tab_id.get());
+                return Err(e);
+            }
+        };
+        // 无头标记必须在任何事件发布之前生效，避免 MCP 会话的连接中状态/初始输出
+        // 泄漏到 GUI 标签；同时把 MCP 默认会话指向它，但不改操作员活动会话。
+        let is_headless = self.headless_tabs.remove(&tab_id.get()).is_some();
+        if is_headless {
+            self.headless_sessions.insert(sid);
+            self.set_mcp_active_session(Some(sid));
+        }
+        if let Some(tx) = sid_notify {
+            let _ = tx.send(sid);
+        }
         if let Some(binding) = container {
             self.container_sessions.insert(sid, binding);
         }
@@ -2138,12 +2444,12 @@ impl AppRuntime {
                 self.spawn_os_probe(sid, profile_id);
             }
 
-            if self.headless_tabs.remove(&tab_id.get()).is_some() {
-                self.headless_sessions.insert(sid);
-            }
             self.sessions.drive(sid, SessionEvent::Ready)?;
             self.sessions.drive(sid, SessionEvent::Activate)?;
-            *self.active.lock().await = Some(sid);
+            if !is_headless {
+                // 无头 MCP 会话不得抢占操作员当前活动会话。
+                self.set_active_synced(Some(sid)).await;
+            }
             self.bus.publish(Event::SessionStateChanged {
                 session_id: sid,
                 state: SessionState::Active,
@@ -2168,7 +2474,6 @@ impl AppRuntime {
             if let Some(binding) = container_binding {
                 self.container_sessions.insert(sid, binding);
             }
-            self.audit.finish_session(sid);
             return Err(e);
         }
         Ok(sid)
@@ -2322,7 +2627,7 @@ impl AppRuntime {
         // 远端 DSR（\x1b[6n）随数据透传到前端 xterm.js，由前端自行应答并经
         // terminal_input 写回；Rust 不抢答（详见 jsh-pty / jsh-ssh 说明）。
         // Zmodem（rz/sz）需要完整状态机拦截字节流，本架构不支持，文件传输走 SFTP/FTP 面板。
-        tokio::spawn(async move {
+        let read_task = tokio::spawn(async move {
             let mut last_cwd: Option<String> = None;
             loop {
                 if !alive_for_task.load(Ordering::Relaxed) {
@@ -2418,7 +2723,10 @@ impl AppRuntime {
                 sftp: sftp_slot,
                 telnet: None,
                 vnc: None,
+                vnc_cancel: None,
                 rdp_input_tx: None,
+                rdp_cancel: None,
+                abort_handles: vec![read_task.abort_handle()],
                 alive,
                 forwarder: Some(Arc::new(forwarder)),
                 ssh_handle: Some(ssh_handle),
@@ -2529,7 +2837,7 @@ impl AppRuntime {
         let bus = self.bus.clone();
         let grid_for_task = grid.clone();
         let recorder = self.recorder.clone();
-        tokio::spawn(async move {
+        let read_task = tokio::spawn(async move {
             let mut last_cwd: Option<String> = None;
             loop {
                 if !alive_for_task.load(Ordering::Relaxed) {
@@ -2585,7 +2893,10 @@ impl AppRuntime {
                 sftp: SftpSlot::unavailable(),
                 telnet: None,
                 vnc: None,
+                vnc_cancel: None,
                 rdp_input_tx: None,
+                rdp_cancel: None,
+                abort_handles: vec![read_task.abort_handle()],
                 alive,
                 forwarder: None,
                 ssh_handle: None,
@@ -2615,14 +2926,28 @@ impl AppRuntime {
             },
             password,
         };
-        let tls_policy = match profile.options.vnc_tls_policy.as_str() {
-            "systemRoots" | "system_roots" | "system" => VncTlsPolicy::SystemRoots,
-            _ => VncTlsPolicy::AcceptAny,
-        };
-        let mut client =
-            VncClient::connect_with_policy(&profile.host, profile.port, &vnc_creds, tls_policy)
-                .await?;
+        // 旧版本未保存该字段（空串）沿用历史默认 AcceptAny；显式 systemRoots 才严格校验；
+        // 支持 pinned（固定证书 PEM）与 acceptAny/systemRoots。
+        let tls_policy = build_vnc_tls_policy(
+            &profile.options.vnc_tls_policy,
+            profile
+                .options
+                .extra
+                .get(VNC_PINNED_PEM_EXTRA)
+                .map(String::as_str)
+                .unwrap_or(""),
+        )
+        .map_err(jsh_core::DomainError::user)?;
+        let mut client = VncClient::connect_with_policy(
+            &profile.host,
+            profile.port,
+            &vnc_creds,
+            tls_policy.clone(),
+        )
+        .await
+        .map_err(|e| vnc_connect_error_hint(e, &tls_policy))?;
         // 读写分离：输入走无锁 VncWriter，读循环独占 VncClient，彻底消除操作卡顿。
+        let vnc_cancel = client.cancel_handle();
         let vnc_writer = client.detach_writer();
         client.request_full_update().await?;
         let (width, height) = client.size();
@@ -2633,7 +2958,8 @@ impl AppRuntime {
             std::time::Duration::from_millis(u64::from(1000 / self.gfx_spec().fps.max(1)));
 
         let bus = self.bus.clone();
-        tokio::spawn(async move {
+        let cancel_for_task = vnc_cancel.clone();
+        let read_task = tokio::spawn(async move {
             let mut last_emit = tokio::time::Instant::now() - std::time::Duration::from_secs(1);
             let mut pending_dirty = false;
             let flush_frame = |client: &mut VncClient,
@@ -2641,27 +2967,44 @@ impl AppRuntime {
                                last_emit: &mut tokio::time::Instant,
                                pending_dirty: &mut bool| {
                 if let Some((x, y, w, h)) = client.take_dirty() {
-                    let rgba = client.framebuffer.rgba_rect(x, y, w, h);
-                    let fw = client.framebuffer.width as u16;
-                    let fh = client.framebuffer.height as u16;
-                    bus.publish(Event::FrameUpdated {
-                        session_id: sid,
-                        left: x,
-                        top: y,
-                        width: w,
-                        height: h,
-                        stride: w * 4,
-                        fb_width: fw,
-                        fb_height: fh,
-                        rgba,
-                        at_ms: 0,
-                    });
-                    *last_emit = tokio::time::Instant::now();
+                    // 取脏矩形与帧缓冲范围的交集，宽高/stride 必须与 rgba_rect 实际数据匹配。
+                    let fw = client.framebuffer.width as usize;
+                    let fh = client.framebuffer.height as usize;
+                    let x0 = (x as usize).min(fw);
+                    let y0 = (y as usize).min(fh);
+                    let cw = (w as usize).min(fw.saturating_sub(x0));
+                    let ch = (h as usize).min(fh.saturating_sub(y0));
+                    if cw > 0 && ch > 0 {
+                        let (x0, y0, cw, ch) = (x0 as u16, y0 as u16, cw as u16, ch as u16);
+                        let rgba = client.framebuffer.rgba_rect(x0, y0, cw, ch);
+                        bus.publish(Event::FrameUpdated {
+                            session_id: sid,
+                            left: x0,
+                            top: y0,
+                            width: cw,
+                            height: ch,
+                            stride: cw.saturating_mul(4),
+                            fb_width: fw as u16,
+                            fb_height: fh as u16,
+                            rgba,
+                            at_ms: 0,
+                        });
+                        *last_emit = tokio::time::Instant::now();
+                    }
                 }
                 *pending_dirty = false;
             };
+            let drain_clipboard = |client: &mut VncClient, bus: &EventBus| {
+                while let Some(text) = client.take_clipboard() {
+                    // 复用 RDP 剪贴板事件：桌面层按 sid 过滤并写入本机剪贴板。
+                    bus.publish(Event::RdpClipboard {
+                        session_id: sid,
+                        text,
+                    });
+                }
+            };
             loop {
-                if !alive_for_task.load(Ordering::Relaxed) {
+                if !alive_for_task.load(Ordering::Relaxed) || cancel_for_task.is_cancelled() {
                     break;
                 }
                 if pending_dirty {
@@ -2676,12 +3019,18 @@ impl AppRuntime {
                             match res {
                                 Ok(_) => {
                                     pending_dirty = true;
+                                    drain_clipboard(&mut client, &bus);
                                     if last_emit.elapsed() >= frame_interval {
                                         flush_frame(&mut client, &bus, &mut last_emit, &mut pending_dirty);
                                     }
                                     let _ = client.request_incremental_update().await;
                                 }
                                 Err(e) => {
+                                    if cancel_for_task.is_cancelled()
+                                        || !alive_for_task.load(Ordering::Relaxed)
+                                    {
+                                        break;
+                                    }
                                     tracing::warn!("VNC 读循环退出 (sid={sid:?}): {e}");
                                     break;
                                 }
@@ -2692,18 +3041,26 @@ impl AppRuntime {
                     match client.read_update().await {
                         Ok(_) => {
                             pending_dirty = true;
+                            drain_clipboard(&mut client, &bus);
                             if last_emit.elapsed() >= frame_interval {
                                 flush_frame(&mut client, &bus, &mut last_emit, &mut pending_dirty);
                             }
                             let _ = client.request_incremental_update().await;
                         }
                         Err(e) => {
+                            if cancel_for_task.is_cancelled()
+                                || !alive_for_task.load(Ordering::Relaxed)
+                            {
+                                break;
+                            }
                             tracing::warn!("VNC 读循环退出 (sid={sid:?}): {e}");
                             break;
                         }
                     }
                 }
             }
+            // 取消/关闭时主动丢弃 client，立即关闭底层 TCP/TLS socket。
+            drop(client);
             alive_for_task.store(false, Ordering::Relaxed);
         });
 
@@ -2716,7 +3073,10 @@ impl AppRuntime {
                 sftp: SftpSlot::unavailable(),
                 telnet: None,
                 vnc: Some(vnc_writer),
+                vnc_cancel: Some(vnc_cancel),
                 rdp_input_tx: None,
+                rdp_cancel: None,
+                abort_handles: vec![read_task.abort_handle()],
                 alive,
                 forwarder: None,
                 ssh_handle: None,
@@ -2862,6 +3222,12 @@ impl AppRuntime {
             event_tx: ev_tx,
         };
 
+        // 依据 profile 的 extra 选项构建 RDP 连接选项（TLS 策略/最低版本/安全层回退/剪贴板文件），
+        // 并注入取消令牌：即使输入队列已满也能可靠中断连接与重激活等待。
+        let mut rdp_options = jsh_rdp::RdpConnectOptions::from_profile(profile);
+        let rdp_cancel = jsh_rdp::RdpCancelToken::new();
+        rdp_options.cancel_token = Some(rdp_cancel.clone());
+
         let alive = Arc::new(AtomicBool::new(true));
         let alive_for_relay = alive.clone();
         let alive_for_client = alive.clone();
@@ -2870,14 +3236,22 @@ impl AppRuntime {
         // 画面停在最后一帧，用户继续点击只会被静默丢弃（表现为「点不动」）。
         let sessions_client = self.sessions.clone();
         let active_client = self.active.clone();
+        let shared_active_client = self.shared_active();
         // RDP 客户端任务（内部 spawn_blocking）。
-        tokio::spawn(async move {
-            if let Err(e) = jsh_rdp::client::run_client(params).await {
+        let client_task = tokio::spawn(async move {
+            if let Err(e) =
+                jsh_rdp::client::run_client_with_options(params, rdp_options).await
+            {
                 tracing::error!("RDP 会话失败: {e}");
                 // 标记死亡：周期 reap 会移除运行时条目并释放录像句柄。
                 alive_for_client.store(false, Ordering::Relaxed);
                 let _ = sessions_client.close(sid);
-                clear_active_if_match_async(&active_client, sid).await;
+                clear_active_if_match_async_with_shared(
+                    &active_client,
+                    shared_active_client,
+                    sid,
+                )
+                .await;
                 bus_client.publish(Event::SessionStateChanged {
                     session_id: sid,
                     state: jsh_core::SessionState::Disconnected,
@@ -2892,7 +3266,8 @@ impl AppRuntime {
         let bus_relay = self.bus.clone();
         let sessions_relay = self.sessions.clone();
         let active_relay = self.active.clone();
-        tokio::spawn(async move {
+        let shared_active_relay = self.shared_active();
+        let relay_task = tokio::spawn(async move {
             // 诊断（JSH_RDP_LATENCY）：帧从 RDP 产生到 relay 收到的队列等待与吞吐，
             // 按 1 秒窗口聚合；at_ms 由 jsh-rdp 在产出帧时打上。
             let latency_diag = rdp_latency_diag();
@@ -2995,7 +3370,12 @@ impl AppRuntime {
                         // 关键：通知前端会话已断开（标签状态、冻结画面、输入禁用都靠它）。
                         // 不发布的话界面会一直停在「已连接」，用户点击只会被丢弃。
                         let _ = sessions_relay.close(sid);
-                        clear_active_if_match_async(&active_relay, sid).await;
+                        clear_active_if_match_async_with_shared(
+                            &active_relay,
+                            shared_active_relay,
+                            sid,
+                        )
+                        .await;
                         alive_for_relay.store(false, Ordering::Relaxed);
                         bus_relay.publish(Event::SessionStateChanged {
                             session_id: sid,
@@ -3016,7 +3396,13 @@ impl AppRuntime {
                 sftp: SftpSlot::unavailable(),
                 telnet: None,
                 vnc: None,
+                vnc_cancel: None,
                 rdp_input_tx: Some(input_tx),
+                rdp_cancel: Some(rdp_cancel),
+                abort_handles: vec![
+                    client_task.abort_handle(),
+                    relay_task.abort_handle(),
+                ],
                 alive,
                 forwarder: None,
                 ssh_handle: None,
@@ -3043,7 +3429,10 @@ impl AppRuntime {
                 sftp: SftpSlot::unavailable(),
                 telnet: None,
                 vnc: None,
+                vnc_cancel: None,
                 rdp_input_tx: None,
+                rdp_cancel: None,
+                abort_handles: Vec::new(),
                 alive,
                 forwarder: None,
                 ssh_handle: None,
@@ -3060,6 +3449,16 @@ impl AppRuntime {
         &self,
         config: &SerialConfig,
         title: Option<&str>,
+    ) -> jsh_core::Result<SessionId> {
+        self.connect_serial_with_headless(config, title, false).await
+    }
+
+    /// 串口会话（headless=true 时用于 MCP 独立会话：不进入 GUI、不改变操作员活动会话）。
+    pub(crate) async fn connect_serial_with_headless(
+        &self,
+        config: &SerialConfig,
+        title: Option<&str>,
+        headless: bool,
     ) -> jsh_core::Result<SessionId> {
         config.validate()?;
         // 优先复用前端为串口创建的 profile（kind=6 → Local + extra.serial_port 标记），
@@ -3093,6 +3492,10 @@ impl AppRuntime {
             tab_title,
             TabKind::Terminal,
         )?;
+        if headless {
+            self.headless_sessions.insert(sid);
+            self.set_mcp_active_session(Some(sid));
+        }
         let setup: jsh_core::Result<()> = async {
             self.sessions.drive(sid, SessionEvent::AuthOk)?;
             let mut serial = SerialSession::connect(config).await?;
@@ -3103,7 +3506,7 @@ impl AppRuntime {
             let bus = self.bus.clone();
             let grid_for_task = grid.clone();
             let recorder = self.recorder.clone();
-            tokio::spawn(async move {
+            let read_task = tokio::spawn(async move {
                 loop {
                     if !alive_for_task.load(Ordering::Relaxed) {
                         break;
@@ -3142,19 +3545,21 @@ impl AppRuntime {
                     sftp: SftpSlot::unavailable(),
                     telnet: None,
                     vnc: None,
+                    vnc_cancel: None,
                     rdp_input_tx: None,
+                    rdp_cancel: None,
+                    abort_handles: vec![read_task.abort_handle()],
                     alive,
                     forwarder: None,
                     ssh_handle: None,
                     forward_handles: std::collections::HashMap::new(),
                 },
             );
-            if self.headless_tabs.remove(&tab_id.get()).is_some() {
-                self.headless_sessions.insert(sid);
-            }
             self.sessions.drive(sid, SessionEvent::Ready)?;
             self.sessions.drive(sid, SessionEvent::Activate)?;
-            *self.active.lock().await = Some(sid);
+            if !headless {
+                self.set_active_synced(Some(sid)).await;
+            }
             self.bus.publish(Event::SessionStateChanged {
                 session_id: sid,
                 state: SessionState::Active,
@@ -3200,7 +3605,10 @@ impl AppRuntime {
                 sftp: SftpSlot::unavailable(),
                 telnet: None,
                 vnc: None,
+                vnc_cancel: None,
                 rdp_input_tx: None,
+                rdp_cancel: None,
+                abort_handles: Vec::new(),
                 forwarder: None,
                 ssh_handle: None,
                 forward_handles: std::collections::HashMap::new(),
@@ -3214,6 +3622,15 @@ impl AppRuntime {
     pub fn detach_channel_shell(&self, session_id: SessionId) {
         if let Some((_, rt)) = self.runtimes.remove(&session_id) {
             rt.alive.store(false, Ordering::Relaxed);
+            for handle in &rt.abort_handles {
+                handle.abort();
+            }
+            if let Some(cancel) = &rt.rdp_cancel {
+                cancel.cancel();
+            }
+            if let Some(cancel) = &rt.vnc_cancel {
+                cancel.cancel();
+            }
         }
     }
 
@@ -3320,6 +3737,10 @@ impl AppRuntime {
             tracing::warn!("RDP 会话已结束，输入被拒绝（会话 {session_id:?}）");
             self.runtimes.remove(&session_id);
             let _ = self.sessions.close(session_id);
+            self.audit.finish_session(session_id);
+            self.clear_active_if_match(session_id).await;
+            self.clear_mcp_active_if_match(session_id);
+            self.headless_sessions.remove(&session_id);
             self.bus.publish(Event::SessionStateChanged {
                 session_id,
                 state: jsh_core::SessionState::Disconnected,
@@ -3366,7 +3787,6 @@ impl AppRuntime {
             SessionWriter::Local(p) => {
                 // 前端（xterm.js）已向 PTY 写回数据（含 DSR 应答），取消 Rust 侧兜底计时。
                 self.pending_dsr.remove(&session_id);
-        self.headless_sessions.remove(&session_id);
                 let _ = p.lock().await.write(data);
             }
             SessionWriter::Telnet(t) => {
@@ -3386,9 +3806,21 @@ impl AppRuntime {
         // 关闭会话时中止该会话的 AI 自动工具调用（含在途工具与待确认）。
         self.cancel_ai_runs(Some(session_id));
         self.pending_dsr.remove(&session_id);
-        self.headless_sessions.remove(&session_id);
         if let Some((_, rt)) = self.runtimes.remove(&session_id) {
             rt.alive.store(false, Ordering::Relaxed);
+            // 取消/中止该会话的后台任务与协议连接，避免 socket/串口/线程泄漏。
+            for handle in &rt.abort_handles {
+                handle.abort();
+            }
+            if let Some(cancel) = &rt.rdp_cancel {
+                cancel.cancel();
+            }
+            if let Some(cancel) = &rt.vnc_cancel {
+                cancel.cancel();
+            }
+            if let Some(vnc) = &rt.vnc {
+                vnc.cancel();
+            }
             for (h, _) in rt.forward_handles.values() {
                 h.cancel();
             }
@@ -3407,7 +3839,7 @@ impl AppRuntime {
                     t.close().await;
                 }
                 SessionWriter::Channel(_) | SessionWriter::Graphics => {
-                    // Telnet/VNC/RDP：置 alive=false 即终止 pump；RDP 额外通知优雅断开。
+                    // VNC/RDP：取消令牌 + abort 已中断读任务；RDP 额外尝试优雅断开。
                     if let Some(tx) = &rt.rdp_input_tx {
                         let _ = tx.try_send(jsh_rdp::client::RdpInput::Close);
                     }
@@ -3427,16 +3859,17 @@ impl AppRuntime {
         self.container_sessions.remove(&session_id);
         // 结束录像并释放文件句柄（重连复用同一 sid 时不能续写旧文件）。
         self.recorder.finish(session_id);
+        // 统一收尾审计记录（写清 logout、按设置清理本会话日志），并清活动会话。
+        self.audit.finish_session(session_id);
         // 单次持锁判断并清理，避免两次加锁之间新会话被激活后又被误清空。
-        let mut active = self.active.lock().await;
-        if *active == Some(session_id) {
-            *active = None;
-        }
-        drop(active);
+        self.clear_active_if_match(session_id).await;
+        self.clear_mcp_active_if_match(session_id);
+        // 保持无头标记到事件发布之后，避免 Disconnected 事件泄漏到操作员 UI。
         self.bus.publish(Event::SessionStateChanged {
             session_id,
             state: SessionState::Disconnected,
         });
+        self.headless_sessions.remove(&session_id);
     }
 
     async fn reconnect(&self, session_id: SessionId) -> jsh_core::Result<()> {
@@ -3469,6 +3902,14 @@ impl AppRuntime {
             .container_sessions
             .get(&session_id)
             .map(|b| b.clone());
+        // 重连前保存无头标记（close_session 会移除）与自动重连转发规则（旧 Forwarder 随会话关闭失效）。
+        let sid_was_headless = self.is_headless_session(session_id);
+        let tab_was_headless = self.is_headless_tab(tab_id);
+        let replay_rules = match self.runtimes.get(&session_id).and_then(|rt| rt.forwarder.clone())
+        {
+            Some(f) => f.reconnect_rules().await,
+            None => Vec::new(),
+        };
         let (profile_id, tab_id) = match existing {
             Some(s) => {
                 // profile 已被删除时不能关闭旧会话再静默降级成本地 shell。
@@ -3501,6 +3942,10 @@ impl AppRuntime {
             .as_ref()
             .map(|b| vec![b.command.clone()])
             .unwrap_or_default();
+        if sid_was_headless || tab_was_headless {
+            // 让 open_session_with_id 一开始就识别为无头，避免重连期间抢占 GUI 活动会话。
+            self.mark_headless_tab(tab_id);
+        }
         self.open_session_with_id(
             profile_id,
             tab_id,
@@ -3508,8 +3953,46 @@ impl AppRuntime {
             extra_init_commands,
             container_binding,
         )
-        .await
-        .map(|_| ())
+        .await?;
+        // 恢复无头标记，避免 MCP 重连后桌面前端弹出可见 GUI 标签。
+        if sid_was_headless || tab_was_headless {
+            self.mark_headless_session(session_id);
+            self.set_mcp_active_session(Some(session_id));
+        }
+        self.replay_forward_rules(session_id, replay_rules).await;
+        Ok(())
+    }
+
+    /// 重连后恢复旧 SSH 转发器上标记了 auto_reconnect 的转发规则。
+    async fn replay_forward_rules(&self, sid: SessionId, rules: Vec<jsh_core::ForwardRule>) {
+        if rules.is_empty() {
+            return;
+        }
+        let Some(forwarder) = self.runtimes.get(&sid).and_then(|rt| rt.forwarder.clone()) else {
+            return;
+        };
+        for mut rule in rules {
+            rule.session_id = sid;
+            let desc = describe_rule(&rule);
+            match forwarder.start(rule).await {
+                Ok(handle) => {
+                    let fid = handle.id;
+                    if let Some(mut rt) = self.runtimes.get_mut(&sid) {
+                        rt.forward_handles.insert(fid, (handle, desc.clone()));
+                    }
+                    self.bus.publish(Event::Info {
+                        message: format!("端口转发已恢复 [{fid}]: {desc}"),
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("重连恢复端口转发失败 sid={sid:?}: {e}");
+                    self.bus.publish(Event::Error {
+                        request_id: 0,
+                        error: jsh_core::DomainError::user(format!("重连恢复端口转发失败: {e}")),
+                    });
+                }
+            }
+        }
     }
 
     /// 收尾后台任务已结束的会话。
@@ -3532,7 +4015,12 @@ impl AppRuntime {
                 self.close_session(sid).await;
             } else if self.runtimes.remove(&sid).is_some() {
                 self.recorder.finish(sid);
-                clear_active_if_match_async(&self.active, sid).await;
+                clear_active_if_match_async_with_shared(
+                    &self.active,
+                    self.shared_active(),
+                    sid,
+                )
+                .await;
             }
         }
     }
@@ -3859,7 +4347,7 @@ impl AppRuntime {
                 return;
             }
         }
-        *self.active.lock().await = sid;
+        self.set_active_synced(sid).await;
     }
 
     /// 指定会话（或当前活动会话）的终端纯文本快照。
@@ -4017,6 +4505,59 @@ pub(crate) async fn execute_auto_cleanup_with_fallback(
             match sshmod::parse_auto_cleanup(fb_code, &fb_out) {
                 Ok(d) => Some(Ok(format!("{d}（经回退兜底方案生效）"))),
                 Err(fb_err) => Some(Err(format!("主方案：{first_err}；兜底方案：{fb_err}"))),
+            }
+        }
+    }
+}
+
+/// 手动「去除本次登录」专用：优先走带 python3/utmpdump 快速路径的清理命令
+/// （Ubuntu 等有 python3 的目标避免对巨大 wtmp/btmp 做全文件 od+awk 扫描导致超时），
+/// 快速路径解析失败时再回退纯 POSIX 主方案；超时给出明确原因而非笼统“连接失败”。
+pub(crate) async fn execute_auto_cleanup_fast(
+    ssh_handle: &SshHandle,
+    elevated: bool,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    use jsh_ssh::server_mod as sshmod;
+    let (code, out) = match tokio::time::timeout(
+        timeout,
+        exec_on_handle(ssh_handle, &sshmod::auto_cleanup_fallback_command(elevated)),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Err(format!("快速清理命令执行失败：{e}")),
+        Err(_) => {
+            return Err(format!(
+                "清理命令执行超时（{} 秒，目标 wtmp/btmp/auth.log 可能过大或响应缓慢）",
+                timeout.as_secs()
+            ))
+        }
+    };
+    match sshmod::parse_auto_cleanup(code, &out) {
+        Ok(detail) => Ok(format!("{detail}（快速清理路径）")),
+        Err(fast_err) => {
+            // 快速路径输出异常时再试纯 POSIX 主方案（例如目标缺少 python3/utmpdump 且输出不完整）。
+            let (p_code, p_out) = match tokio::time::timeout(
+                timeout,
+                exec_on_handle(ssh_handle, &sshmod::auto_cleanup_command(elevated)),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    return Err(format!("快速路径：{fast_err}；主方案执行失败：{e}"))
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "快速路径：{fast_err}；主方案执行超时（{} 秒）",
+                        timeout.as_secs()
+                    ))
+                }
+            };
+            match sshmod::parse_auto_cleanup(p_code, &p_out) {
+                Ok(detail) => Ok(detail),
+                Err(p_err) => Err(format!("快速路径：{fast_err}；主方案：{p_err}")),
             }
         }
     }
@@ -4719,7 +5260,7 @@ mod tests {
         store.upsert_profile(&profile).unwrap();
         let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
         let audit = Arc::new(crate::audit::AuditLogger::new(dir.join("logs")));
-        let runtime = AppRuntime::new(
+        let mut runtime = AppRuntime::new(
             Arc::new(EventBus::new(64)),
             Some(store),
             Arc::new(KnownHostsStore::open(dir.join("known_hosts")).unwrap()),
@@ -4729,10 +5270,15 @@ mod tests {
             dir.clone(),
             audit.clone(),
         );
+        // 活动会话共享句柄：set_active_session / close_session 必须同步更新。
+        let shared_active = Arc::new(std::sync::Mutex::new(None));
+        runtime.attach_active_state(shared_active.clone());
         let sid = runtime
             .open_session(profile.id, TabId::next())
             .await
             .expect("本地会话应建立");
+        assert_eq!(*shared_active.lock().unwrap(), Some(sid));
+        assert_eq!(runtime.active_session_id().await, Some(sid));
         // 不经过事件桥/ SessionReady，直接写服务端动作：必须已有正确主机归属。
         audit.log_server_change(sid, "test-action", "ok");
         let day = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -4745,7 +5291,104 @@ mod tests {
         );
         assert!(text.contains("LOGIN-CLEANUP-AUDIT | LOGIN |"), "{text}");
         runtime.close_session(sid).await;
-        audit.finish_session(sid);
+        // close_session 必须自行调用 audit.finish_session（写 LOGOUT）并清空活动会话。
+        let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            text.contains("LOGIN-CLEANUP-AUDIT | LOGOUT |"),
+            "close_session 未收尾审计: {text}"
+        );
+        assert_eq!(*shared_active.lock().unwrap(), None);
+        assert_eq!(runtime.active_session_id().await, None);
+        // 关闭后再次 finish_session 幂等安全（open 失败清理路径不再重复调用）。
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_pty_does_not_clear_headless_marking() {
+        let dir = std::env::temp_dir().join(format!(
+            "jsh_rt_headless_{}_{}",
+            std::process::id(),
+            jsh_core::ProfileId::next().get()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sqlite = Arc::new(SqliteStore::open(dir.join("test.db")).unwrap());
+        let store = Arc::new(AppStore::new(
+            sqlite.clone(),
+            sqlite,
+            Arc::new(InMemoryCredentialStore::default()),
+        ));
+        let profile = ConnectionProfile::new("headless-local", Protocol::Local, "localhost", 0);
+        store.upsert_profile(&profile).unwrap();
+        let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+        let runtime = AppRuntime::new(
+            Arc::new(EventBus::new(64)),
+            Some(store),
+            Arc::new(KnownHostsStore::open(dir.join("known_hosts")).unwrap()),
+            Arc::new(SessionManager::new()),
+            shell.into(),
+            true,
+            dir.clone(),
+            Arc::new(crate::audit::AuditLogger::new(dir.join("logs"))),
+        );
+        let tab = TabId::next();
+        runtime.mark_headless_tab(tab);
+        let sid = runtime
+            .open_session(profile.id, tab)
+            .await
+            .expect("本地会话应建立");
+        assert!(runtime.is_headless_session(sid), "MCP 发起的会话应保持无头标记");
+        runtime.write_pty_direct(sid, b"echo hi\r").await;
+        assert!(
+            runtime.is_headless_session(sid),
+            "终端输入不得清除无头会话标记（否则桌面前端会弹出可见标签）"
+        );
+        runtime.close_session(sid).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reconnect_in_place_preserves_headless_marking() {
+        let dir = std::env::temp_dir().join(format!(
+            "jsh_rt_headless_reconnect_{}_{}",
+            std::process::id(),
+            jsh_core::ProfileId::next().get()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sqlite = Arc::new(SqliteStore::open(dir.join("test.db")).unwrap());
+        let store = Arc::new(AppStore::new(
+            sqlite.clone(),
+            sqlite,
+            Arc::new(InMemoryCredentialStore::default()),
+        ));
+        let profile = ConnectionProfile::new("headless-reconnect", Protocol::Local, "localhost", 0);
+        store.upsert_profile(&profile).unwrap();
+        let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+        let runtime = AppRuntime::new(
+            Arc::new(EventBus::new(64)),
+            Some(store),
+            Arc::new(KnownHostsStore::open(dir.join("known_hosts")).unwrap()),
+            Arc::new(SessionManager::new()),
+            shell.into(),
+            true,
+            dir.clone(),
+            Arc::new(crate::audit::AuditLogger::new(dir.join("logs"))),
+        );
+        let tab = TabId::next();
+        runtime.mark_headless_tab(tab);
+        let sid = runtime
+            .open_session(profile.id, tab)
+            .await
+            .expect("本地会话应建立");
+        assert!(runtime.is_headless_session(sid));
+        runtime
+            .reconnect_in_place(sid, profile.id, tab)
+            .await
+            .expect("原地重连应成功");
+        assert!(
+            runtime.is_headless_session(sid),
+            "重连后必须恢复无头标记（MCP reconnect 不得弹出 GUI 标签）"
+        );
+        runtime.close_session(sid).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,11 +12,16 @@ export component Chip inherits Rectangle {
 
     height: chip-h;
     width: chip-text.width + 18px;
-    border-radius: 6px;
+    border-radius: 7px;
     border-width: 1px;
-    border-color: active ? Theme.accent : Theme.line.with-alpha(0.7);
-    background: active ? Theme.accent-dim : (ta.has-hover ? Theme.raised : Theme.panel.with-alpha(0.6));
-    opacity: root.enabled ? 1.0 : 0.5;
+    border-color: active ? Theme.accent : (ta.has-hover && root.enabled ? Theme.linehi.with-alpha(0.85) : Theme.line.with-alpha(0.7));
+    background: active ? Theme.accent-dim : (ta.has-hover && root.enabled ? Theme.raised : Theme.panel.with-alpha(0.6));
+    inner-shadow-color: root.active ? Theme.glass-highlight : transparent;
+    inner-shadow-offset-y: 1px;
+    inner-shadow-blur: 0px;
+    inner-shadow-spread: 0px;
+    opacity: !root.enabled ? 0.5 : (ta.pressed ? 0.84 : 1.0);
+    animate background, border-color, opacity { duration: 120ms; easing: ease-out; }
 
     ta := TouchArea {
         mouse-cursor: root.enabled ? pointer : default;
@@ -29,7 +34,8 @@ export component Chip inherits Rectangle {
         font-family: root.mono ? "Consolas" : Theme.ui-font-family;
         font-size: 11px * Theme.text-scale;
         font-weight: root.active ? 600 : 400;
-        color: root.active ? Theme.accent : Theme.txt2;
+        color: root.active ? Theme.accent : (ta.has-hover && root.enabled ? Theme.txt1 : Theme.txt2);
+        animate color { duration: 110ms; easing: ease-out; }
     }
 }
 
@@ -64,7 +70,8 @@ export component CheckRow inherits Rectangle {
             border-radius: 4px;
             background: root.checked ? Theme.accent : Theme.input;
             border-width: 1px;
-            border-color: root.checked ? Theme.accent : Theme.line.with-alpha(0.9);
+            border-color: root.checked ? Theme.accent : (ta.has-hover ? Theme.accent.with-alpha(0.65) : Theme.line.with-alpha(0.9));
+            animate background, border-color { duration: 120ms; easing: ease-out; }
 
             if root.checked : Icon {
                 x: (parent.width - self.width) / 2;
@@ -78,7 +85,8 @@ export component CheckRow inherits Rectangle {
         Text {
             text: root.label;
             font-size: 11px * Theme.text-scale;
-            color: Theme.txt2;
+            color: ta.has-hover ? Theme.txt1 : Theme.txt2;
+            animate color { duration: 110ms; easing: ease-out; }
             vertical-alignment: center;
         }
     }
@@ -110,9 +118,13 @@ export component TextField inherits Rectangle {
     height: 32px;
     border-radius: 8px;
     border-width: framed ? 1px : 0px;
-    border-color: input.has-focus ? Theme.accent.with-alpha(0.6) : Theme.line.with-alpha(0.8);
-    background: framed ? Theme.input.with-alpha(0.8) : transparent;
+    border-color: input.has-focus ? Theme.accent.with-alpha(0.75) : Theme.line.with-alpha(0.8);
+    background: framed ? Theme.input.with-alpha(0.85) : transparent;
+    drop-shadow-blur: framed && input.has-focus ? 10px : 0px;
+    drop-shadow-color: framed && input.has-focus ? Theme.accent.with-alpha(0.18) : transparent;
     opacity: root.enabled ? 1.0 : 0.55;
+    animate border-color, drop-shadow-color { duration: 130ms; easing: ease-out; }
+    clip: true;
 
     if root.text == "" : Text {
         x: root.inner-pad;
@@ -162,8 +174,12 @@ export component TextArea inherits Rectangle {
     height: 64px;
     border-radius: 8px;
     border-width: 1px;
-    border-color: input.has-focus ? Theme.accent.with-alpha(0.6) : Theme.line.with-alpha(0.8);
-    background: Theme.input.with-alpha(0.8);
+    border-color: input.has-focus ? Theme.accent.with-alpha(0.75) : Theme.line.with-alpha(0.8);
+    drop-shadow-blur: input.has-focus ? 10px : 0px;
+    drop-shadow-color: input.has-focus ? Theme.accent.with-alpha(0.18) : transparent;
+    animate border-color, drop-shadow-color { duration: 130ms; easing: ease-out; }
+    clip: true;
+    background: Theme.input.with-alpha(0.85);
     opacity: root.enabled ? 1.0 : 0.55;
 
     if root.text == "" : Text {

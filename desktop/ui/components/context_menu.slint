@@ -100,16 +100,26 @@ export component ContextMenu inherits Rectangle {
     callback pick(string, int);
     callback hover(int);
 
-    // 点击菜单外关闭（原版点击外部/右键外部关闭）
+    property <bool> revealed: false;
+    init => { root.revealed = true; }
+
+    // 点击菜单外关闭（左键与右键点击外部均关闭）
     TouchArea {
         clicked => { root.close(); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                root.close();
+            }
+        }
     }
 
     panel := Rectangle {
         width: 236px;
         height: col.height + 8px;
         x: Math.min(Math.max(4px, root.menu-x), Math.max(4px, root.width - self.width - 4px));
-        y: Math.min(Math.max(4px, root.menu-y), Math.max(4px, root.height - self.height - 4px));
+        y: Math.min(Math.max(4px, root.menu-y), Math.max(4px, root.height - self.height - 4px)) + (root.revealed ? 0px : -4px);
+        opacity: root.revealed ? 1.0 : 0.0;
+        animate y, opacity { duration: 115ms; easing: ease-out; }
         border-radius: 10px;
         border-width: 1px;
         border-color: Theme.linehi.with-alpha(0.6);

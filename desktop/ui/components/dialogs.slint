@@ -234,9 +234,14 @@ export component ConnectionEditor inherits Rectangle {
     in-out property <string> color-depth: "";
     in-out property <string> rdp-resolution: "";
     in-out property <string> rdp-fps: "";
+    in-out property <string> rdp-tls-cert-policy: "systemRoots";
+    in-out property <string> rdp-tls-min: "1.2";
+    in-out property <bool> rdp-allow-standard-security: false;
+    in-out property <bool> rdp-allow-remote-clipboard-files: false;
     in-out property <bool> auto-restricted-admin: false;
     in-out property <bool> vnc-username-auth: false;
-    in-out property <string> vnc-tls-policy: "acceptAny";
+    in-out property <string> vnc-tls-policy: "systemRoots";
+    in-out property <string> vnc-tls-pinned-pem: "";
     in-out property <bool> ftps: false;
     in-out property <bool> ftps-accept-invalid: false;
     in-out property <bool> smb-wmi: false;
@@ -284,6 +289,11 @@ export component ConnectionEditor inherits Rectangle {
     changed smb-share => { root.field-changed(); }
     changed vnc-username-auth => { root.field-changed(); }
     changed vnc-tls-policy => { root.field-changed(); }
+    changed vnc-tls-pinned-pem => { root.field-changed(); }
+    changed rdp-tls-cert-policy => { root.field-changed(); }
+    changed rdp-tls-min => { root.field-changed(); }
+    changed rdp-allow-standard-security => { root.field-changed(); }
+    changed rdp-allow-remote-clipboard-files => { root.field-changed(); }
     changed ftps => { root.field-changed(); }
     changed ftps-accept-invalid => { root.field-changed(); }
     changed serial-baud => { root.field-changed(); }
@@ -883,6 +893,43 @@ export component ConnectionEditor inherits Rectangle {
                                             Chip { label: "60 fps"; active: root.rdp-fps == "60"; clicked => { root.rdp-fps = "60"; } }
                                         }
                                     }
+                                    VerticalLayout {
+                                        alignment: start;
+                                        spacing: 5px;
+                                        FieldLabel { text: "TLS 证书校验"; }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
+                                            Chip { label: "接受任意证书（兼容自签）"; active: root.rdp-tls-cert-policy == "acceptInvalid"; clicked => { root.rdp-tls-cert-policy = "acceptInvalid"; } }
+                                            Chip { label: "系统根证书（严格）"; active: root.rdp-tls-cert-policy != "acceptInvalid"; clicked => { root.rdp-tls-cert-policy = "systemRoots"; } }
+                                        }
+                                        Text { text: "严格模式仅信任系统根证书；接受任意证书会降低中间人防护，仅用于受信网络/自签测试环境。"; font-size: 10px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: start;
+                                        spacing: 5px;
+                                        FieldLabel { text: "最低 TLS 版本"; }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
+                                            Chip { label: "TLS 1.2+（推荐）"; active: root.rdp-tls-min == "" || root.rdp-tls-min == "1.2"; clicked => { root.rdp-tls-min = "1.2"; } }
+                                            Chip { label: "TLS 1.3"; active: root.rdp-tls-min == "1.3"; clicked => { root.rdp-tls-min = "1.3"; } }
+                                            Chip { label: "TLS 1.0–1.1（旧系统）"; active: root.rdp-tls-min == "1.0" || root.rdp-tls-min == "1.1"; clicked => { root.rdp-tls-min = "1.0"; } }
+                                        }
+                                        Text { text: "旧系统仅支持 TLS 1.0/1.1 时再降级；默认要求 TLS 1.2 及以上。"; font-size: 10px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
+                                    }
+                                    CheckRow {
+                                        label: "允许回退旧版标准安全（仅旧服务器，默认关闭）";
+                                        checked: root.rdp-allow-standard-security;
+                                        clicked => { root.rdp-allow-standard-security = !root.rdp-allow-standard-security; }
+                                    }
+                                    CheckRow {
+                                        label: "允许远端剪贴板文件传入本机（默认关闭）";
+                                        checked: root.rdp-allow-remote-clipboard-files;
+                                        clicked => { root.rdp-allow-remote-clipboard-files = !root.rdp-allow-remote-clipboard-files; }
+                                    }
                                 }
 
                                 // ── VNC ──
@@ -902,8 +949,20 @@ export component ConnectionEditor inherits Rectangle {
                                             alignment: start;
                                             spacing: 6px;
                                             cross-axis-alignment: center;
-                                            Chip { label: "接受任意证书（兼容自签）"; active: root.vnc-tls-policy != "systemRoots"; clicked => { root.vnc-tls-policy = "acceptAny"; } }
+                                            Chip { label: "接受任意证书（兼容自签）"; active: root.vnc-tls-policy == "acceptAny"; clicked => { root.vnc-tls-policy = "acceptAny"; } }
                                             Chip { label: "系统根证书（严格）"; active: root.vnc-tls-policy == "systemRoots"; clicked => { root.vnc-tls-policy = "systemRoots"; } }
+                                            Chip { label: "固定证书（PEM）"; active: root.vnc-tls-policy == "pinned"; clicked => { root.vnc-tls-policy = "pinned"; } }
+                                        }
+                                    }
+                                    if root.vnc-tls-policy == "pinned" : VerticalLayout {
+                                        spacing: 4px;
+                                        FieldLabel { text: "固定证书 PEM（一个或多个 BEGIN CERTIFICATE 块）"; }
+                                        TextArea {
+                                            text <=> root.vnc-tls-pinned-pem;
+                                            placeholder: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----";
+                                            mono: true;
+                                            height: 76px;
+                                            font-size: 10;
                                         }
                                     }
                                 }
@@ -1219,7 +1278,8 @@ export component ConnectionEditor inherits Rectangle {
                                             FormInput { value: j.username; placeholder: "用户名"; horizontal-stretch: 1; edited(t) => { root.jump-edit(j.index, j.profile-ref, j.host, j.port, t, j.auth, j.secret); } }
                                         }
                                         HorizontalLayout {
-                                            spacing: 4px; alignment: start;
+                                            spacing: 4px;
+                                            cross-axis-alignment: center;
                                             Rectangle {
                                                 width: 42px; height: 22px; border-radius: 5px;
                                                 background: j.auth == "password" ? Theme.accent-dim : transparent;
@@ -1576,20 +1636,15 @@ export component ConnectionEditor inherits Rectangle {
     }
 }
 
-// ── SSH 服务端登录审计面修改 ──────────────────────────────────────────────
+// ── SSH 本次登录记录（去除 / 保存 / 退出） ────────────────────────────────
 export component ServerModDialog inherits Rectangle {
     in property <bool> loading: false;
     in property <bool> busy: false;
     in property <string> error-text: "";
     in property <string> result-text: "";
-    in property <string> confirming: "";
-    in property <string> uid-text: "?";
-    in property <string> username: "";
-    in property <bool> sudo: false;
-    in property <bool> pam-present: false;
-    in property <bool> lastlog-active: false;
-    in property <bool> auditctl: false;
-    in property <bool> audit-exclude-self: false;
+    in property <string> login-ip: "";
+    in property <string> login-time: "";
+    in property <string> target: "";
     callback close();
     callback refresh();
     callback action(string);
@@ -1597,7 +1652,7 @@ export component ServerModDialog inherits Rectangle {
     background: Theme.scrim;
     backdrop-blur: Theme.blur-scrim;
 
-    TouchArea { clicked => { root.close(); } }
+    TouchArea { clicked => { if (!root.busy) { root.close(); } } }
 
     panel := Rectangle {
         width: root.width - 48px > 470px ? 470px : root.width - 48px;
@@ -1625,7 +1680,7 @@ export component ServerModDialog inherits Rectangle {
                 cross-axis-alignment: center;
                 Icon { name: "alert-triangle"; size: 17px; tint: Theme.warn; }
                 Text {
-                    text: "服务端修改（直接修改目标登录审计面）";
+                    text: "服务端修改（本次登录记录）";
                     font-size: 13px * Theme.text-scale;
                     font-weight: 700;
                     color: Theme.txt1;
@@ -1634,12 +1689,12 @@ export component ServerModDialog inherits Rectangle {
                 Rectangle {
                     width: 24px; height: 24px; border-radius: 6px;
                     background: cta.has-hover ? Theme.raised : transparent;
-                    cta := TouchArea { mouse-cursor: pointer; clicked => { root.close(); } }
+                    cta := TouchArea { mouse-cursor: root.busy ? default : pointer; clicked => { if (!root.busy) { root.close(); } } }
                     Icon { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; name: "close"; size: 11px; tint: Theme.txt3; }
                 }
             }
             Text {
-                text: "动作经 SSH exec 通道执行（无 PTY、不进 shell 历史），后端写入后回读验证，并记入本机 commands.log（SERVER-CHANGE）。请确认该目标在演练授权范围内。";
+                text: "显示本次 SSH 登录在目标侧的来源地址与时间。去除本次登录会直接修改目标机 utmp / wtmp / btmp / lastlog / auth.log 中本会话条目（不影响同账号其它会话）；保存会把本次登录记录写入本机日志。请确认该目标在演练授权范围内。";
                 font-size: 10.5px * Theme.text-scale;
                 color: Theme.txt3;
                 wrap: word-wrap;
@@ -1660,7 +1715,7 @@ export component ServerModDialog inherits Rectangle {
                 }
             }
             if root.loading : Text {
-                text: "正在查询目标审计面…";
+                text: "正在查询本次登录信息…";
                 font-size: 10.5px * Theme.text-scale;
                 color: Theme.txt3;
             }
@@ -1675,28 +1730,23 @@ export component ServerModDialog inherits Rectangle {
                     padding-top: 7px;
                     padding-bottom: 7px;
                     alignment: start;
-                    spacing: 2px;
+                    spacing: 4px;
                     Text {
-                        text: "身份：uid=" + root.uid-text + " " + root.username
-                            + (root.uid-text == "0" ? "（root）" : (root.sudo ? "（sudo -n 可用）" : "（非 root，无 NOPASSWD）"));
-                        font-family: "Consolas"; font-size: 10.5px;
+                        text: "本次登录地址：" + (root.login-ip == "" ? "未知" : root.login-ip);
+                        font-family: "Consolas"; font-size: 11px;
+                        color: Theme.txt1;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "本次登录时间：" + (root.login-time == "" ? "未知" : root.login-time);
+                        font-family: "Consolas"; font-size: 11px;
                         color: Theme.txt2;
                         wrap: word-wrap;
                     }
-                    Text {
-                        text: "pam_lastlog：" + (root.lastlog-active
-                            ? "登录写 wtmp / lastlog（可注释）"
-                            : (root.pam-present ? "已注册 / 未启用" : "无 /etc/pam.d/sshd（非 PAM 目标？）"));
-                        font-family: "Consolas"; font-size: 10.5px;
-                        color: root.lastlog-active ? Theme.danger : (root.pam-present ? Theme.ok : Theme.txt3);
-                        wrap: word-wrap;
-                    }
-                    Text {
-                        text: "auditd：" + (root.auditctl
-                            ? (root.audit-exclude-self ? "已排除当前账号" : "可用（当前账号未排除）")
-                            : "不可用");
-                        font-family: "Consolas"; font-size: 10.5px;
-                        color: root.audit-exclude-self ? Theme.ok : Theme.txt2;
+                    if root.target != "" : Text {
+                        text: "目标主机：" + root.target;
+                        font-family: "Consolas"; font-size: 10px;
+                        color: Theme.txt3;
                         wrap: word-wrap;
                     }
                 }
@@ -1712,23 +1762,18 @@ export component ServerModDialog inherits Rectangle {
                 alignment: end;
                 spacing: 6px;
                 DialogButton {
-                    label: root.busy ? "执行中…" : "刷新";
-                    clicked => { if (!root.busy) { root.refresh(); } }
-                }
-                DialogButton {
-                    label: root.busy ? "执行中…" : (root.confirming == "disable_lastlog" ? "确认执行" : "注释 pam_lastlog");
-                    primary: root.confirming == "disable_lastlog";
-                    clicked => { if (!root.busy && root.lastlog-active) { root.action("disable_lastlog"); } }
-                }
-                DialogButton {
-                    label: root.busy ? "执行中…" : (root.confirming == "audit_exclude_self" ? "确认执行" : "auditd 排除当前账号");
-                    primary: root.confirming == "audit_exclude_self";
-                    clicked => { if (!root.busy && root.auditctl && !root.audit-exclude-self) { root.action("audit_exclude_self"); } }
-                }
-                DialogButton {
-                    label: root.busy ? "执行中…" : (root.confirming == "restore" ? "确认执行" : "回滚");
+                    label: root.busy ? "执行中…" : "去除本次登录";
                     danger: true;
-                    clicked => { if (!root.busy) { root.action("restore"); } }
+                    clicked => { if (!root.busy) { root.action("remove_current_login"); } }
+                }
+                DialogButton {
+                    label: root.busy ? "执行中…" : "保存";
+                    primary: true;
+                    clicked => { if (!root.busy) { root.action("save_login"); } }
+                }
+                DialogButton {
+                    label: "退出";
+                    clicked => { if (!root.busy) { root.close(); } }
                 }
             }
         }
@@ -1771,7 +1816,7 @@ export component PromptDialog inherits Rectangle {
 
     Rectangle {
         width: root.width - 48px > 440px ? 440px : root.width - 48px;
-        height: prompt-body.height + 128px;
+        height: Math.min(prompt-body.height + 128px, root.height - 48px);
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2 + (root.revealed ? 0px : 8px);
         animate y { duration: 200ms; easing: ease-out; }
@@ -1967,7 +2012,6 @@ export component ConfirmDialog inherits Rectangle {
                     clicked => { root.check-changed(!root.checked); }
                 }
                 check-row := HorizontalLayout {
-                    alignment: start;
                     width: parent.width;
                     height: check-row.preferred-height;
                     spacing: 8px;
@@ -2856,7 +2900,7 @@ export component FileEditorDialog inherits Rectangle {
         }
 
         // body: text / code viewer-editor
-        if !root.loading && root.kind == "text" : Rectangle {
+        if !root.loading && root.kind == "text" && !root.json-tree : Rectangle {
             x: 0;
             y: 88px + (root.find-open ? 34px : 0px);
             width: parent.width;
@@ -3390,7 +3434,6 @@ export component VaultSetupDialog inherits Rectangle {
                     clicked => { root.ack = !root.ack; }
                 }
                 ack-line := HorizontalLayout {
-                    alignment: start;
                     width: parent.width;
                     height: ack-line.preferred-height;
                     spacing: 8px;
@@ -3567,20 +3610,93 @@ export component VaultResetDialog inherits Rectangle {
                 }
             }
 
-            CheckRow {
-                label: "同时删除全部连接记录（默认不勾选，仅删除存储的账户密码）";
-                checked: root.delete-profiles;
-                clicked => { root.delete-profiles = !root.delete-profiles; }
+            Rectangle {
+                width: parent.width;
+                height: rdel-line.height;
+                background: transparent;
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.delete-profiles = !root.delete-profiles; }
+                }
+                rdel-line := HorizontalLayout {
+                    width: parent.width;
+                    height: rdel-line.preferred-height;
+                    spacing: 8px;
+                    cross-axis-alignment: start;
+                    VerticalLayout {
+                        padding-top: 2px;
+                        Rectangle {
+                            width: 15px;
+                            height: 15px;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: root.delete-profiles ? Theme.accent : Theme.line.with-alpha(0.9);
+                            background: root.delete-profiles ? Theme.accent : Theme.input;
+                            if root.delete-profiles : Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: "check";
+                                size: 11px;
+                                stroke-w: 1.9px;
+                                tint: Theme.on-accent;
+                            }
+                        }
+                    }
+                    Text {
+                        text: "同时删除全部连接记录（默认不勾选，仅删除存储的账户密码）";
+                        font-size: 11px * Theme.text-scale;
+                        color: Theme.txt2;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                }
             }
 
-            CheckRow {
-                label: "我已确认此操作不可撤销，同意清空已保存的账户密码";
-                checked: root.ack;
-                clicked => { root.ack = !root.ack; }
+            Rectangle {
+                width: parent.width;
+                height: rack-line.height;
+                background: transparent;
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.ack = !root.ack; }
+                }
+                rack-line := HorizontalLayout {
+                    width: parent.width;
+                    height: rack-line.preferred-height;
+                    spacing: 8px;
+                    cross-axis-alignment: start;
+                    VerticalLayout {
+                        padding-top: 2px;
+                        Rectangle {
+                            width: 15px;
+                            height: 15px;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: root.ack ? Theme.accent : Theme.line.with-alpha(0.9);
+                            background: root.ack ? Theme.accent : Theme.input;
+                            if root.ack : Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: "check";
+                                size: 11px;
+                                stroke-w: 1.9px;
+                                tint: Theme.on-accent;
+                            }
+                        }
+                    }
+                    Text {
+                        text: "我已确认此操作不可撤销，同意清空已保存的账户密码";
+                        font-size: 11px * Theme.text-scale;
+                        color: Theme.txt2;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                }
             }
 
             HorizontalLayout {
                 alignment: end;
+                cross-axis-alignment: center;
                 spacing: 10px;
                 Chip {
                     label: "取消";

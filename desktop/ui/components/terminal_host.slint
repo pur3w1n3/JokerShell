@@ -85,6 +85,8 @@ component TermSearchBar inherits Rectangle {
     drop-shadow-color: Theme.dialog-shadow;
     drop-shadow-offset-y: 6px;
 
+    TouchArea { }
+
     changed open => {
         if (self.open) {
             search-input.focus();
@@ -112,7 +114,8 @@ component TermSearchBar inherits Rectangle {
         }
 
         Rectangle {
-            width: 132px;
+            horizontal-stretch: 1;
+            min-width: 60px;
             height: 22px;
             border-radius: 5px;
             border-width: 1px;
@@ -120,6 +123,7 @@ component TermSearchBar inherits Rectangle {
                 ? Theme.accent.with-alpha(0.55)
                 : Theme.line.with-alpha(0.75);
             background: Theme.input.with-alpha(0.9);
+            clip: true;
 
             if root.text == "" : Text {
                 x: 6px;
@@ -129,7 +133,7 @@ component TermSearchBar inherits Rectangle {
                 text: "搜索终端…";
                 font-family: Theme.ui-font-family;
                 font-size: 10px * Theme.text-scale;
-                color: root.term-fg.with-alpha(0.42);
+                color: Theme.txt3;
                 vertical-alignment: center;
                 overflow: elide;
             }
@@ -140,7 +144,7 @@ component TermSearchBar inherits Rectangle {
                 width: parent.width - 12px;
                 height: parent.height;
                 text <=> root.text;
-                color: root.term-fg;
+                color: Theme.txt1;
                 font-family: Theme.ui-font-family;
                 font-size: 11px * Theme.text-scale;
                 vertical-alignment: center;
@@ -746,6 +750,7 @@ export component TerminalHost inherits Rectangle {
         // Search overlay bar (top-right, 30px high, compact dark card).
         TermSearchBar {
             visible: root.search-open && root.term-ready && !root.graphics;
+            width: Math.min(292px, Math.max(160px, parent.width - 20px));
             x: parent.width - self.width - 10px;
             y: 8px;
             text <=> root.search-text;

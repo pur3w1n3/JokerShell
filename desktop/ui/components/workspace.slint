@@ -1,7 +1,7 @@
 import { ScrollView, ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { TabItem, PaneChoice, PaneDivider, PaneProfileChoice, FileRow, TermLine, TransferRow, MetricsView, AiItemRow, AiImageRow, ForwardRow, ContainerRow, HiddenShellRow, PathCrumb, TermThemeItem } from "../types.slint";
-import { LogoMark, Icon } from "icon.slint";
+import { LogoMark, BrandBadge, Icon } from "icon.slint";
 import { Mascot } from "mascot.slint";
 import { TerminalHost } from "terminal_host.slint";
 import { TextField, TextArea, Chip } from "primitives.slint";
@@ -13,22 +13,35 @@ component SideBtn inherits Rectangle {
     in property <bool> active: false;
     callback clicked();
 
-    width: 32px;
-    height: 32px;
+    width: 34px;
+    height: 34px;
     border-radius: 9px;
     background: root.active ? Theme.accent-dim : (ta.has-hover ? Theme.raised : transparent);
+    animate background { duration: 120ms; easing: ease-out; }
 
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
     if root.tip != "" : Tooltip { text: @markdown("\{root.tip}"); }
+    Rectangle {
+        x: -3px;
+        y: (parent.height - self.height) / 2;
+        width: 2.5px;
+        height: root.active ? 18px : 0px;
+        border-radius: 2px;
+        background: Theme.accent;
+        opacity: root.active ? 1.0 : 0.0;
+        animate height, opacity { duration: 150ms; easing: ease-out; }
+    }
     Icon {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         name: root.icon-name;
-        size: 16px;
+        size: 18px;
+        stroke-w: 1.45px;
         tint: root.active ? Theme.accent : (ta.has-hover ? Theme.txt1 : Theme.txt3);
+        animate tint { duration: 120ms; easing: ease-out; }
     }
 }
 
@@ -50,6 +63,7 @@ component MiniBtn inherits Rectangle {
     background: root.active
         ? Theme.accent-dim
         : (ta.has-hover && root.enabled ? Theme.raised : transparent);
+    animate background { duration: 110ms; easing: ease-out; }
 
     ta := TouchArea {
         enabled: root.enabled;
@@ -65,6 +79,7 @@ component MiniBtn inherits Rectangle {
         stroke-w: root.stroke-w;
         tint: root.active ? Theme.accent : ((ta.has-hover && root.enabled) ? root.hover-tint : root.tint);
         opacity: root.enabled ? 1.0 : 0.38;
+        animate tint { duration: 110ms; easing: ease-out; }
     }
 }
 
@@ -135,8 +150,9 @@ component TActionBtn inherits Rectangle {
     background: root.primary
         ? (ta.has-hover ? Theme.accent-bright : Theme.accent)
         : (root.danger
-            ? Theme.danger.with-alpha(0.14)
+            ? (ta.has-hover ? Theme.danger.with-alpha(0.22) : Theme.danger.with-alpha(0.14))
             : (ta.has-hover ? Theme.raised : Theme.raised.with-alpha(0.55)));
+    animate background, border-color { duration: 110ms; easing: ease-out; }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -822,7 +838,7 @@ export component CompactTabBar inherits Rectangle {
 
     HorizontalLayout {
         x: 10px;
-        width: parent.width - 20px - 138px;
+        width: parent.width - 10px - 138px;
         height: parent.height;
         spacing: 6px;
         cross-axis-alignment: center;
@@ -881,7 +897,6 @@ export component CompactTabBar inherits Rectangle {
                         }
                         Tooltip { text: @markdown("\{tab.name}"); }
                         ctab-row := HorizontalLayout {
-                            alignment: start;
                             x: 10px;
                             width: parent.width - 20px;
                             height: parent.height;
@@ -975,6 +990,7 @@ export component CompactTabBar inherits Rectangle {
             height: 24px;
             border-radius: 6px;
             background: cplus.has-hover ? Theme.raised : transparent;
+            animate background { duration: 110ms; easing: ease-out; }
             cplus := TouchArea {
                 mouse-cursor: pointer;
                 clicked => { root.new-tab(); }
@@ -985,16 +1001,19 @@ export component CompactTabBar inherits Rectangle {
                 y: (parent.height - self.height) / 2;
                 name: "plus";
                 size: 12px;
-                tint: Theme.txt2;
+                tint: cplus.has-hover ? Theme.accent : Theme.txt2;
             }
         }
 
-        // 返回工作区：无边框图标按钮（与 + 号同样式）+ 新图标
+        Rectangle { horizontal-stretch: 1; }
+
+        // 返回工作区：与右侧窗口操作按钮（46px × 顶栏高度）完全一致的宽高与图标尺寸
         Rectangle {
-            width: 24px;
-            height: 24px;
-            border-radius: 6px;
+            width: 46px;
+            height: parent.height;
+            border-radius: 0px;
             background: back-cta.has-hover ? Theme.raised : transparent;
+            animate background { duration: 110ms; easing: ease-out; }
             back-cta := TouchArea {
                 mouse-cursor: pointer;
                 clicked => { root.goto-workspace(); }
@@ -1004,8 +1023,10 @@ export component CompactTabBar inherits Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 name: "undo";
-                size: 13px;
-                tint: back-cta.has-hover ? Theme.accent : Theme.txt2;
+                size: 14px;
+                stroke-w: 1.35px;
+                tint: back-cta.has-hover ? Theme.txt1 : Theme.txt2;
+                animate tint { duration: 110ms; easing: ease-out; }
             }
         }
     }
@@ -1504,6 +1525,7 @@ export component WorkspacePage inherits Rectangle {
     }
     function status-label(k: int, raw: string) -> string {
         if (raw == "pending-confirm") { return "等待确认"; }
+        if (raw == "confirming") { return "确认中…"; }
         if (raw == "running") { return "执行中"; }
         if (raw == "success") { return "成功"; }
         if (raw == "failed") { return "失败"; }
@@ -1593,21 +1615,21 @@ export component WorkspacePage inherits Rectangle {
             y: 10px;
             width: 36px;
             height: 36px;
-            border-radius: 12px;
-            background: @linear-gradient(135deg, Theme.accent-bright 0%, Theme.accent 100%);
+            border-radius: 11px;
+            background: transparent;
 
+            BrandBadge {
+                x: 0;
+                y: 0;
+                size: 36px;
+                border-color: home-ta.has-hover ? Theme.accent : Theme.accent.with-alpha(0.5);
+                animate border-color { duration: 130ms; easing: ease-out; }
+            }
             home-ta := TouchArea {
                 mouse-cursor: pointer;
                 clicked => { root.back-home(); }
             }
             Tooltip { text: @markdown("返回连接管理首页"); }
-            LogoMark {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: 20px;
-                height: 20px;
-                tint: Theme.on-accent;
-            }
         }
 
         Rectangle {
@@ -1620,9 +1642,9 @@ export component WorkspacePage inherits Rectangle {
 
         VerticalLayout {
             alignment: start;
-            x: 10px;
+            x: 9px;
             y: 64px;
-            width: 32px;
+            width: 34px;
             spacing: 6px;
 
             if root.can_files : SideBtn {
@@ -1713,8 +1735,8 @@ export component WorkspacePage inherits Rectangle {
 
             HorizontalLayout {
                 x: 8px;
-                // 右上角给窗口控制按钮预留 138px
-                width: parent.width - 16px - 138px;
+                // 右上角给窗口控制按钮预留 138px，右侧与 TitleBar 无缝衔接
+                width: parent.width - 8px - 138px;
                 height: parent.height;
                 spacing: 4px;
                 cross-axis-alignment: center;
@@ -1764,6 +1786,19 @@ export component WorkspacePage inherits Rectangle {
                                 background: tab.active ? Theme.raised : (tab-ta.has-hover ? Theme.raised.with-alpha(0.45) : transparent);
                                 border-width: 1px;
                                 border-color: tab.active ? Theme.linehi.with-alpha(0.65) : transparent;
+                                animate background, border-color { duration: 120ms; easing: ease-out; }
+
+                                // 活动标签底边 2px 清爽强调光条
+                                Rectangle {
+                                    x: 10px;
+                                    y: parent.height - 2px;
+                                    width: Math.max(0px, parent.width - 20px);
+                                    height: 2px;
+                                    border-radius: 1px;
+                                    background: Theme.accent;
+                                    opacity: tab.active ? 0.9 : 0.0;
+                                    animate opacity { duration: 140ms; easing: ease-out; }
+                                }
 
                                 tab-ta := TouchArea {
                                     mouse-cursor: pointer;
@@ -1800,7 +1835,6 @@ export component WorkspacePage inherits Rectangle {
                                 Tooltip { text: @markdown("\{tab.name}"); }
 
                                 tab-row := HorizontalLayout {
-                                    alignment: start;
                                     width: parent.width - 20px;
                                     x: 10px;
                                     height: parent.height;
@@ -1814,23 +1848,23 @@ export component WorkspacePage inherits Rectangle {
                                     }
                                     if tab.os == "linux" : Icon {
                                         name: "os-linux";
-                                        size: 12px;
+                                        size: 14px;
                                         tint: tab.active ? Theme.txt2 : Theme.txt3;
                                     }
                                     if tab.os == "windows" : Icon {
                                         name: "os-windows";
-                                        size: 12px;
+                                        size: 14px;
                                         tint: tab.active ? Theme.txt2 : Theme.txt3;
                                     }
                                     if tab.os == "mac" : Icon {
                                         name: "os-mac";
-                                        size: 12px;
+                                        size: 14px;
                                         tint: tab.active ? Theme.txt2 : Theme.txt3;
                                     }
                                     if tab.state != 1 : Rectangle {
-                                        width: 6px;
-                                        height: 6px;
-                                        border-radius: 3px;
+                                        width: 7px;
+                                        height: 7px;
+                                        border-radius: 3.5px;
                                         background: tab.state == 0 ? Theme.warn : (tab.state == 2 ? Theme.danger : Theme.txt3);
                                     }
                                     Text {
@@ -1941,6 +1975,7 @@ export component WorkspacePage inherits Rectangle {
                     height: 28px;
                     border-radius: 7px;
                     background: plus-ta.has-hover ? Theme.raised : transparent;
+                    animate background { duration: 110ms; easing: ease-out; }
                     plus-ta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.new-tab(); }
@@ -1955,11 +1990,7 @@ export component WorkspacePage inherits Rectangle {
                     }
                 }
 
-                Rectangle {
-                    width: 1px;
-                    height: 18px;
-                    background: Theme.line.with-alpha(0.8);
-                }
+                Rectangle { horizontal-stretch: 1; }
 
                 // merge a detached window back into the main workspace
                 if root.detached-window && !root.container-window : Rectangle {
@@ -1969,6 +2000,7 @@ export component WorkspacePage inherits Rectangle {
                     border-width: 1px;
                     border-color: merge-ta.has-hover ? Theme.accent.with-alpha(0.5) : Theme.accent.with-alpha(0.3);
                     background: merge-ta.has-hover ? Theme.accent.with-alpha(0.22) : Theme.accent-dim;
+                    animate background, border-color { duration: 120ms; easing: ease-out; }
 
                     merge-ta := TouchArea {
                         mouse-cursor: pointer;
@@ -1992,12 +2024,13 @@ export component WorkspacePage inherits Rectangle {
                     }
                 }
 
-                // back to connections：无边框返回按钮（与 + 号同样式）+ 新返回图标
-                Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 7px;
+                // back to connections：与右侧窗口操作按钮（46px × 顶栏高度）完全一致的宽高与图标尺寸
+                if !root.container-window : Rectangle {
+                    width: 46px;
+                    height: parent.height;
+                    border-radius: 0px;
                     background: back-ta.has-hover ? Theme.raised : transparent;
+                    animate background { duration: 110ms; easing: ease-out; }
 
                     back-ta := TouchArea {
                         mouse-cursor: pointer;
@@ -2009,7 +2042,9 @@ export component WorkspacePage inherits Rectangle {
                         y: (parent.height - self.height) / 2;
                         name: "undo";
                         size: 14px;
-                        tint: back-ta.has-hover ? Theme.accent : Theme.txt3;
+                        stroke-w: 1.35px;
+                        tint: back-ta.has-hover ? Theme.txt1 : Theme.txt2;
+                        animate tint { duration: 110ms; easing: ease-out; }
                     }
                 }
             }
@@ -2328,46 +2363,10 @@ export component WorkspacePage inherits Rectangle {
                     }
                 }
 
-                // 路径面包屑（点击任一段跳转；树模式在平铺视图跳转）
-                Rectangle {
-                    x: 0;
-                    y: 66px;
-                    width: parent.width;
-                    height: 24px;
-                    background: transparent;
-                    clip: true;
-                    HorizontalLayout {
-                        x: 10px;
-                        width: parent.width - 20px;
-                        height: parent.height;
-                        spacing: 2px;
-                        cross-axis-alignment: center;
-                        alignment: start;
-                        for crumb in root.path-crumbs : Rectangle {
-                            height: 20px;
-                            width: crumb-text.width + 12px;
-                            border-radius: 5px;
-                            background: crumb-ta.has-hover ? Theme.raised : transparent;
-                            crumb-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.file-crumb-selected(crumb.target); }
-                            }
-                            crumb-text := Text {
-                                x: 6px;
-                                y: (parent.height - self.height) / 2;
-                                text: crumb.label;
-                                font-size: 10px * Theme.text-scale;
-                                color: crumb-ta.has-hover ? Theme.accent : Theme.txt2;
-                                overflow: elide;
-                            }
-                        }
-                    }
-                }
-
                 // path bar
                 Rectangle {
                     x: 0;
-                    y: 92px;
+                    y: 68px;
                     width: parent.width;
                     height: 30px;
                     background: transparent;
@@ -2435,7 +2434,7 @@ export component WorkspacePage inherits Rectangle {
                 // filter row
                 Rectangle {
                     x: 0;
-                    y: 124px;
+                    y: 100px;
                     width: parent.width;
                     height: 30px;
                     background: transparent;
@@ -2565,9 +2564,9 @@ export component WorkspacePage inherits Rectangle {
                 // tree / flat list
                 Rectangle {
                     x: 0;
-                    y: 156px;
+                    y: 132px;
                     width: parent.width;
-                    height: parent.height - 156px - 28px;
+                    height: parent.height - 132px - 28px;
                     background: transparent;
                     clip: true;
 
@@ -2655,7 +2654,7 @@ export component WorkspacePage inherits Rectangle {
                             Rectangle {
                                 x: 8px;
                                 y: 1px;
-                                width: root.fw - 16px;
+                                width: Math.max(120px, root.fw - 22px);
                                 height: (Theme.compact ? 24px : 28px) * Theme.layout-scale;
                                 border-radius: 8px;
                                 background: root.os-drag-row == f.index
@@ -2665,6 +2664,7 @@ export component WorkspacePage inherits Rectangle {
                                 border-color: root.os-drag-row == f.index
                                     ? Theme.accent.with-alpha(0.9)
                                     : (f.selected ? Theme.accent.with-alpha(0.6) : transparent);
+                                animate background, border-color { duration: 95ms; easing: ease-out; }
 
                                 frow-ta := TouchArea {
                                     mouse-cursor: pointer;
@@ -3026,81 +3026,12 @@ export component WorkspacePage inherits Rectangle {
                             horizontal-stretch: 1;
                         }
 
-                        // split layout controls
-                        Rectangle {
-                            height: 26px;
-                            width: 78px;
-                            border-radius: 7px;
-                            border-width: 1px;
-                            border-color: Theme.line.with-alpha(0.6);
-                            background: Theme.bg.with-alpha(0.5);
-                            HorizontalLayout {
-                                alignment: start;
-                                x: 2px;
-                                y: 2px;
-                                width: parent.width - 4px;
-                                height: parent.height - 4px;
-                                spacing: 0px;
-                                MiniBtn {
-                                    icon-name: "columns";
-                                    tip: root.graphics ? "图形会话仅支持单窗格" : (root.split-open && root.split-direction == 0 ? "左右分屏（当前）" : "左右分屏");
-                                    active: root.split-open && root.split-direction == 0;
-                                    enabled: !root.graphics;
-                                    btn-size: 24px;
-                                    icon-size: 13px;
-                                    tint: Theme.txt3;
-                                    clicked => { root.pane-leaf-split(root.active-leaf-id, 0); }
-                                }
-                                MiniBtn {
-                                    icon-name: "rows";
-                                    tip: root.graphics ? "图形会话仅支持单窗格" : (root.split-open && root.split-direction == 1 ? "上下分屏（当前）" : "上下分屏");
-                                    active: root.split-open && root.split-direction == 1;
-                                    enabled: !root.graphics;
-                                    btn-size: 24px;
-                                    icon-size: 13px;
-                                    tint: Theme.txt3;
-                                    clicked => { root.pane-leaf-split(root.active-leaf-id, 1); }
-                                }
-                                MiniBtn {
-                                    icon-name: "expand";
-                                    tip: "分离当前窗格到新窗口";
-                                    enabled: !root.graphics && root.active-leaf-id >= 0;
-                                    btn-size: 24px;
-                                    icon-size: 13px;
-                                    tint: Theme.txt3;
-                                    clicked => { root.pane-leaf-detach(root.active-leaf-id); }
-                                }
-                            }
-                        }
-
-                        // session actions
-                        Rectangle {
-                            height: 26px;
-                            width: 78px;
-                            border-radius: 7px;
-                            border-width: 1px;
-                            border-color: Theme.line.with-alpha(0.6);
-                            background: Theme.bg.with-alpha(0.5);
-                            visible: term-col.width > 600px;
-                            HorizontalLayout {
-                                alignment: start;
-                                x: 2px;
-                                y: 2px;
-                                width: parent.width - 4px;
-                                height: parent.height - 4px;
-                                spacing: 0px;
-                                MiniBtn { icon-name: "copy"; tip: "复制当前会话（同配置新开标签）"; btn-size: 24px; icon-size: 13px; tint: Theme.txt3; clicked => { root.session-duplicate(); } }
-                                MiniBtn { icon-name: "network"; tip: "复制当前会话 IP 地址"; btn-size: 24px; icon-size: 13px; tint: Theme.txt3; clicked => { root.session-copy-ip(); } }
-                                MiniBtn { icon-name: "refresh"; tip: "重新连接当前会话（保留标签与分屏，失败可重试）"; btn-size: 24px; icon-size: 13px; tint: Theme.txt3; clicked => { root.session-reconnect(); } }
-                            }
-                        }
-
                         HorizontalLayout {
                             alignment: start;
                             horizontal-stretch: 0;
                             spacing: 6px;
                             cross-axis-alignment: center;
-                            visible: term-col.width > 640px;
+                            visible: term-col.width > 360px;
 
                             // 终端配色快选面板
                             Rectangle {
@@ -3114,6 +3045,7 @@ export component WorkspacePage inherits Rectangle {
                                 background: root.term-picker-open
                                     ? Theme.accent-dim
                                     : (col-ta.has-hover ? Theme.raised : Theme.raised.with-alpha(0.5));
+                                animate background, border-color { duration: 110ms; easing: ease-out; }
                                 col-ta := TouchArea {
                                     mouse-cursor: pointer;
                                     clicked => { root.term-picker-open = !root.term-picker-open; }
@@ -3140,6 +3072,7 @@ export component WorkspacePage inherits Rectangle {
                                 background: root.recording-enabled
                                     ? Theme.danger.with-alpha(0.12)
                                     : (rec-ta.has-hover ? Theme.raised : Theme.raised.with-alpha(0.5));
+                                animate background, border-color { duration: 110ms; easing: ease-out; }
                                 rec-ta := TouchArea {
                                     mouse-cursor: pointer;
                                     clicked => { root.toggle-recording(); }
@@ -3176,50 +3109,6 @@ export component WorkspacePage inherits Rectangle {
                                 color: Theme.danger;
                                 vertical-alignment: center;
                                 overflow: elide;
-                            }
-                            Rectangle {
-                                height: 24px;
-                                width: af-txt.width + 14px;
-                                border-radius: 6px;
-                                border-width: 1px;
-                                border-color: root.agent-forwarding
-                                    ? Theme.accent.with-alpha(0.6)
-                                    : (af-ta.has-hover ? Theme.accent.with-alpha(0.5) : Theme.line.with-alpha(0.6));
-                                background: root.agent-forwarding
-                                    ? Theme.accent-dim
-                                    : (af-ta.has-hover ? Theme.raised : Theme.raised.with-alpha(0.5));
-                                af-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.toggle-agent-forwarding(); }
-                                }
-                                Tooltip { text: @markdown("开启后新建 SSH 连接将启用端口转发（对新建连接生效）"); }
-                                af-txt := Text {
-                                    x: 7px;
-                                    y: (parent.height - self.height) / 2;
-                                    text: root.agent-forwarding ? "端口转发 开" : "端口转发 关";
-                                    font-size: 11px * Theme.text-scale;
-                                    color: root.agent-forwarding ? Theme.accent : Theme.txt3;
-                                }
-                            }
-                            Rectangle {
-                                height: 24px;
-                                width: cf-txt.width + 14px;
-                                border-radius: 6px;
-                                border-width: 1px;
-                                border-color: cf-ta.has-hover ? Theme.accent.with-alpha(0.6) : Theme.line.with-alpha(0.6);
-                                background: cf-ta.has-hover ? Theme.raised : Theme.raised.with-alpha(0.5);
-                                cf-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.term-search-open-request(); }
-                                }
-                                cf-txt := Text {
-                                    x: 7px;
-                                    y: (parent.height - self.height) / 2;
-                                    text: "Ctrl F 搜索";
-                                    font-family: "Consolas";
-                                    font-size: 11px * Theme.text-scale;
-                                    color: cf-ta.has-hover ? Theme.accent : Theme.txt3;
-                                }
                             }
                         }
                     }
@@ -4459,7 +4348,16 @@ export component WorkspacePage inherits Rectangle {
                                         Text { text: "AI 助手"; font-size: 10px * Theme.text-scale; font-weight: 600; color: Theme.txt2; horizontal-stretch: 1; }
                                         if it.streaming : Text { text: "生成中…"; font-size: 9.5px * Theme.text-scale; color: Theme.accent; }
                                     }
-                                    if it.kind == 1 && it.text != "" : Text { text: it.text; font-size: 11.5px * Theme.text-scale; color: Theme.txt1; wrap: word-wrap; }
+                                    if it.kind == 1 && it.text != "" : TextInput {
+                                        text: it.text;
+                                        font-family: Theme.ui-font-family;
+                                        font-size: 11.5px * Theme.text-scale;
+                                        color: Theme.txt1;
+                                        read-only: true;
+                                        single-line: false;
+                                        wrap: word-wrap;
+                                        selection-background-color: Theme.accent.with-alpha(0.32);
+                                    }
                                     if it.kind == 1 && it.text == "" : Text { text: it.streaming ? "正在思考…" : "（无回复内容）"; font-size: 11px * Theme.text-scale; color: Theme.txt3; }
 
                                     if it.kind == 2 : Rectangle {
@@ -4517,7 +4415,6 @@ export component WorkspacePage inherits Rectangle {
                                         }
                                     }
                                     if it.kind == 3 : Text { text: "@ " + (it.tool-server == "" ? "?" : it.tool-server) + (it.call-id == "" ? "" : " · #" + it.call-id); font-family: "Consolas"; font-size: 9.5px * Theme.text-scale; color: Theme.txt3; overflow: elide; }
-                                    if it.kind == 3 && it.args-summary != "" : Text { text: it.args-summary; font-family: "Consolas"; font-size: 9.5px * Theme.text-scale; color: Theme.txt3; wrap: word-wrap; }
                                     if it.kind == 3 && it.pending-confirm : HorizontalLayout {
                                         width: parent.width;
                                         spacing: 6px;
@@ -4525,6 +4422,33 @@ export component WorkspacePage inherits Rectangle {
                                         TActionBtn { label: "允许"; primary: true; clicked => { root.ai-confirm-tool(it.request-id, it.call-id, true); } }
                                         TActionBtn { label: "拒绝"; danger: true; clicked => { root.ai-confirm-tool(it.request-id, it.call-id, false); } }
                                         Text { text: "写/危险操作需确认后执行"; font-size: 9px * Theme.text-scale; color: Theme.txt3; horizontal-stretch: 1; overflow: elide; }
+                                    }
+                                    if it.kind == 3 && it.args-summary != "" : Rectangle {
+                                        width: parent.width;
+                                        height: Math.min(120px, Math.max(24px, 15px * it.args-lines + 10px));
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: Theme.line.with-alpha(0.4);
+                                        background: Theme.input.with-alpha(0.45);
+                                        clip: true;
+                                        args-scroll := ScrollView {
+                                            x: 6px;
+                                            y: 4px;
+                                            width: parent.width - 12px;
+                                            height: parent.height - 8px;
+                                            content-width: self.visible-width;
+                                            content-height: Math.max(self.visible-height, args-preview.preferred-height + 4px);
+                                            vertical-scrollbar-policy: as-needed;
+                                            horizontal-scrollbar-policy: always-off;
+                                            args-preview := Text {
+                                                width: parent.width;
+                                                text: it.args-summary;
+                                                font-family: "Consolas";
+                                                font-size: 9.5px * Theme.text-scale;
+                                                color: Theme.txt3;
+                                                wrap: word-wrap;
+                                            }
+                                        }
                                     }
                                     if it.kind == 3 && it.result-summary != "" : VerticalLayout {
                                             alignment: start;
@@ -4857,7 +4781,7 @@ export component WorkspacePage inherits Rectangle {
                                 mouse-cursor: pointer;
                                 clicked => { root.toggle-agent-forwarding(); }
                             }
-                            Tooltip { text: @markdown("切换端口转发；对新建连接生效"); }
+                            Tooltip { text: @markdown("切换 SSH Agent 转发；对新建连接生效"); }
                             af-card := VerticalLayout {
                                 x: 10px;
                                 y: 8px;
@@ -4869,7 +4793,7 @@ export component WorkspacePage inherits Rectangle {
                                     spacing: 6px;
                                     cross-axis-alignment: center;
                                     Icon { name: "shield"; size: 13px; tint: root.agent-forwarding ? Theme.accent : Theme.txt3; }
-                                    Text { text: "端口转发"; font-size: 11.5px * Theme.text-scale; font-weight: 600; color: Theme.txt1; horizontal-stretch: 1; }
+                                    Text { text: "SSH Agent 转发"; font-size: 11.5px * Theme.text-scale; font-weight: 600; color: Theme.txt1; horizontal-stretch: 1; }
                                     Rectangle {
                                         height: 20px;
                                         width: af-pill.width + 12px;
@@ -4886,7 +4810,7 @@ export component WorkspacePage inherits Rectangle {
                                     }
                                 }
                                 Text {
-                                    text: "开启后新建 SSH 连接将启用端口转发（对新建连接生效）";
+                                    text: "开启后新建 SSH 连接将启用 Agent 转发（对新建连接生效）";
                                     font-size: 10px * Theme.text-scale;
                                     color: Theme.txt3;
                                     wrap: word-wrap;
@@ -5278,6 +5202,7 @@ export component WorkspacePage inherits Rectangle {
                             background: Theme.panel.with-alpha(0.6);
                             VerticalLayout {
                                 alignment: center;
+                                cross-axis-alignment: center;
                                 x: 12px;
                                 y: 8px;
                                 width: parent.width - 24px;
@@ -5331,6 +5256,7 @@ export component WorkspacePage inherits Rectangle {
                                 ? (cta.has-hover ? Theme.accent.with-alpha(0.55) : Theme.line.with-alpha(0.7))
                                 : Theme.line.with-alpha(0.5);
                             background: (c.enterable && cta.has-hover) ? Theme.accent.with-alpha(0.08) : Theme.panel.with-alpha(0.78);
+                            animate background, border-color { duration: 120ms; easing: ease-out; }
                             cta := TouchArea {
                                 mouse-cursor: c.enterable ? pointer : default;
                                 clicked => { if (c.enterable) { root.container-activated(c.source-index); } }
@@ -5392,6 +5318,8 @@ export component WorkspacePage inherits Rectangle {
                                         font-family: "Consolas";
                                         font-size: 9.5px * Theme.text-scale;
                                         color: Theme.txt3;
+                                        max-width: 140px;
+                                        overflow: elide;
                                     }
                                     Text {
                                         text: c.about == "" ? "—" : c.about;
@@ -5442,7 +5370,7 @@ export component WorkspacePage inherits Rectangle {
                         }
 
                         if root.host-targets-ready && root.containers.length > 0 : Text {
-                            text: "单击可进入的容器将在新标签页中连接并自动执行进入命令；探测过程为只读。";
+                            text: "单击可进入的容器将在独立容器浮窗中打开终端并自动执行进入命令；探测过程为只读。";
                             font-size: 9.5px * Theme.text-scale;
                             color: Theme.txt3;
                             wrap: word-wrap;
@@ -5540,6 +5468,7 @@ export component WorkspacePage inherits Rectangle {
                             background: Theme.panel.with-alpha(0.6);
                             VerticalLayout {
                                 alignment: center;
+                                cross-axis-alignment: center;
                                 x: 12px;
                                 y: 8px;
                                 width: parent.width - 24px;

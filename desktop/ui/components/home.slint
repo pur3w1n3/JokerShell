@@ -17,7 +17,10 @@ component ProtoTab inherits Rectangle {
     height: 28px;
     width: tab-row.width + 14px;
     border-radius: 8px;
+    border-width: 1px;
+    border-color: root.active ? Theme.accent.with-alpha(0.32) : (ta.has-hover ? Theme.line.with-alpha(0.65) : transparent);
     background: root.active ? Theme.raised : (ta.has-hover ? Theme.raised.with-alpha(0.5) : transparent);
+    animate background, border-color { duration: 130ms; easing: ease-out; }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -172,6 +175,7 @@ component GroupButton inherits Rectangle {
     height: 32px;
     border-radius: 8px;
     background: item.active ? Theme.accent-dim : (ta.has-hover ? Theme.raised.with-alpha(0.6) : transparent);
+    animate background { duration: 120ms; easing: ease-out; }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -183,13 +187,15 @@ component GroupButton inherits Rectangle {
         }
     }
 
-    if item.active : Rectangle {
+    Rectangle {
         x: 0;
-        y: (parent.height - 16px) / 2;
-        width: 2px;
-        height: 16px;
-        border-radius: 1px;
+        y: (parent.height - self.height) / 2;
+        width: 2.5px;
+        height: item.active ? 16px : 0px;
+        border-radius: 2px;
         background: Theme.accent;
+        opacity: item.active ? 1.0 : 0.0;
+        animate height, opacity { duration: 150ms; easing: ease-out; }
     }
 
     HorizontalLayout {
@@ -353,12 +359,12 @@ export component HomePage inherits Rectangle {
             background: Theme.line.with-alpha(0.8);
         }
 
-        // groups list (scrollable; bottom brand card stays fixed)
+        // groups list (scrollable)
         ScrollView {
             x: 0;
             y: 0;
             width: parent.width;
-            height: max(0px, parent.height - 78px);
+            height: parent.height;
             vertical-scrollbar-policy: as-needed;
             horizontal-scrollbar-policy: always-off;
 
@@ -492,58 +498,6 @@ export component HomePage inherits Rectangle {
             width: parent.width;
             height: 36px;
         }
-
-        // bottom brand card
-        Rectangle {
-            y: parent.height - self.height;
-            width: parent.width;
-            height: 78px;
-
-            Rectangle {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                height: 1px;
-                background: Theme.line.with-alpha(0.6);
-            }
-
-            Rectangle {
-                x: 10px;
-                y: 10px;
-                width: parent.width - 20px;
-                height: 58px;
-                border-radius: 12px;
-                background: Theme.panel.with-alpha(0.6);
-                border-width: 1px;
-                border-color: Theme.line.with-alpha(0.6);
-
-                BrandBadge {
-                    x: 10px;
-                    y: (parent.height - self.height) / 2;
-                    size: 36px;
-                }
-
-                VerticalLayout {
-                    x: 56px;
-                    y: 0;
-                    height: parent.height;
-                    width: parent.width - 62px;
-                    alignment: center;
-                    spacing: 1px;
-
-                    Text {
-                        text: "本地优先 · 凭证加密";
-                        font-size: 11px * Theme.text-scale;
-                        color: Theme.txt3;
-                    }
-                    Text {
-                        text: "保存于本机，不上传";
-                        font-size: 11px * Theme.text-scale;
-                        color: Theme.txt3;
-                    }
-                }
-            }
-        }
     }
 
     // ════════════════ right column ════════════════
@@ -564,8 +518,8 @@ export component HomePage inherits Rectangle {
             background: Theme.panel.with-alpha(0.8);
             backdrop-blur: Theme.blur-bar;
 
-            // 空白区域可拖动窗口（右上角 138px 留给窗口控制按钮）
-            WindowMoveArea {
+            // 空白区域可拖动窗口（无活动会话时右上角 138px 留给窗口控制按钮）
+            if root.session-count == 0 : WindowMoveArea {
                 x: 0;
                 y: 0;
                 width: parent.width - 146px;
@@ -581,25 +535,14 @@ export component HomePage inherits Rectangle {
 
             HorizontalLayout {
                 x: 16px;
-                // 右上角给窗口控制按钮预留 138px
-                width: parent.width - 16px - 146px;
+                // 仅当连接管理页位于窗口顶部（无活动会话）时，右上角才需预留 138px 给窗口控制按钮
+                width: parent.width - 16px - (root.session-count > 0 ? 16px : 146px);
                 height: parent.height;
                 spacing: 10px;
                 cross-axis-alignment: center;
 
-                Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 8px;
-                    background: @linear-gradient(135deg, Theme.accent-bright 0%, Theme.accent 100%);
-
-                    LogoMark {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        width: 16px;
-                        height: 16px;
-                        tint: Theme.on-accent;
-                    }
+                BrandBadge {
+                    size: 28px;
                 }
 
                 Text {
@@ -994,7 +937,7 @@ export component HomePage inherits Rectangle {
                 x: 24px;
                 y: 148px;
                 width: content.width - 48px;
-                height: content.height - 148px - 32px;
+                height: content.height - 148px - 12px;
                 background: transparent;
 
                 if root.rows.length > 0 : ScrollView {
@@ -1002,7 +945,8 @@ export component HomePage inherits Rectangle {
                     y: 0;
                     width: parent.width;
                     height: parent.height;
-                    content-y: -root.scroll-y * 1px;
+                    property <float> synced-scroll-y: root.scroll-y;
+                    changed synced-scroll-y => { self.content-y = -root.scroll-y * 1px; }
                     vertical-scrollbar-policy: as-needed;
                     horizontal-scrollbar-policy: always-off;
 
@@ -1079,13 +1023,24 @@ export component HomePage inherits Rectangle {
                                     : (Theme.light ? #ffffff : Theme.panel.with-alpha(0.8));
                                 border-width: 1px;
                                 border-color: (card-ta.has-hover || root.focused-id == row.id) ? Theme.accent.with-alpha(0.65) : Theme.line.with-alpha(0.8);
-                                // 原版连接卡片悬停：150ms 背景/描边过渡 + 柔和深阴影
-                                animate background { duration: 150ms; easing: ease-out; }
-                                animate border-color { duration: 150ms; easing: ease-out; }
-                                drop-shadow-blur: card-ta.has-hover ? 28px : 0px;
+                                // 原版连接卡片悬停：150ms 背景/描边/阴影过渡 + 左侧协议强调光条
+                                animate background, border-color, drop-shadow-blur, drop-shadow-offset-y { duration: 150ms; easing: ease-out; }
+                                drop-shadow-blur: card-ta.has-hover ? 26px : 0px;
                                 drop-shadow-color: Theme.card-shadow;
-                                drop-shadow-offset-y: card-ta.has-hover ? 10px : 0px;
+                                drop-shadow-offset-y: card-ta.has-hover ? 8px : 0px;
                                 drop-shadow-spread: card-ta.has-hover ? -8px : 0px;
+
+                                // 悬停/键盘聚焦时左侧滑出清爽的协议强调指示条
+                                Rectangle {
+                                    x: 0px;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 3px;
+                                    height: (card-ta.has-hover || root.focused-id == row.id) ? 26px : 0px;
+                                    border-radius: 2px;
+                                    background: Theme.proto-color(row.protocol);
+                                    opacity: (card-ta.has-hover || root.focused-id == row.id) ? 0.9 : 0.0;
+                                    animate height, opacity { duration: 150ms; easing: ease-out; }
+                                }
 
                                 // whole-card click target (sits behind the action buttons)
                                 card-ta := TouchArea {
@@ -1345,8 +1300,9 @@ export component HomePage inherits Rectangle {
                                         width: conn-row.width + 24px;
                                         border-radius: 8px;
                                         background: conn-ta.has-hover ? Theme.accent-bright : Theme.accent;
-                                        // 原版连接按钮：强调色柔光 + 顶部高光
-                                        drop-shadow-blur: 14px;
+                                        opacity: conn-ta.pressed ? 0.88 : 1.0;
+                                        // 原版连接按钮：强调色柔光 + 顶部高光 + 顺滑悬停发光
+                                        drop-shadow-blur: conn-ta.has-hover ? 18px : 12px;
                                         drop-shadow-color: Theme.accent-glow;
                                         drop-shadow-offset-y: 4px;
                                         drop-shadow-spread: -4px;
@@ -1354,6 +1310,7 @@ export component HomePage inherits Rectangle {
                                         inner-shadow-offset-y: 1px;
                                         inner-shadow-blur: 0px;
                                         inner-shadow-spread: 0px;
+                                        animate background, drop-shadow-blur, opacity { duration: 120ms; easing: ease-out; }
 
                                         conn-ta := TouchArea {
                                             mouse-cursor: pointer;
@@ -1643,8 +1600,8 @@ export component HomePage inherits Rectangle {
                             clicked => { root.more-open = false; root.load-workspace(ws); }
                         }
                         HorizontalLayout {
-                            alignment: start;
                             x: 8px;
+                            width: parent.width - 16px;
                             height: parent.height;
                             spacing: 8px;
                             cross-axis-alignment: center;
@@ -1657,43 +1614,6 @@ export component HomePage inherits Rectangle {
                                 overflow: elide;
                             }
                         }
-                    }
-                }
-            }
-
-            // footer status bar (32px) of the home page
-            Rectangle {
-                y: content.height - 32px;
-                height: 32px;
-                width: parent.width;
-                background: transparent;
-
-                Rectangle {
-                    y: 0;
-                    height: 1px;
-                    width: parent.width;
-                    background: Theme.line.with-alpha(0.6);
-                }
-
-                HorizontalLayout {
-                    x: 24px;
-                    y: 0;
-                    width: parent.width - 48px;
-                    height: parent.height;
-                    spacing: 8px;
-                    cross-axis-alignment: center;
-
-                    Icon { name: "shield"; size: 12px; tint: Theme.accent.with-alpha(0.7); }
-                    Text {
-                        text: "本地优先 · 主口令保险库（vault.key 按需解密）";
-                        font-size: 11px * Theme.text-scale;
-                        color: Theme.txt3;
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                    Text {
-                        text: "连接会进入终端工作区";
-                        font-size: 11px * Theme.text-scale;
-                        color: Theme.txt3;
                     }
                 }
             }

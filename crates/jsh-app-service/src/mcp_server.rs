@@ -27,9 +27,8 @@ impl AppBackend {
 #[async_trait]
 impl Backend for AppBackend {
     async fn call_tool(&self, tool: &str, args: &Value, ctx: &CallContext) -> Result<Value> {
-        // 把 runtime 的活动会话同步到 AppState：命令层（AI / scope 判定）读的是它。
-        let active = self.state.runtime.active_session_id().await;
-        *self.state.active_sid.lock().unwrap() = active;
+        // MCP 使用 runtime 内的独立 MCP 默认会话；不要改写 AppState.active_sid
+        // （那是操作员 GUI 的活动会话，修改会影响操作员当前标签/范围判定）。
         mcp_caps::call(&self.state, tool, args, ctx)
             .await
             .map_err(DomainError::user)

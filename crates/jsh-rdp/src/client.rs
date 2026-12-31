@@ -1,10 +1,12 @@
 //! 完整 RDP 客户端（IronRDP 全栈，阻塞式，供 `tokio::task::spawn_blocking` 运行）：
 //!
-//! X.224 协商 → 匿名 TLS（native-tls，接受自签证书）
+//! X.224 协商 → TLS（native-tls，默认校验系统根证书与主机名、最低 TLS 1.2；
+//! 自签/旧 TLS/Standard Security/远端文件剪贴板等通过 per-connection
+//! [`RdpConnectOptions`]（`run_client_with_options`）或兼容环境变量显式配置）
 //! → CredSSP/NLA（域账号 / 本地账号；密码 或 `$NTLM$:<hash>` pass-the-hash，由 sspi 支持）
 //! → 连接序列（许可交换/通道连接/激活）→ ActiveStage 会话循环
-//! （协商到 PROTOCOL_RDP 时自动跳过 TLS/NLA，启用 Standard RDP Security 的
-//! RC4/MAC 加密，由 `ironrdp-rdpsec` 与 vendor 后的 connector/session 共同承载）
+//! （仅在显式 opt-in 且服务端仅支持老协议时才跳过 TLS/NLA，启用 Standard RDP
+//! Security 的 RC4/MAC 加密，由 `ironrdp-rdpsec` 与 vendor 后的 connector/session 共同承载）
 //! （fast/slow-path 解码 → RGBA 帧缓冲）→ fast-path 鼠标/键盘输入。
 //!
 //! 认证由服务器 advertised security protocol 协商决定：NLA(HYBRID) 走 CredSSP；
@@ -29,6 +31,59 @@ fn session_read_timeout() -> Duration {
         .map(|v| v.clamp(1, 100))
         .unwrap_or(10);
     Duration::from_millis(ms)
+}
+
+/// TLS 最低协议版本映射：由 [`RdpConnectOptions::min_tls_version`] 独立控制，
+/// 与证书校验策略解耦（老服务器可用 TLS 1.0/1.1 + 严格证书校验）。
+fn resolve_tls_min_protocol(version: RdpTlsMinVersion) -> native_tls::Protocol {
+    match version {
+        RdpTlsMinVersion::Tls10 => native_tls::Protocol::Tlsv10,
+        RdpTlsMinVersion::Tls11 => native_tls::Protocol::Tlsv11,
+        RdpTlsMinVersion::Tls12 => native_tls::Protocol::Tlsv12,
+        RdpTlsMinVersion::Tls13 => native_tls::Protocol::Tlsv13,
+    }
+}
+
+/// TLS 握手失败的可操作错误：明确提示证书策略与最低 TLS 版本的 profile 选项/environment 变量。
+fn tls_handshake_error_message(
+    host: &str,
+    options: &RdpConnectOptions,
+    detail: impl std::fmt::Display,
+) -> String {
+    let policy_hint = match options.tls_cert_policy {
+        RdpTlsCertPolicy::SystemRoots => format!(
+            "若目标使用自签名/不受信任证书（或 IP 主机名不匹配），请在连接配置启用「接受自签名/不受信任证书」（选项 {PROFILE_OPTION_TLS_CERT_POLICY}=acceptInvalid，或环境变量 {ENV_ALLOW_INSECURE_TLS}=1）"
+        ),
+        RdpTlsCertPolicy::AcceptInvalid => format!(
+            "当前已启用接受自签名/不受信任证书策略（{PROFILE_OPTION_TLS_CERT_POLICY}=acceptInvalid）"
+        ),
+    };
+    let min_hint = match options.min_tls_version {
+        RdpTlsMinVersion::Tls12 | RdpTlsMinVersion::Tls13 => format!(
+            "若服务器仅支持 TLS 1.0/1.1（旧版 Windows），请在连接配置降低最低 TLS 版本（选项 {PROFILE_OPTION_TLS_MIN}=1.0，或环境变量 {ENV_TLS_MIN}=1.0）"
+        ),
+        _ => format!(
+            "当前已允许 TLS 1.0/1.1（{PROFILE_OPTION_TLS_MIN}={}）",
+            options.min_tls_version.as_str()
+        ),
+    };
+    format!(
+        "TLS 握手失败（{host}）: {detail}；{policy_hint}；{min_hint}（当前证书策略={}，最低 TLS={}）",
+        options.tls_cert_policy.as_str(),
+        options.min_tls_version.as_str()
+    )
+}
+
+/// 服务器疑似仅支持 Standard RDP Security 且未启用回退时的可操作错误提示。
+fn standard_security_error_message(err: &DomainError) -> String {
+    format!(
+        "{err}；服务器疑似仅支持旧式 Standard RDP Security（PROTOCOL_RDP）。默认禁止降级以防中间人；请在连接配置启用「允许 Standard Security 回退」（选项 {PROFILE_OPTION_ALLOW_STANDARD_SECURITY}=true，或环境变量 {ENV_ALLOW_STANDARD_SECURITY}=1）后重试"
+    )
+}
+
+/// 预检取消：连接/握手阶段也可被可靠关闭（不依赖可能已满的输入队列）。
+fn cancel_requested(token: Option<&RdpCancelToken>) -> bool {
+    token.is_some_and(RdpCancelToken::is_cancelled)
 }
 
 /// 延迟诊断开关：`JSH_RDP_LATENCY=1` 时记录输入排队与帧端到端耗时。
@@ -66,6 +121,7 @@ fn egfx_enabled() -> bool {
     })
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -106,6 +162,12 @@ use jsh_core::{DomainError, InputEvent, Result};
 
 use crate::clipboard::{ClipboardSignal, JshClipboardBackend};
 use crate::gfx::{AvcGfxHandler, AvcRuntimeState, DecodePolicy, GfxH264Decoder};
+use crate::options::{
+    RdpCancelToken, RdpConnectOptions, RdpTlsCertPolicy, RdpTlsMinVersion,
+    ENV_ALLOW_INSECURE_TLS, ENV_ALLOW_STANDARD_SECURITY, ENV_TLS_MIN,
+    PROFILE_OPTION_ALLOW_STANDARD_SECURITY, PROFILE_OPTION_REACTIVATION_TIMEOUT_SECS,
+    PROFILE_OPTION_TLS_CERT_POLICY, PROFILE_OPTION_TLS_MIN,
+};
 use rand::seq::IndexedRandom;
 use rand::Rng;
 use tokio::sync::mpsc;
@@ -268,8 +330,20 @@ pub struct RdpClientParams {
 }
 
 /// 启动完整 RDP 客户端会话（阻塞线程运行，事件经 mpsc 报告）。
+///
+/// 使用 [`RdpConnectOptions::default()`]（读取既有环境变量，保持向后兼容）。
+/// 运行时/命令层需要按连接配置控制证书策略、Standard Security 回退、远端文件
+/// 剪贴板或可靠取消时，请改用 [`run_client_with_options`]。
 pub async fn run_client(params: RdpClientParams) -> Result<()> {
-    tokio::task::spawn_blocking(move || run_blocking(params))
+    run_client_with_options(params, RdpConnectOptions::default()).await
+}
+
+/// 启动完整 RDP 客户端会话，并显式传入每连接选项。
+pub async fn run_client_with_options(
+    params: RdpClientParams,
+    options: RdpConnectOptions,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || run_blocking(params, options))
         .await
         .map_err(|e| DomainError::network("rdp", format!("RDP 任务中止: {e}"), false))?
 }
@@ -278,16 +352,22 @@ fn conn_err(context: &str, e: ironrdp_connector::ConnectorError) -> DomainError 
     DomainError::protocol("rdp", format!("{context}: {e}"))
 }
 
-/// 增强安全（TLS/NLA）协商失败且看起来是目标只支持 PROTOCOL_RDP 时，
-/// 用 Standard security（RC4）重试一次；其余错误直接上报。
+/// 错误文本是否明确指向服务器只支持 PROTOCOL_RDP（Standard RDP Security）。
+///
+/// 不匹配通用「连接发起阶段失败」等协商/网络错误：那类错误绝不允许触发
+/// 自动关闭 TLS/NLA 的降级重试。
 fn looks_like_standard_security_only(err: &DomainError) -> bool {
     let text = err.to_string();
     text.contains("Standard RDP Security")
         || text.contains("standard RDP security")
         || text.contains("SSL_NOT_ALLOWED_BY_SERVER")
         || text.contains("client advertised")
-        // 老服务器可能在 X.224 协商阶段就以非标准响应/断开拒绝增强安全。
-        || text.contains("连接发起阶段失败")
+}
+
+/// 是否应在本次错误后重试 Standard RDP Security：
+/// 必须同时满足用户显式 opt-in 且错误明确指向服务器仅支持 Standard security。
+fn should_retry_standard_security(opt_in: bool, err: &DomainError) -> bool {
+    opt_in && looks_like_standard_security_only(err)
 }
 
 /// tokio mpsc 输入 → 会话循环共享队列的桥。
@@ -298,6 +378,8 @@ fn looks_like_standard_security_only(err: &DomainError) -> bool {
 /// 不会像旧实现那样每次连接遗留一个永久阻塞的线程。
 struct InputBridge {
     queue: Arc<Mutex<VecDeque<RdpInput>>>,
+    /// 收到过 Close（独立于队列位置；重激活/握手阶段用于轮询取消）。
+    close_requested: Arc<AtomicBool>,
     shutdown_tx: std::sync::mpsc::Sender<RdpInput>,
     forwarder: tokio::task::JoinHandle<()>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -306,13 +388,18 @@ struct InputBridge {
 impl InputBridge {
     fn start(input_rx: mpsc::Receiver<RdpInput>) -> Self {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let close_requested = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<RdpInput>();
 
         let worker_queue = Arc::clone(&queue);
+        let worker_close = Arc::clone(&close_requested);
         let worker = std::thread::spawn(move || {
             while let Ok(ev) = shutdown_rx.recv() {
                 if matches!(ev, RdpInput::Shutdown) {
                     break;
+                }
+                if matches!(ev, RdpInput::Close) {
+                    worker_close.store(true, Ordering::SeqCst);
                 }
                 let Ok(mut q) = worker_queue.lock() else {
                     break;
@@ -365,6 +452,7 @@ impl InputBridge {
 
         Self {
             queue,
+            close_requested,
             shutdown_tx,
             forwarder,
             worker: Some(worker),
@@ -373,6 +461,11 @@ impl InputBridge {
 
     fn pop(&self) -> Option<RdpInput> {
         self.queue.lock().ok().and_then(|mut q| q.pop_front())
+    }
+
+    /// 是否已通过输入桥收到 Close（供重激活等阻塞等待阶段轮询）。
+    fn close_requested(&self) -> bool {
+        self.close_requested.load(Ordering::SeqCst)
     }
 
     /// 是否还有待消费输入：一帧处理完后据此立刻回到循环顶部，而不是先阻塞读下一帧。
@@ -409,7 +502,7 @@ impl Drop for InputBridge {
 }
 
 /// 运行完整会话（阻塞，直到断开/出错）。
-fn run_blocking(params: RdpClientParams) -> Result<()> {
+fn run_blocking(params: RdpClientParams, options: RdpConnectOptions) -> Result<()> {
     // 输入桥只创建一次：先尝试 TLS/NLA，协商失败且疑似目标仅支持
     // PROTOCOL_RDP 时，用同一输入桥重试 Standard security（RC4）连接。
     let bridge = InputBridge::start(params.input_rx);
@@ -428,14 +521,18 @@ fn run_blocking(params: RdpClientParams) -> Result<()> {
             params.share.as_ref(),
             &params.event_tx,
             &bridge,
+            &options,
             standard,
         )
     };
 
+    let allow_standard_fallback = options.allow_standard_security_fallback;
     match attempt(false) {
         Ok(()) => Ok(()),
-        Err(enhanced_err) if looks_like_standard_security_only(&enhanced_err) => {
-            info!("RDP 服务器疑似仅支持 Standard security，改用 PROTOCOL_RDP 重试: {enhanced_err}");
+        Err(enhanced_err)
+            if should_retry_standard_security(allow_standard_fallback, &enhanced_err) =>
+        {
+            info!("RDP 服务器仅支持 Standard security（已显式允许降级），改用 PROTOCOL_RDP 重试: {enhanced_err}");
             match attempt(true) {
                 Ok(()) => Ok(()),
                 Err(standard_err) => Err(DomainError::protocol(
@@ -444,6 +541,10 @@ fn run_blocking(params: RdpClientParams) -> Result<()> {
                 )),
             }
         }
+        // 疑似仅支持 Standard security 但未启用回退：给出可操作提示而不是原始隐晦错误。
+        Err(enhanced_err) if looks_like_standard_security_only(&enhanced_err) => Err(
+            DomainError::protocol("rdp", standard_security_error_message(&enhanced_err)),
+        ),
         Err(e) => Err(e),
     }
 }
@@ -464,8 +565,14 @@ fn run_attempt(
     share: Option<&crate::rdpdr::ResolvedShare>,
     event_tx: &mpsc::Sender<RdpEvent>,
     bridge: &InputBridge,
+    options: &RdpConnectOptions,
     standard_security: bool,
 ) -> Result<()> {
+    let cancel_token = options.cancel_token.clone();
+    if cancel_requested(cancel_token.as_ref()) {
+        let _ = event_tx.try_send(RdpEvent::Terminated("用户断开".into()));
+        return Ok(());
+    }
     // ── 1. TCP ──
     // 带超时的连接：目标离线时不必等满系统默认 TCP 超时（约 21 秒）才给反馈。
     let addrs: Vec<SocketAddr> = (host, port)
@@ -546,7 +653,11 @@ fn run_attempt(
     // ── CLIPRDR 剪贴板静态通道（文本双向）──
     // 后端回调不能直接操作 SVC 处理器，通过 std channel 把动作送回会话主循环。
     let (clip_signal_tx, clip_signal_rx) = std::sync::mpsc::channel::<ClipboardSignal>();
-    let backend = JshClipboardBackend::new(clip_signal_tx.clone(), event_tx.clone());
+    let backend = JshClipboardBackend::new(
+        clip_signal_tx.clone(),
+        event_tx.clone(),
+        options.clipboard,
+    );
     let cliprdr = CliprdrClient::new(Box::new(backend));
     connector = connector.with_static_channel(cliprdr);
 
@@ -646,28 +757,41 @@ fn run_attempt(
             Vec::new(),
         )
     } else {
-        // Windows 用 native-tls/SChannel，显式放开协议版本以兼容老 Win7。
-        let mut nb = native_tls::TlsConnector::builder();
-        nb.danger_accept_invalid_certs(true)
-            .danger_accept_invalid_hostnames(true);
-        // 最低版本默认 TLS1.0（兼容老 Win7 的 SChannel），可用 RDP_TLS_MIN 覆盖。
+        if cancel_requested(cancel_token.as_ref()) {
+            let _ = event_tx.try_send(RdpEvent::Terminated("用户断开".into()));
+            return Ok(());
+        }
+        // 证书校验策略与最低 TLS 版本独立配置：
+        // - 默认严格校验系统根证书与主机名；仅在连接配置/环境变量显式 opt-in
+        //   （RdpTlsCertPolicy::AcceptInvalid / JSH_RDP_ALLOW_INSECURE_TLS=1）时关闭；
+        // - 最低版本默认 TLS 1.2；显式设置为 1.0/1.1 时即使保持严格校验也生效
+        //   （兼容使用受信任证书的旧服务器）。
         // 最高版本不设上限：由系统协商到支持的最高版本（Win10+/OpenSSL 3 可用 TLS1.3，
         // 老系统自动落到 1.2），避免硬编码 1.2 浪费现代服务端的能力。
-        let min_ver = std::env::var("RDP_TLS_MIN").unwrap_or_default();
-        let min = match min_ver.as_str() {
-            "1.1" => Some(native_tls::Protocol::Tlsv11),
-            "1.2" => Some(native_tls::Protocol::Tlsv12),
-            "1.3" => Some(native_tls::Protocol::Tlsv13),
-            _ => Some(native_tls::Protocol::Tlsv10),
-        };
-        nb.min_protocol_version(min);
+        let allow_insecure = options.tls_cert_policy == RdpTlsCertPolicy::AcceptInvalid;
+        let mut nb = native_tls::TlsConnector::builder();
+        if allow_insecure {
+            warn!(
+                "RDP TLS 证书/主机名校验已通过连接选项或环境变量 {ENV_ALLOW_INSECURE_TLS} 显式关闭（不安全，仅限受信任环境）"
+            );
+            nb.danger_accept_invalid_certs(true)
+                .danger_accept_invalid_hostnames(true);
+        }
+        let min = resolve_tls_min_protocol(options.min_tls_version);
+        nb.min_protocol_version(Some(min));
         nb.max_protocol_version(None);
-        let tls_connector = nb
-            .build()
-            .map_err(|e| DomainError::protocol("rdp", format!("TLS 配置失败: {e}")))?;
+        let tls_connector = nb.build().map_err(|e| {
+            DomainError::protocol(
+                "rdp",
+                format!(
+                    "TLS 配置失败: {e}；请检查连接配置的最低 TLS 版本（选项 {PROFILE_OPTION_TLS_MIN} / 环境变量 {ENV_TLS_MIN}，当前 {}）",
+                    options.min_tls_version.as_str()
+                ),
+            )
+        })?;
         let tls = tls_connector
             .connect(host, raw_stream)
-            .map_err(|e| DomainError::protocol("rdp", format!("TLS 握手失败: {e}")))?;
+            .map_err(|e| DomainError::protocol("rdp", tls_handshake_error_message(host, options, e)))?;
         // 服务器叶子证书 → 服务器公钥（CredSSP 绑定所需）。
         let cert_der = tls
             .peer_certificate()
@@ -791,8 +915,14 @@ fn run_attempt(
     let session_started = Instant::now();
     let mut last_rdpdr_poll = Instant::now();
     let mut share_watchdog_done = share_stats.is_none();
+    let reactivation_timeout = options.reactivation_timeout;
 
     loop {
+        // 可靠关闭/取消：取消令牌（即使输入队列已满）与输入桥 Close 标记均在
+        // 每轮循环顶部检查，读超时（默认 10ms）保证空闲桌面也能及时响应。
+        if cancel_requested(cancel_token.as_ref()) || bridge.close_requested() {
+            return graceful_disconnect(&mut active_stage, &mut framed, event_tx);
+        }
         // 消费输入队列（非阻塞）。
         while let Some(ev) = bridge.pop() {
             // 诊断变体先还原成普通输入，顺带记录从 Tauri 命令到会话处理的等待。
@@ -914,12 +1044,7 @@ fn run_attempt(
                     }
                 }
                 RdpInput::Close => {
-                    let outputs = active_stage
-                        .graceful_shutdown()
-                        .map_err(|e| DomainError::protocol("rdp", format!("优雅断开失败: {e}")))?;
-                    write_response_frames(&mut framed, &outputs)?;
-                    let _ = event_tx.blocking_send(RdpEvent::Terminated("用户断开".into()));
-                    return Ok(());
+                    return graceful_disconnect(&mut active_stage, &mut framed, event_tx);
                 }
                 RdpInput::Input(ie) => {
                     // 诊断：鼠标按钮事件频率低，记录以确认前端输入确实到达 RDP 会话循环。
@@ -1230,27 +1355,37 @@ fn run_attempt(
                     // 桌面尺寸/会话可能变化，旧的待重发区域不再可信。
                     pending_repaint = None;
                     rects.clear();
-                    run_reactivation(
+                    match run_reactivation(
                         &mut framed,
                         &mut active_stage,
                         &activation_factory,
                         &mut image,
                         &mut fast_path_input_ok,
-                    )?;
-                    // 重激活后帧缓冲是全新的（尺寸也可能变了）：补一次全帧，
-                    // 否则服务端只发局部更新时前端会残留旧尺寸/旧内容。
-                    if image.width() > 0 && image.height() > 0 {
-                        let full = InclusiveRectangle {
-                            left: 0,
-                            top: 0,
-                            right: image.width() - 1,
-                            bottom: image.height() - 1,
-                        };
-                        if !try_emit_frame(event_tx, &image, &full) {
-                            pending_repaint = Some(full);
+                        bridge,
+                        cancel_token.as_ref(),
+                        reactivation_timeout,
+                    )? {
+                        ReactivationOutcome::Completed => {
+                            // 重激活后帧缓冲是全新的（尺寸也可能变了）：补一次全帧，
+                            // 否则服务端只发局部更新时前端会残留旧尺寸/旧内容。
+                            if image.width() > 0 && image.height() > 0 {
+                                let full = InclusiveRectangle {
+                                    left: 0,
+                                    top: 0,
+                                    right: image.width() - 1,
+                                    bottom: image.height() - 1,
+                                };
+                                if !try_emit_frame(event_tx, &image, &full) {
+                                    pending_repaint = Some(full);
+                                }
+                            }
+                            info!("重激活序列完成，会话继续");
+                        }
+                        ReactivationOutcome::Cancelled => {
+                            info!("重激活期间收到关闭/取消请求，优雅断开");
+                            return graceful_disconnect(&mut active_stage, &mut framed, event_tx);
                         }
                     }
-                    info!("重激活序列完成，会话继续");
                 }
                 _ => {}
             }
@@ -1372,37 +1507,126 @@ fn pack_rows(src: &[u8], stride: usize, row_bytes: usize, rows: usize) -> Vec<u8
     out
 }
 
+/// 重激活结果：正常完成，或因用户关闭/取消而中止（调用方负责优雅断开）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReactivationOutcome {
+    Completed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReactivationAbort {
+    CloseRequested,
+    Cancelled,
+    TimedOut,
+}
+
+/// 重激活等待阶段的可取消/超时监视器（每轮读超时都会轮询）。
+struct ReactivationWatch<'a> {
+    deadline: Instant,
+    bridge: &'a InputBridge,
+    cancel_token: Option<&'a RdpCancelToken>,
+}
+
+impl<'a> ReactivationWatch<'a> {
+    fn new(
+        timeout: Duration,
+        bridge: &'a InputBridge,
+        cancel_token: Option<&'a RdpCancelToken>,
+    ) -> Self {
+        Self {
+            deadline: Instant::now() + timeout,
+            bridge,
+            cancel_token,
+        }
+    }
+
+    fn check(&self) -> Option<ReactivationAbort> {
+        if cancel_requested(self.cancel_token) {
+            return Some(ReactivationAbort::Cancelled);
+        }
+        if self.bridge.close_requested() {
+            return Some(ReactivationAbort::CloseRequested);
+        }
+        if Instant::now() >= self.deadline {
+            return Some(ReactivationAbort::TimedOut);
+        }
+        None
+    }
+}
+
 /// 执行 Deactivation-Reactivation Sequence（MS-RDPBCGR 2.2.6.1）。
 ///
 /// 服务器发送 Deactivate-All 后，会重新发起一轮能力交换（新的 share_id、桌面尺寸、
 /// 输入能力集）。这里同步驱动 `ConnectionActivationSequence` 直到 `Finalized`，再把
 /// 协商结果应用回 `ActiveStage`（reactivate）并重建帧缓冲。
 ///
-/// 读操作沿用会话的短读超时：超时只说明这一轮还没数据，继续等即可。
+/// 读操作沿用会话的短读超时（默认 10ms），每次读超时都轮询取消令牌/Close 并检查
+/// 整体超时，避免服务器停滞重激活时无限循环；Close/取消时返回
+/// [`ReactivationOutcome::Cancelled`] 由主循环优雅断开。
+#[allow(clippy::too_many_arguments)]
 fn run_reactivation<S>(
     framed: &mut brd::Framed<S>,
     active_stage: &mut ActiveStage,
     activation_factory: &ConnectionActivationFactory,
     image: &mut DecodedImage,
     fast_path_input_ok: &mut bool,
-) -> Result<()>
+    bridge: &InputBridge,
+    cancel_token: Option<&RdpCancelToken>,
+    timeout: Duration,
+) -> Result<ReactivationOutcome>
 where
     S: std::io::Read + std::io::Write,
 {
     let mut sequence = activation_factory.create();
     let mut buf = WriteBuf::new();
+    let watch = ReactivationWatch::new(timeout, bridge, cancel_token);
 
     loop {
+        match watch.check() {
+            Some(ReactivationAbort::CloseRequested | ReactivationAbort::Cancelled) => {
+                return Ok(ReactivationOutcome::Cancelled);
+            }
+            Some(ReactivationAbort::TimedOut) => {
+                return Err(DomainError::network(
+                    "rdp",
+                    format!(
+                        "重激活超时（{} 秒内服务器未完成能力交换）；可在连接配置调高 {PROFILE_OPTION_REACTIVATION_TIMEOUT_SECS} 后重试",
+                        timeout.as_secs()
+                    ),
+                    true,
+                ));
+            }
+            None => {}
+        }
         buf.clear();
         let written = if let Some(hint) = sequence.next_pdu_hint() {
-            // 读超时不是错误：期间没有新 PDU 就继续等，保持会话可取消语义。
+            // 读超时不是错误：期间没有新 PDU 就继续等，但必须轮询取消与整体超时。
             let pdu = loop {
+                match watch.check() {
+                    Some(ReactivationAbort::CloseRequested | ReactivationAbort::Cancelled) => {
+                        return Ok(ReactivationOutcome::Cancelled);
+                    }
+                    Some(ReactivationAbort::TimedOut) => {
+                        return Err(DomainError::network(
+                            "rdp",
+                            format!(
+                                "重激活超时（{} 秒内服务器未完成能力交换）；可在连接配置调高 {PROFILE_OPTION_REACTIVATION_TIMEOUT_SECS} 后重试",
+                                timeout.as_secs()
+                            ),
+                            true,
+                        ));
+                    }
+                    None => {}
+                }
                 match framed.read_by_hint(hint) {
                     Ok(pdu) => break pdu,
                     Err(e)
                         if matches!(
                             e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
                         ) =>
                     {
                         continue;
@@ -1464,7 +1688,7 @@ where
                     "重激活完成: share={share_id} desktop={}x{} fast_path_input={}",
                     desktop_size.width, desktop_size.height, *fast_path_input_ok
                 );
-                return Ok(());
+                return Ok(ReactivationOutcome::Completed);
             }
             ConnectionActivationState::Redirected { .. } => {
                 return Err(DomainError::protocol(
@@ -1481,6 +1705,20 @@ where
             _ => {}
         }
     }
+}
+
+/// 优雅关闭会话（用户 Close / 取消 / 重激活期间取消共用）。
+fn graceful_disconnect(
+    active_stage: &mut ActiveStage,
+    framed: &mut brd::Framed<impl std::io::Read + std::io::Write>,
+    event_tx: &mpsc::Sender<RdpEvent>,
+) -> Result<()> {
+    let outputs = active_stage
+        .graceful_shutdown()
+        .map_err(|e| DomainError::protocol("rdp", format!("优雅断开失败: {e}")))?;
+    write_response_frames(framed, &outputs)?;
+    let _ = event_tx.blocking_send(RdpEvent::Terminated("用户断开".into()));
+    Ok(())
 }
 
 /// 将 CLIPRDR SVC 消息编码为网络帧并写出（与输入帧共用同一个 Framed）。
@@ -1852,17 +2090,119 @@ mod tests {
     }
 
     #[test]
-    fn standard_only_errors_trigger_fallback() {
-        let err = DomainError::protocol(
+    fn standard_only_errors_require_explicit_opt_in() {
+        let specific = DomainError::protocol(
             "rdp",
             "连接发起阶段失败: server only supports Standard RDP Security",
         );
-        assert!(looks_like_standard_security_only(&err));
+        assert!(looks_like_standard_security_only(&specific));
+        // 未显式 opt-in 时即使错误明确也不得自动降级。
+        assert!(!should_retry_standard_security(false, &specific));
+        assert!(should_retry_standard_security(true, &specific));
+
+        // 通用「连接发起阶段失败」绝不能触发降级（即使 opt-in）。
+        let generic = DomainError::protocol("rdp", "连接发起阶段失败: connection reset by peer");
+        assert!(!looks_like_standard_security_only(&generic));
+        assert!(!should_retry_standard_security(false, &generic));
+        assert!(!should_retry_standard_security(true, &generic));
+
         assert!(!looks_like_standard_security_only(&DomainError::network(
             "rdp",
             "connection refused",
             true
         )));
+    }
+
+    #[test]
+    fn tls_min_protocol_maps_all_versions_independently_of_cert_policy() {
+        assert!(matches!(
+            resolve_tls_min_protocol(RdpTlsMinVersion::Tls10),
+            native_tls::Protocol::Tlsv10
+        ));
+        assert!(matches!(
+            resolve_tls_min_protocol(RdpTlsMinVersion::Tls11),
+            native_tls::Protocol::Tlsv11
+        ));
+        assert!(matches!(
+            resolve_tls_min_protocol(RdpTlsMinVersion::Tls12),
+            native_tls::Protocol::Tlsv12
+        ));
+        assert!(matches!(
+            resolve_tls_min_protocol(RdpTlsMinVersion::Tls13),
+            native_tls::Protocol::Tlsv13
+        ));
+        // 默认选项：严格证书 + TLS 1.2。
+        let defaults = RdpConnectOptions::default();
+        assert_eq!(defaults.tls_cert_policy, RdpTlsCertPolicy::SystemRoots);
+        assert_eq!(defaults.min_tls_version, RdpTlsMinVersion::Tls12);
+    }
+
+    #[test]
+    fn tls_handshake_error_mentions_profile_options_and_env() {
+        let strict = RdpConnectOptions::default();
+        let msg = tls_handshake_error_message("10.0.0.5", &strict, "certificate verify failed");
+        assert!(msg.contains("TLS 握手失败"), "{msg}");
+        assert!(msg.contains("rdp_tls_cert_policy=acceptInvalid"), "{msg}");
+        assert!(msg.contains("JSH_RDP_ALLOW_INSECURE_TLS=1"), "{msg}");
+        assert!(msg.contains("rdp_tls_min=1.0"), "{msg}");
+        assert!(msg.contains("RDP_TLS_MIN=1.0"), "{msg}");
+
+        let insecure = RdpConnectOptions {
+            tls_cert_policy: RdpTlsCertPolicy::AcceptInvalid,
+            min_tls_version: RdpTlsMinVersion::Tls10,
+            ..RdpConnectOptions::default()
+        };
+        let msg = tls_handshake_error_message("10.0.0.5", &insecure, "protocol version");
+        assert!(msg.contains("acceptInvalid"), "{msg}");
+        assert!(msg.contains("当前已允许 TLS 1.0/1.1"), "{msg}");
+    }
+
+    #[test]
+    fn standard_security_error_hint_mentions_profile_option_and_env() {
+        let err = DomainError::protocol(
+            "rdp",
+            "连接发起阶段失败: server only supports Standard RDP Security",
+        );
+        let msg = standard_security_error_message(&err);
+        assert!(msg.contains("rdp_allow_standard_security=true"), "{msg}");
+        assert!(msg.contains("JSH_RDP_ALLOW_STANDARD_SECURITY=1"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn reactivation_watch_reports_cancel_close_and_timeout() {
+        let (_tx, rx) = mpsc::channel(8);
+        let bridge = InputBridge::start(rx);
+
+        // 超时（零超时立即触发）。
+        let watch = ReactivationWatch::new(Duration::ZERO, &bridge, None);
+        assert_eq!(watch.check(), Some(ReactivationAbort::TimedOut));
+
+        // 取消令牌优先于超时。
+        let token = RdpCancelToken::new();
+        token.cancel();
+        let watch = ReactivationWatch::new(Duration::from_secs(30), &bridge, Some(&token));
+        assert_eq!(watch.check(), Some(ReactivationAbort::Cancelled));
+
+        // 输入桥 Close 标记。
+        let (tx, rx) = mpsc::channel(8);
+        let mut bridge = InputBridge::start(rx);
+        tx.send(RdpInput::Close).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !bridge.close_requested() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(bridge.close_requested(), "Close 应设置可靠关闭标记");
+        let watch = ReactivationWatch::new(Duration::from_secs(30), &bridge, None);
+        assert_eq!(watch.check(), Some(ReactivationAbort::CloseRequested));
+        assert!(bridge.stop());
+    }
+
+    #[tokio::test]
+    async fn reactivation_watch_within_deadline_is_not_aborted() {
+        let (_tx, rx) = mpsc::channel(8);
+        let bridge = InputBridge::start(rx);
+        let watch = ReactivationWatch::new(Duration::from_secs(30), &bridge, None);
+        assert_eq!(watch.check(), None);
     }
 
     #[tokio::test]

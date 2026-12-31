@@ -449,7 +449,14 @@ fn modal_open(st: &Inner) -> bool {
         || st.confirm_open
         || st.file_editor_open
         || st.command_open
+        || st.picker_open
+        || st.shortcuts_help_open
+        || st.server_mod_open
+        || st.update_modal_open
+        || st.vault_mode_is_uninitialized()
         || st.right_panel_input_focused
+        || st.file_panel_input_focused
+        || st.file_path_input_focused
 }
 
 fn search_open_in_slot(st: &Inner, slot: usize) -> bool {
@@ -492,9 +499,26 @@ pub fn reset_active_zoom(ui: &AppWindow, st: &mut Inner) {
     tick(ui, st);
 }
 
+/// 当前焦点窗格对应的会话索引；无 pane 树时回退到活动标签。
+pub(crate) fn focused_terminal_session_index(st: &Inner) -> Option<usize> {
+    let has_panes = st
+        .active_index()
+        .and_then(|i| st.sessions.get(i))
+        .and_then(|s| s.panes.as_ref())
+        .is_some();
+    if has_panes {
+        st.active_pane_index()
+    } else {
+        st.active_index()
+    }
+}
+
 /// 向当前焦点终端逐字符输入一行文本并回车（文件面板「在终端进入此目录」等）。
 pub fn send_line_to_active(ui: &AppWindow, st: &mut Inner, line: &str) {
-    let Some(term) = active_terminal(st) else {
+    let Some(idx) = focused_terminal_session_index(st) else {
+        return;
+    };
+    let Some(term) = st.sessions.get(idx).and_then(|s| s.terminal.clone()) else {
         return;
     };
     let mut events: Vec<InputEvent> = Vec::new();
@@ -509,6 +533,33 @@ pub fn send_line_to_active(ui: &AppWindow, st: &mut Inner, line: &str) {
     request_focus(st);
     st.terminal_mgr.dirty = true;
     tick(ui, st);
+}
+
+/// 仅当焦点窗格终端属于 `expected_tab_id` 对应会话时才发送命令，防止分屏/多标签下
+/// 把当前文件面板的 `cd /d` / POSIX 路径错误发给另一协议或另一主机的终端。
+pub fn send_line_to_active_session(
+    ui: &AppWindow,
+    st: &mut Inner,
+    expected_tab_id: i32,
+    line: &str,
+) -> Result<(), String> {
+    let Some(focused_idx) = focused_terminal_session_index(st) else {
+        return Err("当前焦点窗格没有可用的终端".into());
+    };
+    let Some(session) = st.sessions.get(focused_idx) else {
+        return Err("当前焦点窗格没有可用的终端".into());
+    };
+    if session.id != expected_tab_id {
+        return Err(
+            "当前焦点窗格属于其它会话，已阻止发送当前文件面板的路径；请先聚焦当前标签的终端窗格"
+                .into(),
+        );
+    }
+    if session.graphics() || session.terminal.is_none() {
+        return Err("当前焦点窗格没有可用的终端".into());
+    }
+    send_line_to_active(ui, st, line);
+    Ok(())
 }
 
 /// 把文本粘贴进当前焦点终端（右键菜单/粘贴快捷键/多行粘贴确认框共用）。
@@ -1590,6 +1641,28 @@ pub fn handle_host_input(
     }
     if crate::app::handle_global_host_key(ui, st, key, modifiers, *meta) {
         return true;
+    }
+    if st.picker_open {
+        match key {
+            Key::Escape => {
+                crate::app::close_connection_picker(ui, st, true);
+                return true;
+            }
+            Key::Up => {
+                crate::app::move_picker_selection(ui, st, -1);
+                return true;
+            }
+            Key::Down => {
+                crate::app::move_picker_selection(ui, st, 1);
+                return true;
+            }
+            Key::Enter => {
+                let sel = st.picker_selected as i32;
+                crate::app::connect_picker_at(ui, st, sel);
+                return true;
+            }
+            _ => return false,
+        }
     }
     if st.command_open {
         match key {

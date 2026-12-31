@@ -8,6 +8,9 @@
 //! - **写**：只写 OpenSSH 语法——22 端口写 `host SHA256:xxx`，非 22 写 `[host]:port SHA256:xxx`。
 //! - **多密钥**：一个主机模式可对应多个指纹（换密钥类型 / 轮换），命中任一即通过；
 //!   新指纹按「追加」而非「替换」处理（通过 `learn` 显式录入）。
+//! - **撤销**：解析并遵守 OpenSSH `@revoked <host-pattern> <keytype> <base64>` /
+//!   `@revoked <host-pattern> SHA256:...`；命中撤销指纹时一律拒绝（优先于信任匹配与 TOFU），
+//!   重写文件时原样保留 `@revoked` 行。
 //! - **安全**：已匹配的主机 presenting 未记录指纹 → 拒绝（疑似中间人），绝不静默放行；
 //!   仅首次见到某主机时按 TOFU 记录并信任。
 //! - **原子性**：临时文件 + fsync + rename；每次校验前在写锁内重读磁盘并合并，
@@ -23,11 +26,32 @@ use std::sync::RwLock;
 
 use jsh_core::{DomainError, HostKeyVerifier, Result};
 
+/// 单条 `@revoked` 撤销记录：主机模式 + 被撤销指纹 + 原始行（重写时原样保留）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RevokedEntry {
+    host: String,
+    fingerprint: String,
+    line: String,
+}
+
+/// 已知主机内存状态：信任表 + 撤销表。
+#[derive(Debug, Clone, Default)]
+struct KnownHostsState {
+    known: HashMap<String, Vec<String>>,
+    revoked: Vec<RevokedEntry>,
+}
+
+/// known_hosts 文件大小上限（防止超大文件耗尽内存）。
+///
+/// 与 `jsh-app-service` 的导入上限统一为 16 MiB，避免“导入成功写入 8–16 MiB
+/// 文件后，后续校验/学习与下次启动都因超限失败”的不一致。
+pub const MAX_KNOWN_HOSTS_BYTES: u64 = 16 * 1024 * 1024;
+
 /// 基于文件的已知主机仓储（TOFU）。
 /// 键为 OpenSSH 主机模式，值为该模式对应的指纹列表（多密钥）。
 pub struct KnownHostsStore {
     path: PathBuf,
-    known: RwLock<HashMap<String, Vec<String>>>,
+    state: RwLock<KnownHostsState>,
 }
 
 /// known_hosts 导入结果。
@@ -41,6 +65,8 @@ pub struct KnownHostsImportReport {
     pub conflicts: usize,
     /// 无法解析的非空行数（坏行 / 不支持的 @ 标记）。
     pub invalid: usize,
+    /// 识别到的 `@revoked` 撤销条目数（这些行会生效并写入撤销表）。
+    pub revoked: usize,
     /// 冲突明细（最多保留前 50 条，供 UI 展示确认）。
     pub conflict_details: Vec<KnownHostsConflict>,
 }
@@ -73,29 +99,55 @@ impl KnownHostsStore {
         text: &str,
         append_conflicts: bool,
     ) -> Result<KnownHostsImportReport> {
+        if text.len() as u64 > MAX_KNOWN_HOSTS_BYTES {
+            return Err(DomainError::storage(format!(
+                "known_hosts 内容过大（{} 字节，上限 {MAX_KNOWN_HOSTS_BYTES} 字节）",
+                text.len()
+            )));
+        }
         let mut report = KnownHostsImportReport::default();
-        let mut parsed: Vec<ParsedHostLine> = Vec::new();
+        let mut parsed: Vec<(ParsedHostLine, String)> = Vec::new();
         for line in text.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue; // 注释 / 空行不是坏行
             }
             match parse_line_detail(line) {
-                Some(p) => parsed.push(p),
+                Some(p) => parsed.push((p, trimmed.to_string())),
                 None => report.invalid += 1,
             }
         }
 
-        let mut known = self
-            .known
+        let mut state = self
+            .state
             .write()
             .map_err(|_| DomainError::storage("已知主机锁被污染"))?;
-        let mut candidate = self.merged_snapshot(&known)?;
+        let mut candidate = self.merged_snapshot(&state)?;
         let mut changed = false;
-        for p in parsed {
-            match candidate.get_mut(&p.host) {
+        for (p, raw_line) in parsed {
+            if p.revoked {
+                // 撤销行生效：记录撤销条目并在持久化时原样保留原始行。
+                // 合法 @revoked 行不是无效行，不得计入 invalid。
+                report.revoked += 1;
+                if !candidate
+                    .revoked
+                    .iter()
+                    .any(|e| e.host == p.host && e.fingerprint == p.fingerprint)
+                {
+                    candidate.revoked.push(RevokedEntry {
+                        host: p.host,
+                        fingerprint: p.fingerprint,
+                        line: raw_line,
+                    });
+                    changed = true;
+                }
+                continue;
+            }
+            match candidate.known.get_mut(&p.host) {
                 None => {
-                    candidate.insert(p.host.clone(), vec![p.fingerprint.clone()]);
+                    candidate
+                        .known
+                        .insert(p.host.clone(), vec![p.fingerprint.clone()]);
                     report.imported += 1;
                     changed = true;
                 }
@@ -122,17 +174,17 @@ impl KnownHostsStore {
             // 持久化成功后才更新内存（与 learn 相同的失败语义）。
             self.persist_locked(&candidate)?;
         }
-        *known = candidate;
+        *state = candidate;
         Ok(report)
     }
 
     /// 打开（或创建）持久化文件。若文件已存在则加载已有指纹。
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let known = Self::read_from_disk(&path)?;
+        let state = Self::read_from_disk(&path)?;
         Ok(Self {
             path,
-            known: RwLock::new(known),
+            state: RwLock::new(state),
         })
     }
 
@@ -140,36 +192,103 @@ impl KnownHostsStore {
     pub fn in_memory() -> Self {
         Self {
             path: PathBuf::new(),
-            known: RwLock::new(HashMap::new()),
+            state: RwLock::new(KnownHostsState::default()),
         }
     }
 
-    /// 从磁盘读取指纹。文件不存在视为空；读取失败必须报错，
-    /// 绝不能静默当成空表，否则会抹掉已信任主机并退化为重新信任。
-    fn read_from_disk(path: &Path) -> Result<HashMap<String, Vec<String>>> {
-        let mut known: HashMap<String, Vec<String>> = HashMap::new();
-        if path.as_os_str().is_empty() || !path.exists() {
-            return Ok(known);
+    /// 把不可读/超大/损坏的 known_hosts 文件移走备份（而非删除），并记录告警。
+    /// 保留原文件内容以便用户排查；返回备份路径（重命名失败时返回 None）。
+    fn quarantine_file(path: &Path, reason: &str) -> Option<PathBuf> {
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let backup = path.with_file_name(format!(
+            "{name}.{reason}-{}-{nanos}.bak",
+            std::process::id()
+        ));
+        match std::fs::rename(path, &backup) {
+            Ok(()) => {
+                eprintln!(
+                    "[jsh-store] 已知主机文件不可用（{reason}），已备份到 {} 并重新开始",
+                    backup.display()
+                );
+                Some(backup)
+            }
+            Err(e) => {
+                // 备份失败也不能让启动/SSH 校验永久失败；跳过该文件并告警。
+                eprintln!(
+                    "[jsh-store] 已知主机文件不可用（{reason}），且备份到 {} 失败: {e}；本次忽略该文件",
+                    backup.display()
+                );
+                None
+            }
         }
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| DomainError::storage(format!("读取已知主机文件失败: {e}")))?;
+    }
+
+    /// 从磁盘读取指纹。文件不存在视为空；超大/非 UTF-8 损坏文件会被隔离备份
+    /// 后按空表继续（不阻塞启动/SSH），其它 I/O 错误照常报错。
+    fn read_from_disk(path: &Path) -> Result<KnownHostsState> {
+        let mut state = KnownHostsState::default();
+        if path.as_os_str().is_empty() || !path.exists() {
+            return Ok(state);
+        }
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(state),
+            Err(e) => return Err(DomainError::storage(format!("读取已知主机文件失败: {e}"))),
+        };
+        if meta.len() > MAX_KNOWN_HOSTS_BYTES {
+            let _ = Self::quarantine_file(path, "oversized");
+            return Ok(state);
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(state),
+            Err(e) => return Err(DomainError::storage(format!("读取已知主机文件失败: {e}"))),
+        };
+        if bytes.len() as u64 > MAX_KNOWN_HOSTS_BYTES {
+            let _ = Self::quarantine_file(path, "oversized");
+            return Ok(state);
+        }
+        let text = match String::from_utf8(bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let _ = Self::quarantine_file(path, "corrupt");
+                return Ok(state);
+            }
+        };
         for line in text.lines() {
-            let Some((host, fp)) = parse_line(line) else {
+            let Some(p) = parse_line_detail(line) else {
                 continue;
             };
-            push_unique(known.entry(host).or_default(), fp);
+            if p.revoked {
+                if !state
+                    .revoked
+                    .iter()
+                    .any(|e| e.host == p.host && e.fingerprint == p.fingerprint)
+                {
+                    state.revoked.push(RevokedEntry {
+                        host: p.host,
+                        fingerprint: p.fingerprint,
+                        line: line.trim().to_string(),
+                    });
+                }
+            } else {
+                push_unique(state.known.entry(p.host).or_default(), p.fingerprint);
+            }
         }
-        Ok(known)
+        Ok(state)
     }
 
     /// 把当前信任表原子写回磁盘。调用方持有写锁。
-    fn persist_locked(&self, known: &HashMap<String, Vec<String>>) -> Result<()> {
+    fn persist_locked(&self, state: &KnownHostsState) -> Result<()> {
         if self.path.as_os_str().is_empty() {
             return Ok(()); // 内存模式
         }
-        // 保留本模块不管理的内容：注释、`@revoked` / `@cert-authority` 标记行、
-        // 以及解析不了的 OpenSSH 扩展行。整文件重写时丢掉它们等于删掉用户的信任策略
-        // （尤其 @revoked：被撤销的密钥会被重新接受）。
+        // 保留本模块不管理的内容：注释、`@cert-authority` 标记行与解析不了的扩展行。
+        // `@revoked` 行由 state.revoked 原样写回（确保不丢失用户的撤销策略）。
         let mut preserved: Vec<String> = Vec::new();
         if let Ok(existing) = std::fs::read_to_string(&self.path) {
             for line in existing.lines() {
@@ -177,20 +296,30 @@ impl KnownHostsStore {
                 if line.trim().is_empty() {
                     continue;
                 }
-                if parse_line(line).is_none() {
-                    preserved.push(line.to_string());
+                match parse_line_detail(line) {
+                    None => preserved.push(line.to_string()),
+                    Some(p) if p.revoked => {} // 由 state.revoked 统一输出
+                    Some(_) => {}
                 }
             }
         }
-        let mut lines: Vec<String> = known
+        let mut lines: Vec<String> = state
+            .known
             .iter()
             .flat_map(|(host, fps)| fps.iter().map(move |fp| format!("{host} {fp}")))
             .collect();
+        lines.extend(state.revoked.iter().map(|r| r.line.clone()));
         lines.sort();
         lines.dedup();
         preserved.extend(lines);
         let mut text = preserved.join("\n");
         text.push('\n');
+        if text.len() as u64 > MAX_KNOWN_HOSTS_BYTES {
+            return Err(DomainError::storage(format!(
+                "已知主机数据过大（{} 字节，上限 {MAX_KNOWN_HOSTS_BYTES} 字节），拒绝写入",
+                text.len()
+            )));
+        }
 
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         let name = self
@@ -246,18 +375,25 @@ impl KnownHostsStore {
 
     /// 在写锁内构造「内存 + 磁盘」合并快照。
     /// 每个实例看到的都是最新全量信任表，不会用旧快照覆盖他人记录。
-    fn merged_snapshot(
-        &self,
-        known: &HashMap<String, Vec<String>>,
-    ) -> Result<HashMap<String, Vec<String>>> {
+    fn merged_snapshot(&self, state: &KnownHostsState) -> Result<KnownHostsState> {
         if self.path.as_os_str().is_empty() {
-            return Ok(known.clone());
+            return Ok(state.clone());
         }
-        let mut candidate = known.clone();
-        for (host, fps) in Self::read_from_disk(&self.path)? {
-            let entry = candidate.entry(host).or_default();
+        let mut candidate = state.clone();
+        let disk = Self::read_from_disk(&self.path)?;
+        for (host, fps) in disk.known {
+            let entry = candidate.known.entry(host).or_default();
             for fp in fps {
                 push_unique(entry, fp);
+            }
+        }
+        for rev in disk.revoked {
+            if !candidate
+                .revoked
+                .iter()
+                .any(|e| e.host == rev.host && e.fingerprint == rev.fingerprint)
+            {
+                candidate.revoked.push(rev);
             }
         }
         Ok(candidate)
@@ -268,29 +404,32 @@ impl KnownHostsStore {
     /// 对未知指纹调用本方法，从而保留中间人检测能力。
     pub fn learn(&self, host: &str, port: u16, fingerprint: &str) -> Result<()> {
         let fp = normalize_fingerprint(fingerprint);
-        let mut known = self
-            .known
+        let mut state = self
+            .state
             .write()
             .map_err(|_| DomainError::storage("已知主机锁被污染"))?;
-        let mut candidate = self.merged_snapshot(&known)?;
-        push_unique(candidate.entry(canonical_host(host, port)).or_default(), fp);
+        let mut candidate = self.merged_snapshot(&state)?;
+        push_unique(
+            candidate.known.entry(canonical_host(host, port)).or_default(),
+            fp,
+        );
         // 只有持久化成功后才更新内存：失败时进程内也不授予信任，
         // 避免出现"本次已信任、重启后失忆"的 TOFU 降级。
         self.persist_locked(&candidate)?;
-        *known = candidate;
+        *state = candidate;
         Ok(())
     }
 
     /// 查询某主机当前记录的指纹（供 UI/测试展示）。
     pub fn fingerprint(&self, host: &str, port: u16) -> Option<String> {
-        let known = self.known.read().ok()?;
+        let state = self.state.read().ok()?;
         let candidates = host_candidates(host, port);
-        if let Some(fps) = known.get(&canonical_host(host, port)) {
+        if let Some(fps) = state.known.get(&canonical_host(host, port)) {
             if let Some(fp) = fps.first() {
                 return Some(fp.clone());
             }
         }
-        for (pattern, fps) in known.iter() {
+        for (pattern, fps) in state.known.iter() {
             if entry_matches(pattern, &candidates) {
                 if let Some(fp) = fps.first() {
                     return Some(fp.clone());
@@ -302,12 +441,12 @@ impl KnownHostsStore {
 
     /// 查询某主机当前记录的全部指纹（多密钥展示）。
     pub fn fingerprints(&self, host: &str, port: u16) -> Vec<String> {
-        let Ok(known) = self.known.read() else {
+        let Ok(state) = self.state.read() else {
             return Vec::new();
         };
         let candidates = host_candidates(host, port);
         let mut out = Vec::new();
-        for (pattern, fps) in known.iter() {
+        for (pattern, fps) in state.known.iter() {
             if entry_matches(pattern, &candidates) {
                 for fp in fps {
                     push_unique(&mut out, fp.clone());
@@ -323,37 +462,52 @@ impl HostKeyVerifier for KnownHostsStore {
         let fp = normalize_fingerprint(fingerprint);
         let candidates = host_candidates(host, port);
 
-        let mut known = self
-            .known
+        let mut state = self
+            .state
             .write()
             .map_err(|_| DomainError::storage("已知主机锁被污染"))?;
-        let candidate_map = self.merged_snapshot(&known)?;
+        let candidate = self.merged_snapshot(&state)?;
 
-        let matched: Vec<&String> = candidate_map
+        // 撤销优先：匹配任何 @revoked 约束（支持通配符 / `*`）即拒绝，
+        // 即使同一指纹同时存在于信任表也绝不放行，更不能落入 TOFU 自动信任。
+        if candidate
+            .revoked
+            .iter()
+            .any(|r| entry_matches(&r.host, &candidates) && r.fingerprint == fp)
+        {
+            *state = candidate;
+            return Ok(false);
+        }
+
+        let matched: Vec<&String> = candidate
+            .known
             .keys()
             .filter(|pattern| entry_matches(pattern, &candidates))
             .collect();
 
         if matched
             .iter()
-            .any(|key| candidate_map.get(*key).is_some_and(|fps| fps.contains(&fp)))
+            .any(|key| candidate.known.get(*key).is_some_and(|fps| fps.contains(&fp)))
         {
             // 命中任一已记录指纹：通过。同步合并结果但不触发写入。
-            *known = candidate_map;
+            *state = candidate;
             return Ok(true);
         }
 
         if !matched.is_empty() {
             // 主机已知但指纹未记录：疑似中间人 / 未登记的新密钥，明确拒绝，不写入。
-            *known = candidate_map;
+            *state = candidate;
             return Ok(false);
         }
 
         // 首次见该主机：TOFU 记录并信任。
-        let mut next = candidate_map;
-        push_unique(next.entry(canonical_host(host, port)).or_default(), fp);
+        let mut next = candidate;
+        push_unique(
+            next.known.entry(canonical_host(host, port)).or_default(),
+            fp,
+        );
         self.persist_locked(&next)?;
-        *known = next;
+        *state = next;
         Ok(true)
     }
 }
@@ -433,14 +587,21 @@ struct ParsedHostLine {
     fingerprint: String,
     /// 公钥算法（来自 `<keytype>` 字段）；只有指纹的行无法判断，为 None。
     algorithm: Option<String>,
+    /// 是否来自 `@revoked` 撤销行。
+    revoked: bool,
 }
 
-/// 解析一行 known_hosts，返回 (主机模式, 指纹)。无法识别 / 注释 / 空行返回 None。
+/// 解析一行 known_hosts，返回 (主机模式, 指纹)。无法识别 / 注释 / 空行 / 撤销行返回 None。
+#[cfg(test)]
 fn parse_line(line: &str) -> Option<(String, String)> {
-    parse_line_detail(line).map(|p| (p.host, p.fingerprint))
+    let p = parse_line_detail(line)?;
+    if p.revoked {
+        return None;
+    }
+    Some((p.host, p.fingerprint))
 }
 
-/// 解析一行 known_hosts 的完整信息（主机模式 / 指纹 / 算法）。
+/// 解析一行 known_hosts 的完整信息（主机模式 / 指纹 / 算法 / 是否 revoked）。
 fn parse_line_detail(line: &str) -> Option<ParsedHostLine> {
     let line = line.trim_end_matches(['\r', '\n']).trim();
     if line.is_empty() || line.starts_with('#') {
@@ -457,6 +618,7 @@ fn parse_line_detail(line: &str) -> Option<ParsedHostLine> {
                 host: normalize_legacy_key(key),
                 fingerprint: normalize_fingerprint(fp),
                 algorithm: None,
+                revoked: false,
             });
         }
     }
@@ -467,11 +629,16 @@ fn parse_line_detail(line: &str) -> Option<ParsedHostLine> {
         return None;
     }
     let mut fields = content.split_whitespace();
-    let hosts = fields.next()?;
-    // @cert-authority / @revoked 是证书相关标记，不是普通主机公钥，跳过。
-    if hosts.starts_with('@') {
+    let first = fields.next()?;
+    let (revoked, hosts) = if first.eq_ignore_ascii_case("@revoked") {
+        // `@revoked <host-pattern> <keytype> <base64>` 或 `@revoked <host-pattern> SHA256:...`
+        (true, fields.next()?)
+    } else if first.starts_with('@') {
+        // @cert-authority 等其它标记不支持，保持原样忽略（但重写时保留原文）。
         return None;
-    }
+    } else {
+        (false, first)
+    };
     let rest: Vec<&str> = fields.collect();
     if rest.is_empty() {
         return None;
@@ -500,6 +667,7 @@ fn parse_line_detail(line: &str) -> Option<ParsedHostLine> {
         host: hosts.to_string(),
         fingerprint,
         algorithm,
+        revoked,
     })
 }
 
@@ -980,7 +1148,8 @@ mod tests {
         assert_eq!(report.imported, 3);
         assert_eq!(report.skipped, 0);
         assert_eq!(report.conflicts, 0);
-        assert_eq!(report.invalid, 3, "坏行 / 不支持的 @ 标记要计数");
+        assert_eq!(report.invalid, 2, "只有真正无法解析的坏行计入 invalid");
+        assert_eq!(report.revoked, 1, "@revoked 合法行单独计入 revoked");
         assert_eq!(
             store.fingerprint("example.com", 22).as_deref(),
             Some("SHA256:T7SvZ2cslqpPj6nKzitCBHHlpVF3r3MvLwmFL0fk0IE")
@@ -1061,6 +1230,148 @@ mod tests {
         let store = KnownHostsStore::in_memory();
         let report = store.import_openssh("", false).unwrap();
         assert_eq!(report, KnownHostsImportReport::default());
+    }
+
+    // ─── @revoked 撤销语义 ───
+
+    #[test]
+    fn revoked_key_rejected_even_without_normal_entry() {
+        let store = KnownHostsStore::in_memory();
+        let report = store
+            .import_openssh(
+                "@revoked example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ\n",
+                false,
+            )
+            .unwrap();
+        assert_eq!(report.revoked, 1);
+        let fp = "SHA256:T7SvZ2cslqpPj6nKzitCBHHlpVF3r3MvLwmFL0fk0IE";
+        // 撤销优先于 TOFU：即使没有任何信任记录也必须拒绝，且不得写入信任表。
+        assert!(!store.verify("example.com", 22, fp).unwrap());
+        assert!(
+            store.fingerprint("example.com", 22).is_none(),
+            "@revoked 指纹不得被 TOFU 记为受信任"
+        );
+        // 其它主机不受该模式影响。
+        assert!(store.verify("other.example", 22, fp).unwrap());
+    }
+
+    #[test]
+    fn revoked_wildcard_and_fingerprint_entries_work_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        std::fs::write(
+            &path,
+            concat!(
+                "@revoked *.internal SHA256:revoked-fp\n",
+                "@revoked * SHA256:global-revoked\n",
+                "trusted.example SHA256:trusted-fp\n",
+            ),
+        )
+        .unwrap();
+        let store = KnownHostsStore::open(&path).unwrap();
+        assert!(!store.verify("db.internal", 22, "SHA256:revoked-fp").unwrap());
+        assert!(!store.verify("anything.example", 2222, "SHA256:global-revoked").unwrap());
+        // 被撤销的指纹即使同主机已有其它信任指纹也不能放行。
+        std::fs::write(
+            &path,
+            format!(
+                "trusted.example SHA256:trusted-fp\n@revoked trusted.example SHA256:trusted-fp\n"
+            ),
+        )
+        .unwrap();
+        let store = KnownHostsStore::open(&path).unwrap();
+        assert!(!store.verify("trusted.example", 22, "SHA256:trusted-fp").unwrap());
+    }
+
+    #[test]
+    fn revoked_line_preserved_on_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let revoked = "@revoked example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
+        std::fs::write(&path, format!("{revoked}\n")).unwrap();
+        let store = KnownHostsStore::open(&path).unwrap();
+        // 触发整文件重写。
+        assert!(store.verify("fresh.example", 22, "SHA256:fresh").unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains(revoked),
+            "@revoked 原始行必须保留: {text}"
+        );
+        // 重新打开后撤销仍然生效。
+        let reopened = KnownHostsStore::open(&path).unwrap();
+        assert!(!reopened
+            .verify(
+                "example.com",
+                22,
+                "SHA256:T7SvZ2cslqpPj6nKzitCBHHlpVF3r3MvLwmFL0fk0IE"
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn oversized_known_hosts_file_is_quarantined_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_KNOWN_HOSTS_BYTES + 1).unwrap();
+        drop(f);
+        // 超大文件不得阻塞启动/SSH：移走备份后按空表打开，后续读写恢复可用。
+        let store = KnownHostsStore::open(&path).expect("超大文件应可恢复打开");
+        assert!(!path.exists(), "原超大文件应已隔离");
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".oversized-") && n.ends_with(".bak"))
+            .collect();
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        // 后续校验/学习/导入都不再报“过大”。
+        assert!(store.verify("example.com", 22, "SHA256:ok").unwrap());
+        assert!(path.exists());
+        assert_eq!(
+            KnownHostsStore::open(&path)
+                .unwrap()
+                .fingerprint("example.com", 22)
+                .as_deref(),
+            Some("SHA256:ok")
+        );
+    }
+
+    #[test]
+    fn corrupt_utf8_known_hosts_file_is_quarantined_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        std::fs::write(&path, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        let store = KnownHostsStore::open(&path).expect("损坏文件应可恢复打开");
+        assert!(!path.exists());
+        assert_eq!(store.fingerprint("h", 22), None);
+        assert!(store.verify("h", 22, "SHA256:x").unwrap());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn import_accepts_files_in_unified_9mib_to_16mib_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let mut text = String::with_capacity(9 * 1024 * 1024);
+        while text.len() < 8 * 1024 * 1024 + 1024 {
+            text.push_str("# padding comment line for size test\n");
+        }
+        text.push_str("big.example SHA256:bigkey\n");
+        // 9 MiB 文件应能打开、校验（旧 8 MiB 上限会在此永久失败）。
+        std::fs::write(&path, &text).unwrap();
+        let reopened = KnownHostsStore::open(&path).expect("9 MiB known_hosts 应可打开");
+        assert_eq!(
+            reopened.fingerprint("big.example", 22).as_deref(),
+            Some("SHA256:bigkey")
+        );
+        assert!(reopened.verify("big.example", 22, "SHA256:bigkey").unwrap());
+        // 导入 9 MiB 内容同样成功；超过 16 MiB 被明确拒绝。
+        let store = KnownHostsStore::in_memory();
+        let report = store.import_openssh(&text, false).unwrap();
+        assert_eq!(report.imported, 1);
+        let too_big = "x".repeat((MAX_KNOWN_HOSTS_BYTES as usize) + 1);
+        assert!(store.import_openssh(&too_big, false).is_err());
     }
 
     // ─── 原有 TOFU 语义（保留） ───

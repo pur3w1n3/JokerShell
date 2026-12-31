@@ -20,6 +20,8 @@ const MODIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const CLEAN_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 /// 自动清理执行超时（关闭路径连接可能已死，不能让 UI 关闭等太久）。
 const CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// 手动“去除本次登录”超时：目标 wtmp/btmp/auth.log 可能很大，快速路径给足 30s。
+const REMOVE_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// exec 输出上限（回读验证输出远小于此，防异常超大输出）。
 const MAX_OUTPUT: usize = 256 * 1024;
 
@@ -36,12 +38,54 @@ pub struct SshAuditStatusDto {
     pub auditctl: bool,
     pub audit_rules: Vec<String>,
     pub audit_exclude_self: bool,
+    /// 目标侧看到的本次 SSH 登录来源 IP（未知为空）。
+    pub login_ip: String,
+    /// 本次登录时间（本地会话建立时间，本地时区 `YYYY-MM-DD HH:MM:SS`）。
+    pub login_time: String,
+    /// 目标主机 `host:port`。
+    pub target: String,
 }
 
 /// 修改动作名。
 const ACTION_DISABLE_LASTLOG: &str = "disable_lastlog";
 const ACTION_AUDIT_EXCLUDE: &str = "audit_exclude_self";
 const ACTION_RESTORE: &str = "restore";
+const ACTION_REMOVE_LOGIN: &str = "remove_current_login";
+
+/// 本地会话建立时间（展示/本地留痕用）。
+fn session_login_time(state: &AppState, sid: SessionId) -> String {
+    state
+        .runtime
+        .sessions_snapshot()
+        .into_iter()
+        .find(|s| s.id == sid)
+        .map(|s| {
+            s.started_at
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// 会话目标主机地址 `host:port`。
+fn session_target(state: &AppState, sid: SessionId) -> String {
+    state
+        .runtime
+        .session_profile(sid)
+        .map(|p| {
+            let host = p.host.trim();
+            if host.is_empty() {
+                p.name.trim().to_string()
+            } else if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]:{}", p.port)
+            } else {
+                format!("{host}:{}", p.port)
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+}
 
 /// 取 SSH 文本会话的 russh 句柄（仅 SSH 协议；LOCAL/FTP/SMB/图形会话返回 None）。
 async fn ssh_handle_of(
@@ -111,6 +155,9 @@ pub async fn ssh_server_audit_status_impl(
         auditctl: st.auditctl,
         audit_rules: st.audit_rules.clone(),
         audit_exclude_self: st.audit_exclude_self,
+        login_ip: st.login_ip.clone(),
+        login_time: session_login_time(state, sid),
+        target: session_target(state, sid),
     })
 }
 
@@ -142,6 +189,9 @@ pub async fn ssh_server_modify_impl(
         .map(SessionId)
         .map_err(|_| format!("无效会话: {sid}"))?;
     let handle = ssh_handle_of(state, sid).await?;
+    if action == ACTION_REMOVE_LOGIN {
+        return remove_current_login_impl(state, sid, &handle).await;
+    }
 
     // 提权判定：先只读查询当前身份与 sudo 可用性（与修改共用同一探测）。
     let (code, out) = tokio::time::timeout(
@@ -206,6 +256,100 @@ pub async fn ssh_server_modify_impl(
             Err(format!("修改未生效：{reason}"))
         }
     }
+}
+
+/// 手动「去除本次登录」：复用登录即清的自动清理命令（含 python3/utmpdump/多路径兜底），
+/// 只抹除当前会话在目标侧 utmp/wtmp/btmp/lastlog/auth 中的记录；结果记入本机 commands.log。
+async fn remove_current_login_impl(
+    state: &AppState,
+    sid: SessionId,
+    handle: &std::sync::Arc<SshHandle>,
+) -> Result<String, String> {
+    let outcome: Result<String, String> = async {
+        let (_, cap_out) = tokio::time::timeout(
+            CLEAN_PROBE_TIMEOUT,
+            exec_on_handle(handle, &sshmod::cleanup_capability_command()),
+        )
+        .await
+        .map_err(|_| "探测目标能力超时".to_string())?
+        .map_err(|e| format!("探测目标能力失败: {e}"))?;
+        if !sshmod::has_posix_cleanup_capability(&cap_out) {
+            return Err("目标不是可用的 POSIX shell，无法去除本次登录记录".to_string());
+        }
+        let elevated = sshmod::parse_cleanup_capability(&cap_out);
+        crate::runtime::execute_auto_cleanup_fast(handle, elevated, REMOVE_LOGIN_TIMEOUT).await
+    }
+    .await;
+    match outcome {
+        Ok(detail) => {
+            state.audit.log_server_change(
+                sid,
+                ACTION_REMOVE_LOGIN,
+                &format!("成功：{detail}"),
+            );
+            tracing::info!("ssh_server_modify: sid={sid:?} action={ACTION_REMOVE_LOGIN} OK");
+            Ok(detail)
+        }
+        Err(reason) => {
+            state
+                .audit
+                .log_server_change(sid, ACTION_REMOVE_LOGIN, &format!("失败：{reason}"));
+            tracing::warn!(
+                "ssh_server_modify: sid={sid:?} action={ACTION_REMOVE_LOGIN} 失败: {reason}"
+            );
+            Err(format!("去除本次登录未完全生效：{reason}"))
+        }
+    }
+}
+
+/// 手动「保存本次登录」：把本次 SSH 登录地址/时间/目标无条件写入本机
+/// `commands.log`（`LOGIN-SAVED`，mandatory，不受全局日志开关与隐私模式影响，
+/// 也不会被会话结束清理删除）。目标侧来源 IP 查询失败时仍保存已知时间/目标。
+pub async fn ssh_save_login_audit_impl(state: &AppState, sid: &str) -> Result<String, String> {
+    let sid: SessionId = sid
+        .parse::<u64>()
+        .map(SessionId)
+        .map_err(|_| format!("无效会话: {sid}"))?;
+    let handle = ssh_handle_of(state, sid).await?;
+    let login_ip = match tokio::time::timeout(
+        CLEAN_PROBE_TIMEOUT,
+        exec_on_handle(&handle, &sshmod::login_info_command()),
+    )
+    .await
+    {
+        Ok(Ok((_, out))) => sshmod::parse_login_ip(&clamp_output(&out)),
+        _ => String::new(),
+    };
+    let login_time = session_login_time(state, sid);
+    let target = session_target(state, sid);
+    let hostname = state
+        .runtime
+        .session_profile(sid)
+        .map(|p| p.name)
+        .unwrap_or_default();
+    state
+        .audit
+        .log_saved_login(sid, &hostname, &login_ip, &login_time, &target);
+    let detail = format!(
+        "已保存本次登录到本地日志（登录地址={} 登录时间={} 目标={}）",
+        if login_ip.is_empty() {
+            "未知"
+        } else {
+            login_ip.as_str()
+        },
+        if login_time.is_empty() {
+            "未知"
+        } else {
+            login_time.as_str()
+        },
+        if target.is_empty() {
+            "未知"
+        } else {
+            target.as_str()
+        },
+    );
+    tracing::info!("ssh_server_modify: sid={sid:?} action=save_login OK");
+    Ok(detail)
 }
 
 // ─── 会话结束自动清理（auto-cleanup）────────────────────────────────────────
@@ -291,6 +435,9 @@ mod dto_wire_tests {
             auditctl: false,
             audit_rules: vec![],
             audit_exclude_self: false,
+            login_ip: "198.51.100.9".into(),
+            login_time: "2026-12-31 08:00:00".into(),
+            target: "10.0.0.1:22".into(),
         };
         let json = serde_json::to_string(&dto).expect("serialize");
         for field in [
@@ -303,6 +450,9 @@ mod dto_wire_tests {
             "auditctl",
             "auditRules",
             "auditExcludeSelf",
+            "loginIp",
+            "loginTime",
+            "target",
         ] {
             assert!(
                 json.contains(&format!("\"{field}\"")),

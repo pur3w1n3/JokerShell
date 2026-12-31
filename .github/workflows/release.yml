@@ -27,6 +27,17 @@ jobs:
     name: ${{ matrix.platform }} / ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    env:
+      # 可选签名/公证 secrets：未配置时为空，下方步骤自动跳过，生成未签名包。
+      MACOS_CERT_P12_B64: ${{ secrets.MACOS_CERT_P12_B64 }}
+      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+      MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+      MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+      MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+      MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+      MACOS_NOTARY_KEYCHAIN_PROFILE: ${{ secrets.MACOS_NOTARY_KEYCHAIN_PROFILE }}
+      WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
     strategy:
       fail-fast: false
       matrix:
@@ -111,6 +122,26 @@ jobs:
         shell: bash
         run: echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macos_deployment_target }}" >> "$GITHUB_ENV"
 
+      - name: Import macOS signing certificate (optional, protected secrets)
+        if: runner.os == 'macOS' && env.MACOS_CERT_P12_B64 != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/release-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+          echo "$MACOS_CERT_P12_B64" | base64 --decode > "$RUNNER_TEMP/release-signing.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/release-signing.p12" -k "$KEYCHAIN" \
+            -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security list-keychains -d user -s "$KEYCHAIN" \
+            $(security list-keychains -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security find-identity -v -p codesigning "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/release-signing.p12"
+
       - name: Apply tag version
         if: startsWith(github.ref, 'refs/tags/v')
         run: node scripts/set-version.mjs "${{ github.ref_name }}"
@@ -118,8 +149,36 @@ jobs:
       - name: Build native release binary (Rust + Slint)
         env:
           JSH_UPDATE_REPO: ${{ github.repository }}
-          JSH_RELEASE_CHANNEL: stable
+          JOKERSHELL_CHANNEL: stable
         run: cargo build --release --manifest-path desktop/Cargo.toml --target ${{ matrix.target }}
+
+      - name: Sign Windows binary (optional, protected secrets)
+        if: runner.os == 'Windows' && env.WINDOWS_CERT_PFX_B64 != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pfx = Join-Path $env:RUNNER_TEMP "jokershell-signing.pfx"
+          $target = "desktop/target/${{ matrix.target }}/release/jokershell-desktop.exe"
+          if (-not (Test-Path $target)) { throw "built binary not found: $target" }
+          $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+          if (-not $signtool) {
+            $kitsRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+            if (Test-Path $kitsRoot) {
+              $all = Get-ChildItem $kitsRoot -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue
+              foreach ($arch in @("x64", "arm64", "x86")) {
+                $hit = $all | Where-Object { $_.FullName -match "\\$arch\\signtool\.exe$" } | Sort-Object FullName -Descending | Select-Object -First 1
+                if ($hit) { $signtool = $hit.FullName; break }
+              }
+            }
+          }
+          if (-not $signtool) { throw "signtool.exe not found" }
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_B64))
+            & $signtool sign /fd SHA256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $target
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for $target (exit $LASTEXITCODE)" }
+          } finally {
+            Remove-Item -Force $pfx -ErrorAction SilentlyContinue
+          }
 
       - name: Package installer + portable
         run: |
@@ -129,6 +188,40 @@ jobs:
             --out-dir dist-out \
             --formats installer,portable
         shell: bash
+
+      - name: Sign Windows installer (optional, protected secrets)
+        if: runner.os == 'Windows' && env.WINDOWS_CERT_PFX_B64 != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pfx = Join-Path $env:RUNNER_TEMP "jokershell-signing.pfx"
+          $installer = "dist-out/JokerShell-windows-${{ matrix.arch }}-setup.exe"
+          if (-not (Test-Path $installer)) { throw "built installer not found: $installer" }
+          $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+          if (-not $signtool) {
+            $kitsRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+            if (Test-Path $kitsRoot) {
+              $all = Get-ChildItem $kitsRoot -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue
+              foreach ($arch in @("x64", "arm64", "x86")) {
+                $hit = $all | Where-Object { $_.FullName -match "\\$arch\\signtool\.exe$" } | Sort-Object FullName -Descending | Select-Object -First 1
+                if ($hit) { $signtool = $hit.FullName; break }
+              }
+            }
+          }
+          if (-not $signtool) { throw "signtool.exe not found" }
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_B64))
+            & $signtool sign /fd SHA256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $installer
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for $installer (exit $LASTEXITCODE)" }
+          } finally {
+            Remove-Item -Force $pfx -ErrorAction SilentlyContinue
+          }
+
+      - name: Cleanup macOS signing keychain (optional)
+        if: always() && runner.os == 'macOS' && env.MACOS_CERT_P12_B64 != ''
+        shell: bash
+        run: |
+          security delete-keychain "$RUNNER_TEMP/release-signing.keychain-db" 2>/dev/null || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

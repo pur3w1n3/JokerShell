@@ -11,11 +11,11 @@ component WinButton inherits Rectangle {
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
 
-    height: 32px;
     width: 46px;
     background: ta.pressed && root.danger
         ? Theme.danger
         : (ta.has-hover ? (root.danger ? Theme.danger : Theme.raised) : transparent);
+    animate background { duration: 110ms; easing: ease-out; }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -28,7 +28,8 @@ component WinButton inherits Rectangle {
         name: root.icon-name;
         size: 14px;
         stroke-w: 1.35px;
-        tint: ta.has-hover && root.danger ? #ffffff : Theme.txt2;
+        tint: ta.has-hover && root.danger ? #ffffff : (ta.has-hover ? Theme.txt1 : Theme.txt2);
+        animate tint { duration: 110ms; easing: ease-out; }
     }
 }
 
@@ -52,16 +53,19 @@ export component TitleBar inherits Rectangle {
         spacing: 0px;
 
         WinButton {
+            height: parent.height;
             icon-name: "minus";
             label: "最小化";
             clicked => { root.minimize(); }
         }
         WinButton {
+            height: parent.height;
             icon-name: root.maximized ? "restore" : "square";
             label: root.maximized ? "还原窗口" : "最大化窗口";
             clicked => { root.maximize(); }
         }
         WinButton {
+            height: parent.height;
             icon-name: "close";
             label: "关闭窗口";
             danger: true;

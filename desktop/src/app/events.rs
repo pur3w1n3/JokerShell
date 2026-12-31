@@ -223,6 +223,10 @@ fn handle_ui_event(
         UiEvent::ProfilesChanged => {
             *need_home = true;
         }
+        UiEvent::SettingsChanged => {
+            // 服务端（如 MCP update_settings）修改设置后重新加载并应用主题/终端/MCP 等。
+            refresh_settings_after_vault_change(ui, st, false);
+        }
         UiEvent::SessionSnapshot { mut sessions } => {
             // 事件总线滞后后的对账：先用运行时快照补齐 SessionReady/SessionState，
             // 再把「已就绪但快照中不存在」的会话标记为断开（连接中不打断）。
@@ -290,6 +294,7 @@ fn handle_ui_event(
                 match result {
                     Ok(dto) => {
                         st.server_mod_loaded = true;
+                        ui.set_sm_error("".into());
                         push_server_audit_ui(ui, st, &dto);
                     }
                     Err(e) => {
@@ -326,7 +331,10 @@ fn handle_ui_event(
                         );
                     }
                 }
-                request_server_audit(ui, st);
+                // 保存/去除只改本地日志或目标登录记录，不改变当前登录信息展示，无需重查。
+                if action != "save_login" && action != "remove_current_login" {
+                    request_server_audit(ui, st);
+                }
             }
         }
         UiEvent::AgentIdentities { token, result } => {
@@ -827,17 +835,20 @@ fn handle_ui_event(
                 st.sessions[idx].cwd = path.clone();
                 let is_abs = path.starts_with('/')
                     || (path.len() >= 2 && path.as_bytes()[1] == b':');
+                let is_active = Some(idx) == st.active_index();
+                let editing_path = is_active && st.file_path_input_focused;
                 let should_sync = st.sessions[idx].file_follow_cwd
+                    && !editing_path
                     && is_abs
                     && matches!(st.sessions[idx].protocol, Protocol::Ssh | Protocol::Local)
                     && st.sessions[idx].last_synced_cwd != path
                     && file_operation_target_dir(&st.sessions[idx]) != path;
                 if should_sync {
                     st.sessions[idx].last_synced_cwd = path.clone();
-                    if Some(idx) == st.active_index() {
+                    if is_active {
                         let target = path;
                         defer_ui_action(st, move |ui| ui.invoke_file_path_commit(target.into()));
-                    } else if st.sessions[idx].protocol == Protocol::Ssh {
+                    } else if matches!(st.sessions[idx].protocol, Protocol::Ssh | Protocol::Local) {
                         load_dir_for_index(ui, st, idx, Some(path));
                     }
                 }
@@ -881,9 +892,13 @@ fn handle_ui_event(
                         let s = &mut st.sessions[idx];
                         s.tree_loading.remove(&tree_path);
                         s.tree_errors.remove(&tree_path);
+                        let is_cwd_parent = s.file_follow_cwd
+                            && s.file_view_tree
+                            && !s.last_synced_cwd.is_empty()
+                            && parent_path(proto, &s.last_synced_cwd) == tree_path;
                         s.tree_children.insert(tree_path, items);
                         rebuild_tree_files(s);
-                        if s.file_view_tree && !s.last_synced_cwd.is_empty() {
+                        if is_cwd_parent {
                             let target = s.last_synced_cwd.clone();
                             if let Some(pos) = s.files.iter().position(|f| f.path == target) {
                                 s.tree_selected = pos as i32;
@@ -1028,9 +1043,7 @@ fn handle_ui_event(
                                     };
                                     ed.highlight_content = render_code_numbered(content);
                                     if ed.lang == "svg" {
-                                        ed.preview_image =
-                                            slint::Image::load_from_svg_data(content.as_bytes())
-                                                .ok();
+                                        ed.preview_image = svg_preview_image(content);
                                         ed.svg_preview = ed.preview_image.is_some();
                                     }
                                 }
@@ -1344,7 +1357,7 @@ fn handle_ui_event(
                         for it in s.ai.items.iter_mut() {
                             if it.kind == AiItemKind::Tool
                                 && it.request_id == request_id
-                                && it.status == "pending-confirm"
+                                && matches!(it.status.as_str(), "pending-confirm" | "confirming")
                             {
                                 it.status = if reason == "cancelled" {
                                     "cancelled".into()
@@ -1354,6 +1367,15 @@ fn handle_ui_event(
                             }
                         }
                         s.ai.scroll_tick = s.ai.scroll_tick.wrapping_add(1);
+                    } else if reason == "completed" {
+                        for it in s.ai.items.iter_mut() {
+                            if it.kind == AiItemKind::Tool
+                                && it.request_id == request_id
+                                && matches!(it.status.as_str(), "pending-confirm" | "confirming")
+                            {
+                                it.status = "failed".into();
+                            }
+                        }
                     }
                     *need_ws = true;
                 }
@@ -1379,11 +1401,38 @@ fn handle_ui_event(
             }
         }
         UiEvent::AiConfirmDone {
-            request_id: _,
-            call_id: _,
-            allow: _,
+            request_id,
+            call_id,
+            allow,
             result,
         } => {
+            // 按 (request_id, call_id) 定位工具卡片（不受 min_request_id 过滤影响），
+            // 确保失败路径绝不会让卡片停留在 pending-confirm / confirming。
+            let mut touched = false;
+            for s in st.sessions.iter_mut() {
+                if let Some(it) = s.ai.items.iter_mut().find(|i| {
+                    i.kind == AiItemKind::Tool
+                        && i.request_id == request_id
+                        && i.call_id == call_id
+                }) {
+                    match &result {
+                        Ok(()) => {
+                            if matches!(it.status.as_str(), "pending-confirm" | "confirming") {
+                                it.status = if allow { "running".into() } else { "denied".into() };
+                            }
+                        }
+                        Err(_) => {
+                            it.status = "failed".into();
+                        }
+                    }
+                    s.ai.scroll_tick = s.ai.scroll_tick.wrapping_add(1);
+                    touched = true;
+                    break;
+                }
+            }
+            if touched {
+                *need_ws = true;
+            }
             if let Err(e) = result {
                 toasts.push(format!("工具确认失败：{e}"));
             }
@@ -1590,6 +1639,11 @@ fn handle_ui_event(
                         let enabled = status.enabled;
                         let url = status.url.clone();
                         sync_http_baseline(st, &status);
+                        // 同步已保存的本机文件工作目录（sync_http_baseline 不包含该字段）；
+                        // 应用成功后把规范化值回填草稿与基线，保持 dirty 状态准确。
+                        let saved_root = st.app_settings.mcp_local_root.clone();
+                        st.extra_saved.mcp_local_root = saved_root.clone();
+                        st.extra_draft.mcp_local_root = saved_root;
                         if let Some(tok) = newly {
                             st.extra_ui.http_visible_token = Some(tok);
                             toasts.push(
@@ -1682,20 +1736,23 @@ fn handle_ui_event(
                     ui.set_vault_setup_confirm("".into());
                     ui.set_vault_setup_ack(false);
                     ui.set_vault_setup_error("".into());
+                    refresh_settings_after_vault_change(ui, st, false);
                     toasts.push("凭证保险库已启用，请妥善保存主口令".into());
                 }
                 (Ok(()), VaultOp::Unlock) => {
                     ui.set_vault_pass("".into());
+                    refresh_settings_after_vault_change(ui, st, false);
                     toasts.push("凭证保险库已解锁".into());
                 }
                 (Ok(()), VaultOp::Lock) => {
+                    refresh_settings_after_vault_change(ui, st, false);
                     toasts.push("凭证保险库已锁定".into());
                 }
                 (Ok(()), VaultOp::Reset { delete_profiles }) => {
                     ui.set_vault_pass("".into());
                     ui.set_vault_reset_confirm(false);
                     ui.set_vault_reset_delete_profiles(false);
-                    reload_home(ui, st);
+                    refresh_settings_after_vault_change(ui, st, true);
                     if delete_profiles {
                         toasts.push("凭证保险库与全部连接记录已重置，请重新设置主口令".into());
                     } else {
@@ -1717,22 +1774,7 @@ fn handle_ui_event(
         UiEvent::Error { message } => {
             st.forwards_dirty = true;
             st.transfers_dirty = true;
-            if let Some(idx) = st
-                .sessions
-                .iter()
-                .position(|s| s.phase == Phase::Connecting && s.pending_token.is_some())
-            {
-                {
-                    let s = &mut st.sessions[idx];
-                    s.phase = Phase::Failed;
-                    s.pending_token = None;
-                    s.error = Some(message.clone());
-                }
-                toasts.push(format!("连接失败：{message}"));
-                *need_ws = true;
-            } else {
-                toasts.push(format!("服务错误：{message}"));
-            }
+            toasts.push(format!("服务错误：{message}"));
         }
         UiEvent::UpdateCheck(result) => {
             st.update_checking = false;
@@ -1794,9 +1836,21 @@ fn handle_ui_event(
             match result {
                 Ok(path) => {
                     st.update_error.clear();
-                    st.backend.spawn_update_install(path);
+                    // 下载校验完成：先记录待安装路径，由退出/脏编辑器确认流程决定是否启动安装。
+                    st.pending_update_install = Some(path);
+                    st.update_quit_approved = false;
+                    st.update_updating = false;
+                    st.update_progress = Some(crate::updater::UpdateProgressEvent::new(
+                        "ready",
+                        0,
+                        0,
+                        "更新包已下载并通过校验，准备启动安装程序",
+                    ));
+                    begin_update_install_or_quit(ui, st);
                 }
                 Err(e) => {
+                    st.pending_update_install = None;
+                    st.update_quit_approved = false;
                     st.update_updating = false;
                     st.update_progress = None;
                     st.update_error = e.clone();
@@ -1808,14 +1862,25 @@ fn handle_ui_event(
         UiEvent::UpdateInstallDone(result) => match result {
             Ok(()) => {
                 st.update_updating = false;
+                st.pending_update_install = None;
+                st.update_quit_approved = false;
+                st.update_progress = None;
+                st.update_error.clear();
                 notify(
                     ui,
                     &st.toast_gen,
                     "更新安装程序已启动，应用即将退出完成更新",
                 );
-                request_quit(ui, st);
+                push_update_ui(ui, st);
+                if st.quit_suppressed_for_test {
+                    st.quit_requested_for_test = true;
+                } else {
+                    // 已获退出确认（或本就无脏编辑器）：直接强制退出，不再弹出二次确认。
+                    perform_quit(ui, st);
+                }
             }
             Err(e) => {
+                // 保留 pending_update_install：验证记录仍有效，用户可再次点击更新直接重试启动。
                 st.update_updating = false;
                 st.update_progress = None;
                 st.update_error = format!("安装更新失败：{e}");
@@ -1825,10 +1890,18 @@ fn handle_ui_event(
         },
         UiEvent::Info { message } => {
             eprintln!("[service] {message}");
+            let important = message.contains("转发")
+                || message.contains("AI")
+                || message.starts_with("[RDP]")
+                || message.starts_with("[VNC]")
+                || message.contains("剪贴板")
+                || message.contains("RDP")
+                || message.contains("VNC")
+                || message.contains("配额");
             if message.contains("转发") {
                 st.forwards_dirty = true;
-                toasts.push(message);
-            } else if message.contains("AI") {
+            }
+            if important {
                 toasts.push(message);
             }
         }
@@ -2567,8 +2640,8 @@ fn hit_test_file_rows(
     if x < 52.0 || x > 52.0 + panel_w || y < body_y || y > body_y + body_h {
         return None;
     }
-    let list_y0 = body_y + 156.0;
-    let list_h = (body_h - 156.0 - 28.0).max(0.0);
+    let list_y0 = body_y + 132.0;
+    let list_h = (body_h - 132.0 - 28.0).max(0.0);
     if y < list_y0 || y > list_y0 + list_h {
         return None;
     }
@@ -2654,6 +2727,20 @@ fn sync_os_drag_state(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> Vec<std::pa
                         let s = &st.sessions[idx];
                         if !s.files_open && !file_only {
                             Err("文件面板未打开，拖入已取消；请先打开文件面板".to_string())
+                        } else if win_w <= 0.0 || win_h <= 0.0 {
+                            // 无窗口几何（无头/窗口尚未布局）：按当前有效目标目录给出提示。
+                            let dir = file_operation_target_dir(s);
+                            if s.protocol == Protocol::Local
+                                && (dir.is_empty() || dir == "@drives")
+                            {
+                                Err("请先进入目标目录再拖入文件".to_string())
+                            } else if s.protocol != Protocol::Local
+                                && (s.phase != Phase::Ready || s.service_sid.is_none())
+                            {
+                                Err("会话尚未就绪，无法上传拖入文件".to_string())
+                            } else {
+                                Ok((dir, None, -2, false))
+                            }
                         } else {
                             let in_panel = pos.is_some_and(|(px, py)| {
                                 px >= 52.0
@@ -2817,15 +2904,6 @@ pub fn process_backend_events(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> boo
         let mut st = inner.borrow_mut();
         crate::graphics::maybe_poll_rdp_clipboard(&mut st);
     }
-    {
-        let mut st = inner.borrow_mut();
-        if let Some((_, at)) = st.server_mod_confirming {
-            if at.elapsed() >= Duration::from_secs(3) {
-                st.server_mod_confirming = None;
-                ui.set_sm_confirming("".into());
-            }
-        }
-    }
     let toast_bus = inner.borrow().toast_gen.clone();
     toast_bus.expire(ui);
     let events = {
@@ -2954,8 +3032,8 @@ pub fn process_backend_events(ui: &AppWindow, inner: &Rc<RefCell<Inner>>) -> boo
         expire_closed_tabs(&mut st);
     }
     // 右键菜单等延后动作：在释放 Inner 借用后通过既有 Slint 回调重放。
-    let pending_action = inner.borrow_mut().pending_ui_action.take();
-    if let Some(action) = pending_action {
+    let pending_actions: Vec<_> = inner.borrow_mut().pending_ui_action.drain(..).collect();
+    for action in pending_actions {
         action(ui);
     }
     // 独立窗口也按同一 20 ms 节奏消费自己的事件队列并刷新终端/图形。

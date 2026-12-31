@@ -246,6 +246,7 @@ fn ai_risk_kind(risk: &str) -> i32 {
 fn ai_status_kind(status: &str) -> i32 {
     match status {
         "pending-confirm" => 0,
+        "confirming" => 1,
         "running" => 1,
         "success" => 2,
         "failed" => 3,
@@ -253,6 +254,17 @@ fn ai_status_kind(status: &str) -> i32 {
         "cancelled" => 5,
         _ => 6,
     }
+}
+
+/// 限制 AI 工具参数/结果在 UI 中的预览长度，避免超长文本拖慢布局与滚动。
+fn ai_preview_capped(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str(&format!("…（已截断，共 {count} 字符）"));
+    out
 }
 
 fn build_ai_rows(chat: &AiChatState) -> Vec<AiItemRow> {
@@ -267,31 +279,36 @@ fn build_ai_rows(chat: &AiChatState) -> Vec<AiItemRow> {
     chat.items
         .iter()
         .enumerate()
-        .map(|(index, item)| AiItemRow {
-            index: index as i32,
-            kind: match item.kind {
-                AiItemKind::User => 0,
-                AiItemKind::Assistant => 1,
-                AiItemKind::Thinking => 2,
-                AiItemKind::Tool => 3,
-                AiItemKind::Error => 4,
-            },
-            text: item.text.clone().into(),
-            streaming: streaming_idx == Some(index),
-            thinking_expanded: item.expanded,
-            thinking_chars: item.text.chars().count().min(i32::MAX as usize) as i32,
-            request_id: item.request_id.min(i32::MAX as u64) as i32,
-            call_id: item.call_id.clone().into(),
-            tool_server: item.server.clone().into(),
-            tool_name: item.tool.clone().into(),
-            tool_risk: item.risk.clone().into(),
-            risk_kind: ai_risk_kind(&item.risk),
-            tool_status: item.status.clone().into(),
-            status_kind: ai_status_kind(&item.status),
-            args_summary: item.args_summary.clone().into(),
-            result_summary: item.result_summary.clone().into(),
-            pending_confirm: item.kind == AiItemKind::Tool && item.status == "pending-confirm",
-            result_expanded: item.result_expanded,
+        .map(|(index, item)| {
+            let args_preview = ai_preview_capped(&item.args_summary, 2048);
+            let args_lines = (args_preview.chars().count() / 64 + 1).clamp(1, 8) as i32;
+            AiItemRow {
+                index: index as i32,
+                kind: match item.kind {
+                    AiItemKind::User => 0,
+                    AiItemKind::Assistant => 1,
+                    AiItemKind::Thinking => 2,
+                    AiItemKind::Tool => 3,
+                    AiItemKind::Error => 4,
+                },
+                text: item.text.clone().into(),
+                streaming: streaming_idx == Some(index),
+                thinking_expanded: item.expanded,
+                thinking_chars: item.text.chars().count().min(i32::MAX as usize) as i32,
+                request_id: item.request_id.min(i32::MAX as u64) as i32,
+                call_id: item.call_id.clone().into(),
+                tool_server: item.server.clone().into(),
+                tool_name: item.tool.clone().into(),
+                tool_risk: item.risk.clone().into(),
+                risk_kind: ai_risk_kind(&item.risk),
+                tool_status: item.status.clone().into(),
+                status_kind: ai_status_kind(&item.status),
+                args_summary: args_preview.into(),
+                args_lines,
+                result_summary: item.result_summary.clone().into(),
+                pending_confirm: item.kind == AiItemKind::Tool && item.status == "pending-confirm",
+                result_expanded: item.result_expanded,
+            }
         })
         .collect()
 }
@@ -375,7 +392,14 @@ fn read_clipboard_image_base64() -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
         let script = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img=[System.Windows.Forms.Clipboard]::GetImage(); if ($null -eq $img) { exit 2 }; $ms=New-Object System.IO.MemoryStream; $img.Save($ms,[System.Drawing.Imaging.ImageFormat]::Png); [Console]::Out.Write([Convert]::ToBase64String($ms.ToArray()))";
-        let out = std::process::Command::new("powershell")
+        let powershell = std::env::var_os("SystemRoot")
+            .map(|root| {
+                std::path::PathBuf::from(root)
+                    .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+            })
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from("powershell"));
+        let out = std::process::Command::new(powershell)
             .args(["-NoProfile", "-STA", "-NonInteractive", "-Command", script])
             .output()
             .map_err(|e| format!("调用 PowerShell 读取剪贴板失败：{e}"))?;
@@ -789,10 +813,15 @@ fn build_ai_form_view(st: &Inner) -> AiFormView {
     let f = &st.ai_draft;
     let need_key = matches!(f.provider.as_str(), "OpenAI" | "Anthropic");
     let show_text_fields = f.provider != "Echo";
+    let vault_locked = st.vault.mode == "vault" && !st.vault.unlocked;
     let key_status = if !f.key_input.trim().is_empty() {
         "将保存新密钥（不回显）".to_string()
     } else if f.key_clear {
         "保存后将清除已保存密钥".to_string()
+    } else if vault_locked && f.has_key {
+        "保险库已锁定：已保存密钥暂不可读取；解锁后自动恢复显示与修改".to_string()
+    } else if vault_locked {
+        "保险库已锁定：解锁后可读取/设置密钥（当前未显示已保存密钥）".to_string()
     } else if f.has_key {
         "已保存密钥（留空保留原 Key）".to_string()
     } else {
@@ -827,8 +856,10 @@ fn build_ai_form_view(st: &Inner) -> AiFormView {
         allow_read_terminal: f.allow_read_terminal,
         allow_write_terminal: f.allow_write_terminal,
         allow_list_sessions: f.allow_list_sessions,
+        allow_list_profiles: f.allow_list_profiles,
         allow_file_list: f.allow_file_list,
         allow_file_read: f.allow_file_read,
+        mcp_tool_names: f.mcp_tool_names.clone().into(),
         require_confirm_write: f.require_confirm_write,
         auto_tools: f.auto_tools_enabled,
         max_rounds: f.max_rounds.clone().into(),
@@ -961,7 +992,7 @@ fn build_mcp_config_json(st: &Inner) -> (String, String) {
         .extra_ui
         .http_visible_token
         .clone()
-        .unwrap_or_else(|| "<请点击上方查看历史 Token 或复制首次生成的 Token>".into());
+        .unwrap_or_else(|| "<请点击「查看历史 Token」解锁后复制，或先启用服务生成 Token>".into());
     let vscode = kind == 3;
     let server = if http_mode {
         if vscode {
@@ -1135,10 +1166,30 @@ fn build_mcp_form(st: &Inner) -> McpFormView {
         ),
     };
     let hs = st.extra_ui.http_status.as_ref();
+    let token_note = hs
+        .filter(|s| s.token_locked || s.token_error.is_some())
+        .map(|s| {
+            if s.token_locked {
+                let detail = s
+                    .token_error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+                    .map(|e| format!("（{e}）"))
+                    .unwrap_or_default();
+                format!(" · 保险库已锁定，无法读取 Token{detail}；解锁后可用")
+            } else {
+                format!(
+                    " · 读取 Token 状态失败：{}",
+                    s.token_error.as_deref().unwrap_or("未知错误")
+                )
+            }
+        })
+        .unwrap_or_default();
     let http_status_label = match hs {
-        Some(s) if s.running => format!("运行中 · {} · {}", s.bind_addr, s.url),
+        Some(s) if s.running => format!("运行中 · {} · {}{token_note}", s.bind_addr, s.url),
         Some(s) => format!(
-            "已停止 · 配置 {}:{} · 权限 {}",
+            "已停止 · 配置 {}:{} · 权限 {}{token_note}",
             s.host, s.port, s.grant_level
         ),
         None => "状态未知（打开设置后自动刷新）".to_string(),
@@ -1248,6 +1299,7 @@ fn build_mcp_form(st: &Inner) -> McpFormView {
         http_port: st.extra_draft.mcp_http_port.clone().into(),
         http_grant_level: st.extra_draft.mcp_http_grant_level.clone().into(),
         http_allow_local_fs: st.extra_draft.mcp_http_allow_local_fs,
+        http_local_root: st.extra_draft.mcp_local_root.clone().into(),
         http_allowed_tags: st.extra_draft.mcp_allowed_tags.clone().into(),
         http_allowed_hosts: st.extra_draft.mcp_allowed_hosts.clone().into(),
         http_busy: st.extra_ui.http_busy,
@@ -1257,6 +1309,11 @@ fn build_mcp_form(st: &Inner) -> McpFormView {
         http_url: hs.map(|s| s.url.clone()).unwrap_or_default().into(),
         http_has_token: hs.map(|s| s.has_token).unwrap_or(false),
         http_token_mask: hs.map(|s| s.token_mask.clone()).unwrap_or_default().into(),
+        http_token_locked: hs.map(|s| s.token_locked).unwrap_or(false),
+        http_token_error: hs
+            .and_then(|s| s.token_error.clone())
+            .unwrap_or_default()
+            .into(),
         http_auth_requires_pass: hs.map(|s| s.auth_requires_vault_passphrase).unwrap_or(true),
         http_visible_token: st
             .extra_ui
@@ -1350,9 +1407,9 @@ fn build_about_form(st: &Inner) -> AboutFormView {
     };
     AboutFormView {
         version: format!("v{}", env!("CARGO_PKG_VERSION")).into(),
-        build_info: "Rust + Slint 原生桌面（原生预览）· Slint 1.19.1 + Winit + Skia CPU".into(),
+        build_info: "Rust + Slint 1.19 · Winit + Skia".into(),
         data_dir: st.backend.data_dir().display().to_string().into(),
-        licenses: "russh · IronRDP · rmcp · portable-pty · sysinfo · slint-term · Slint（及传递依赖，遵循 MIT / Apache-2.0 等开源许可）".into(),
+        licenses: "russh · IronRDP · rmcp · portable-pty · sysinfo · jsh-terminal-view · Slint（及传递依赖，遵循 MIT / Apache-2.0 等开源许可）".into(),
         update_status: st.extra_ui.about_update_status.clone().into(),
         update_channel: update_channel.into(),
         update_channel_note: update_channel_note.into(),
@@ -1485,8 +1542,60 @@ pub(crate) fn start_update_check(ui: &AppWindow, st: &mut Inner, silent: bool) {
     st.backend.spawn_update_check();
 }
 
+fn spawn_pending_update_install(ui: &AppWindow, st: &mut Inner) -> bool {
+    let Some(path) = st.pending_update_install.clone() else {
+        return false;
+    };
+    if st.update_updating {
+        return true;
+    }
+    st.update_updating = true;
+    st.update_error.clear();
+    st.update_progress = Some(crate::updater::UpdateProgressEvent::new(
+        "installing",
+        0,
+        0,
+        "正在启动更新安装程序…",
+    ));
+    push_update_ui(ui, st);
+    st.backend.spawn_update_install(path);
+    true
+}
+
+/// 下载并校验完成后：如有未保存文件先确认；否则直接启动安装程序（安装成功事件后再退出）。
+fn begin_update_install_or_quit(ui: &AppWindow, st: &mut Inner) {
+    if st.pending_update_install.is_none() {
+        return;
+    }
+    let dirty = st.file_editor.as_ref().is_some_and(file_editor_dirty)
+        || any_detached_dirty_editor();
+    if dirty && !st.update_quit_approved {
+        open_quit_discard_confirm(ui, st);
+        return;
+    }
+    spawn_pending_update_install(ui, st);
+}
+
+/// 取消待安装更新（脏编辑器确认框取消 / 关闭）：保留已验证记录不启动安装程序。
+fn cancel_pending_update_install(ui: &AppWindow, st: &mut Inner) {
+    let had_pending = st.pending_update_install.take().is_some();
+    st.update_quit_approved = false;
+    st.update_updating = false;
+    if had_pending {
+        st.update_progress = None;
+        st.update_error = "已取消更新安装（可重新检查并下载更新）".into();
+        push_update_ui(ui, st);
+        notify(ui, &st.toast_gen, "已取消更新安装");
+    }
+}
+
 fn start_update_download(ui: &AppWindow, st: &mut Inner) {
     if st.update_updating || st.update_checking {
+        return;
+    }
+    // 已有通过校验的安装包（例如上次安装程序启动失败）：直接重试，无需重新下载。
+    if st.pending_update_install.is_some() {
+        begin_update_install_or_quit(ui, st);
         return;
     }
     let Some(info) = st.update_result.clone() else {
@@ -1544,13 +1653,97 @@ fn push_extra_ui(ui: &AppWindow, st: &Inner) {
     ui.set_settings_dirty(st.is_dirty());
 }
 
+fn vault_is_locked(st: &Inner) -> bool {
+    st.vault.mode == "vault" && !st.vault.unlocked
+}
+
+/// 保险库初始化/解锁/重置/锁定后：重新从共享服务读取设置并刷新凭证相关 UI，
+/// 使 AI Key 状态与 MCP env 配置在解锁后自动恢复而无需重新录入。
+fn refresh_settings_after_vault_change(ui: &AppWindow, st: &mut Inner, reset: bool) {
+    let old_ai_saved_has_key = st.ai_saved.has_key;
+    let old_ai_draft_has_key = st.ai_draft.has_key;
+    let settings_dirty = st.settings_draft != st.settings_saved;
+    let ai_dirty = st.ai_draft != st.ai_saved;
+    let extra_dirty = st.extra_draft != st.extra_saved;
+
+    let latest = st.backend.service().get_settings();
+    st.app_settings = latest.clone();
+    let fresh_settings = backend::settings_from_app(&latest);
+    st.settings_saved = fresh_settings.clone();
+    if !settings_dirty || reset {
+        st.settings_draft = fresh_settings;
+    }
+
+    let mut fresh_ai = backend::AiFormState::from_ai(&latest.ai);
+    let locked = vault_is_locked(st);
+    if locked
+        && (old_ai_saved_has_key || old_ai_draft_has_key)
+        && fresh_ai.key_input.trim().is_empty()
+        && !fresh_ai.key_clear
+    {
+        fresh_ai.has_key = true;
+    }
+    st.ai_saved = fresh_ai.clone();
+    if !ai_dirty || reset {
+        st.ai_draft = fresh_ai;
+    } else if st.ai_draft.key_input.trim().is_empty() && !st.ai_draft.key_clear {
+        // 保留未保存草稿，但同步密钥是否存在，避免解锁后仍显示“未设置密钥”。
+        if st.ai_draft.has_key || (!locked && fresh_ai.has_key) {
+            st.ai_draft.has_key = true;
+        }
+    }
+
+    let fresh_extra = backend::ExtraFormState::from_app(&latest);
+    st.extra_saved = fresh_extra.clone();
+    if !extra_dirty || reset {
+        st.extra_draft = fresh_extra;
+    }
+
+    apply_theme(ui, &st.active_settings().clone());
+    let saved = st.settings_saved.clone();
+    terminal::apply_settings(st, &saved);
+    publish_settings_broadcast(st);
+
+    reload_home(ui, st);
+
+    // 刷新 MCP 运行时信息 / HTTP 状态 / 审计尾部，并异步拉取 MCP server 状态。
+    let (info, http, audit) = {
+        let svc = st.backend.service();
+        (
+            svc.mcp_server_info(),
+            svc.mcp_http_status(),
+            svc.mcp_audit_tail(Some(100)),
+        )
+    };
+    st.extra_ui.mcp_info = Some(mcp_info_from(&info));
+    st.extra_ui.http_status = Some(McpHttpStatusView::from(&http));
+    st.extra_ui.audit_tail = audit;
+    st.extra_ui.http_error.clear();
+    st.backend.spawn_mcp_status();
+
+    push_settings(ui, st);
+    push_ai_settings_ui(ui, st);
+    push_extra_ui(ui, st);
+    push_vault(ui, st);
+    push_workspace(ui, st);
+}
+
 fn reset_extra_ui_transient(st: &mut Inner) {
+    // 保留实时 MCP 运行时状态（服务器连接/工具列表/HTTP 状态），避免关闭或取消
+    // 设置页后丢失真实状态；可见明文 Token 仍在关闭设置时清除。
     let client_kind = st.extra_ui.mcp_client_kind;
     let config_mode = st.extra_ui.mcp_config_mode;
+    let old = std::mem::take(&mut st.extra_ui);
     st.extra_ui = ExtraUiState {
         mcp_client_kind: client_kind,
         mcp_config_mode: config_mode,
         mcp_call_args: "{}".into(),
+        mcp_status: old.mcp_status,
+        mcp_tools: old.mcp_tools,
+        mcp_tools_expanded: old.mcp_tools_expanded,
+        mcp_busy: old.mcp_busy,
+        mcp_info: old.mcp_info,
+        http_status: old.http_status,
         ..ExtraUiState::default()
     };
 }
@@ -1583,7 +1776,7 @@ fn set_extra_validation_error(st: &mut Inner, msg: &str) {
     st.extra_ui.http_error.clear();
     if msg.starts_with("图形") || msg.starts_with("RDP 共享") {
         st.extra_ui.gfx_error = msg.to_string();
-    } else if msg.starts_with("MCP HTTP") {
+    } else if msg.starts_with("MCP HTTP") || msg.starts_with("MCP 本机文件工作目录") {
         st.extra_ui.http_error = msg.to_string();
     } else {
         st.extra_ui.mcp_error = msg.to_string();
@@ -1725,8 +1918,8 @@ fn update_known_hosts_result(
         ));
     }
     st.extra_ui.known_hosts_summary = format!(
-        "成功导入 {} 条 · 已存在跳过 {} 条 · 冲突 {} 条 · 无效 {} 条",
-        res.imported, res.skipped, res.conflicts, res.invalid
+        "成功导入 {} 条 · 已存在跳过 {} 条 · 冲突 {} 条 · 已撤销 {} 条 · 无效 {} 条",
+        res.imported, res.skipped, res.conflicts, res.revoked, res.invalid
     );
     st.extra_ui.known_hosts_conflicts = details;
     st.extra_ui.known_hosts_has_result = true;
@@ -1822,6 +2015,7 @@ fn import_known_hosts_file(ui: &AppWindow, st: &mut Inner, path: &std::path::Pat
         Ok(res) => {
             let imported = res.imported;
             let conflicts = res.conflicts;
+            let revoked = res.revoked;
             update_known_hosts_result(st, res, Some((Some(path_str), None)));
             st.extra_ui.known_hosts_error.clear();
             push_extra_ui(ui, st);
@@ -1830,8 +2024,10 @@ fn import_known_hosts_file(ui: &AppWindow, st: &mut Inner, path: &std::path::Pat
                 &st.toast_gen,
                 if conflicts > 0 {
                     format!(
-                        "known_hosts：已导入 {imported} 条，{conflicts} 条冲突指纹默认未覆盖，请二次确认"
+                        "known_hosts：已导入 {imported} 条（含已撤销 {revoked} 条），{conflicts} 条冲突指纹默认未覆盖，请二次确认"
                     )
+                } else if revoked > 0 {
+                    format!("known_hosts 导入完成：写入 {imported} 条，已撤销 {revoked} 条")
                 } else {
                     format!("known_hosts 导入完成：写入 {imported} 条")
                 },
@@ -1984,6 +2180,10 @@ fn settings_extra_edit(ui: &AppWindow, st: &mut Inner, field: &str, value: &str)
         "mcp-http:hosts" => {
             st.extra_draft.mcp_allowed_hosts = value.to_string();
         }
+        "mcp-http:local-root" => {
+            st.extra_draft.mcp_local_root = value.to_string();
+            st.extra_ui.http_error.clear();
+        }
         "mcp-scope:query" => {
             st.extra_ui.mcp_scope_query = value.to_string();
         }
@@ -2016,22 +2216,54 @@ fn start_mcp_http_apply(ui: &AppWindow, st: &mut Inner, enabled_override: Option
     if st.extra_ui.http_busy {
         return;
     }
-    let host = st.extra_draft.mcp_http_host.trim().to_string();
+    let enabled = enabled_override.unwrap_or(st.extra_draft.mcp_http_enabled);
     let bad = |st: &mut Inner, msg: &str| {
         st.extra_ui.http_error = msg.to_string();
         push_extra_ui(ui, st);
         notify(ui, &st.toast_gen, msg);
     };
-    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        bad(st, "MCP HTTP：监听地址不能为空且不能包含空白或控制字符");
-        return;
-    }
-    let port: u16 = match st.extra_draft.mcp_http_port.trim().parse::<u16>() {
-        Ok(p) if p >= 1024 => p,
-        _ => {
-            bad(st, "MCP HTTP：监听端口必须为 1024–65535 的整数");
+    // 停止操作优先：禁用时跳过 host/port 校验，沿用当前状态/已保存配置，
+    // 即使草稿中残留无效地址/端口也能成功停止监听。
+    let (host, port) = if enabled {
+        let host = st.extra_draft.mcp_http_host.trim().to_string();
+        if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            bad(st, "MCP HTTP：监听地址不能为空且不能包含空白或控制字符");
             return;
         }
+        let port: u16 = match st.extra_draft.mcp_http_port.trim().parse::<u16>() {
+            Ok(p) if p >= 1024 => p,
+            _ => {
+                bad(st, "MCP HTTP：监听端口必须为 1024–65535 的整数");
+                return;
+            }
+        };
+        (host, port)
+    } else {
+        let fallback_host = st
+            .extra_ui
+            .http_status
+            .as_ref()
+            .map(|s| s.host.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| st.app_settings.mcp_http.host.trim().to_string());
+        let host = if fallback_host.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            fallback_host
+        };
+        let fallback_port = st
+            .extra_ui
+            .http_status
+            .as_ref()
+            .map(|s| s.port)
+            .filter(|p| *p >= 1024)
+            .unwrap_or(st.app_settings.mcp_http.port);
+        let port = if fallback_port >= 1024 {
+            fallback_port
+        } else {
+            18923
+        };
+        (host, port)
     };
     let grant = match st
         .extra_draft
@@ -2045,14 +2277,33 @@ fn start_mcp_http_apply(ui: &AppWindow, st: &mut Inner, enabled_override: Option
         _ => "read",
     }
     .to_string();
-    let enabled = enabled_override.unwrap_or(st.extra_draft.mcp_http_enabled);
     let allow_local_fs = st.extra_draft.mcp_http_allow_local_fs;
+    // 停止服务时跳过本机工作目录草稿校验（非法草稿由后端忽略并沿用已保存值），
+    // 但合法草稿仍会随“应用/停止”保存，与 host/port 行为一致。
+    let local_root = st.extra_draft.mcp_local_root.trim().to_string();
+    if enabled {
+        if let Err(e) = jsh_app_service::mcp_caps::validate_mcp_local_root(
+            &local_root,
+            Some(st.backend.data_dir()),
+        ) {
+            bad(st, &e);
+            return;
+        }
+    }
     let tags = backend::parse_list_text(&st.extra_draft.mcp_allowed_tags);
     let hosts = backend::parse_list_text(&st.extra_draft.mcp_allowed_hosts);
     st.extra_ui.http_busy = true;
     st.extra_ui.http_error.clear();
-    st.backend
-        .spawn_mcp_http_apply(enabled, host, port, grant, allow_local_fs, tags, hosts);
+    st.backend.spawn_mcp_http_apply(
+        enabled,
+        host,
+        port,
+        grant,
+        allow_local_fs,
+        tags,
+        hosts,
+        local_root,
+    );
     push_extra_ui(ui, st);
 }
 
@@ -2201,23 +2452,19 @@ fn settings_extra_action(ui: &AppWindow, st: &mut Inner, action: &str, arg: &str
         }
         "mcp:delete" => {
             let id = arg.to_string();
-            let was_connected = st.extra_ui.mcp_status.contains_key(&id);
+            // 仅在草稿中移除：不立即断开实时 MCP 服务器，也不删除实时状态/工具缓存，
+            // 以便用户取消设置时恢复完整草稿与连接状态；真正断开由保存设置时服务端差量执行。
             st.extra_draft.mcp_servers.retain(|s| s.id != id);
-            st.extra_ui.mcp_status.remove(&id);
-            st.extra_ui.mcp_tools.remove(&id);
-            st.extra_ui.mcp_tools_expanded.remove(&id);
             if st
                 .extra_ui
                 .mcp_editor
                 .as_ref()
-                .and_then(|e| e.original_id.as_deref())
-                == Some(id.as_str())
+                .is_some_and(|e| {
+                    e.original_id.as_deref() == Some(id.as_str()) || e.id == id
+                })
             {
                 st.extra_ui.mcp_editor = None;
                 st.extra_ui.mcp_editor_error.clear();
-            }
-            if was_connected {
-                st.backend.spawn_mcp_disconnect(id);
             }
         }
         "mcp:connect" => {
@@ -2469,12 +2716,15 @@ fn settings_extra_action(ui: &AppWindow, st: &mut Inner, action: &str, arg: &str
                     Ok(res) => {
                         let imported = res.imported;
                         let conflicts = res.conflicts;
+                        let revoked = res.revoked;
                         update_known_hosts_result(st, res, Some(source));
                         notify(
                             ui,
                             &st.toast_gen,
                             if conflicts > 0 {
-                                format!("known_hosts：导入 {imported} 条，{conflicts} 条冲突指纹默认未覆盖，需二次确认")
+                                format!("known_hosts：导入 {imported} 条（含已撤销 {revoked} 条），{conflicts} 条冲突指纹默认未覆盖，需二次确认")
+                            } else if revoked > 0 {
+                                format!("known_hosts 导入完成：写入 {imported} 条，已撤销 {revoked} 条")
                             } else {
                                 format!("known_hosts 导入完成：写入 {imported} 条")
                             },
@@ -3074,6 +3324,10 @@ fn push_workspace(ui: &AppWindow, st: &mut Inner) {
         ui.set_ws_file_path(file_operation_target_dir(s).into());
         ui.set_ws_file_filter(s.file_filter.clone().into());
         ui.set_ws_file_tree(s.file_view_tree);
+        ui.set_ws_file_show_hidden(s.file_show_hidden);
+        ui.set_ws_file_follow_cwd(s.file_follow_cwd);
+        ui.set_ws_file_sort_mode(s.file_sort_mode);
+        ui.set_ws_path_crumbs(model(path_crumbs(s)));
         ui.set_ws_files_loading(s.files_loading);
         ui.set_ws_file_error(s.file_error.clone().unwrap_or_default().into());
         ui.set_ws_file_count_label(count_label.into());

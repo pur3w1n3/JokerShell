@@ -1193,6 +1193,8 @@ enum ConfirmAction {
     PasteMultiline {
         text: String,
     },
+    /// 确认后执行「去除本次登录」（直接擦除目标机本次会话登录记录）。
+    ServerRemoveLogin,
     McpCallTool {
         server: String,
         tool: String,
@@ -1264,11 +1266,10 @@ pub struct Inner {
     editor_extra_keys: Vec<ExtraKeyDraft>,
     editor_jump_hosts: Vec<JumpHostDraft>,
     /// SSH 服务端修改对话框状态。
-    server_mod_open: bool,
+    pub(crate) server_mod_open: bool,
     server_mod_sid: Option<String>,
     server_mod_token: u64,
     server_mod_busy: bool,
-    server_mod_confirming: Option<(String, Instant)>,
     server_mod_loaded: bool,
     server_mod_last: Option<(String, bool)>,
     /// 连接编辑器 Agent 身份列表加载状态。
@@ -1325,9 +1326,13 @@ pub struct Inner {
     update_check_silent: bool,
     update_updating: bool,
     update_error: String,
-    update_modal_open: bool,
+    pub(crate) update_modal_open: bool,
     update_banner_dismissed: bool,
     update_download_token: u64,
+    /// 已下载并通过校验的更新安装包路径；启动安装程序成功前保留，失败后可直接重试。
+    pending_update_install: Option<String>,
+    /// 用户在脏编辑器确认框中已确认放弃修改并退出安装更新（重试时不再二次确认）。
+    update_quit_approved: bool,
     smb_ram_busy: bool,
     smb_ram_label: String,
     /// 终端 Zmodem/trzsz 检测提示（由 process_backend_events 转成 Toast）。
@@ -1364,7 +1369,7 @@ pub struct Inner {
     /// 终端视图上报的右键位置（待下一轮 tick 打开菜单）。
     pub(crate) pending_term_ctx_menu: Option<(f32, f32)>,
     /// 右键菜单动作延后到借出结束后通过 Slint 回调重放（避免 RefCell 重入借用）。
-    pending_ui_action: Option<Box<dyn FnOnce(&AppWindow)>>,
+    pending_ui_action: VecDeque<Box<dyn FnOnce(&AppWindow)>>,
     /// 当前 Toast 附带动作（0 无 / 1 撤销关闭标签）。
     toast_action_kind: i32,
     /// 首页键盘导航焦点连接 id（-1 无焦点）。
@@ -1378,7 +1383,7 @@ pub struct Inner {
     /// Slint 输入框焦点标记（首页搜索 / 文件面板路径与过滤框），用于快捷键分档。
     home_search_focused: bool,
     pub(crate) file_panel_input_focused: bool,
-    file_path_input_focused: bool,
+    pub(crate) file_path_input_focused: bool,
     /// 自测用：关闭「新建保存后立即连接」以单独覆盖 CRUD 流程（默认 false = 真实行为）。
     suppress_save_connect_for_test: bool,
     /// 关闭标签的 8 秒撤销窗口（保留 Session/终端绑定，到期才真正关闭服务会话）。
@@ -1392,9 +1397,9 @@ pub struct Inner {
     command_scroll: f32,
     command_focus_seq: i32,
     // Connection picker opened by the "+" button.
-    picker_open: bool,
+    pub(crate) picker_open: bool,
     picker_query: String,
-    picker_selected: usize,
+    pub(crate) picker_selected: usize,
     picker_filtered: Vec<i32>,
     picker_scroll: f32,
     picker_focus_seq: i32,

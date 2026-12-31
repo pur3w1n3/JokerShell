@@ -1,6 +1,6 @@
 [package]
 name = "jokershell-desktop"
-version = "0.0.6"
+version = "0.0.7"
 edition = "2021"
 publish = false
 description = "JokerShell native desktop shell (Rust + Slint 1.19.1 + Winit + Skia CPU), driven by the shared jsh-app-service"

@@ -415,8 +415,8 @@ pub fn completion_status(
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod native {
     use super::{
-        completion_status, describe_ntstatus, mpsc, Arc, DomainError, Ordering, RdpEvent, Result,
-        ShareStats, SHARE_DEVICE_ID, SHARE_DISPLAY_NAME,
+        completion_status, describe_ntstatus, mpsc, Arc, DomainError, Ordering, PathBuf, RdpEvent,
+        Result, ShareStats, SHARE_DEVICE_ID, SHARE_DISPLAY_NAME,
     };
     use ironrdp_core::impl_as_any;
     use ironrdp_pdu::PduResult;
@@ -450,6 +450,8 @@ mod native {
     pub struct ShareBackend {
         /// 原生后端（由工厂返回的 trait 对象）。
         inner: Box<dyn RdpdrBackend>,
+        /// 共享根目录：用于只读闸门判断 FILE_OPEN_IF 目标是否已存在。
+        root: PathBuf,
         stats: Arc<ShareStats>,
         events: mpsc::Sender<RdpEvent>,
         read_only: bool,
@@ -465,6 +467,7 @@ mod native {
         /// 构造包装层：注入原生后端、统计句柄与只读策略。
         pub(super) fn new(
             inner: Box<dyn RdpdrBackend>,
+            root: PathBuf,
             stats: Arc<ShareStats>,
             events: mpsc::Sender<RdpEvent>,
             read_only: bool,
@@ -472,6 +475,7 @@ mod native {
         ) -> Self {
             Self {
                 inner,
+                root,
                 stats,
                 events,
                 read_only,
@@ -479,6 +483,19 @@ mod native {
                 last_error_notice: None,
                 suppressed_errors: 0,
             }
+        }
+
+        /// 远端路径在共享根内是否已存在（不跟随符号链接；非法/穿越路径按不存在处理）。
+        fn share_path_exists(&self, remote_path: &str) -> bool {
+            let Some(relative) = sanitize_remote_relative_path(remote_path) else {
+                return false;
+            };
+            let candidate = if relative.as_os_str().is_empty() {
+                self.root.clone()
+            } else {
+                self.root.join(relative)
+            };
+            std::fs::symlink_metadata(candidate).is_ok()
         }
 
         fn note_completions(&mut self, messages: &[SvcMessage]) {
@@ -526,43 +543,87 @@ mod native {
         }
     }
 
+    /// 把远端 RDPDR 路径安全拆成相对共享根的分量；`..`、盘符/ADS冒号、
+    /// 控制字符与 Windows 设备名一律拒绝（返回 None）。
+    pub(super) fn sanitize_remote_relative_path(remote_path: &str) -> Option<PathBuf> {
+        let trimmed = remote_path.trim();
+        if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+            return None; // UNC / 设备路径
+        }
+        let mut out = PathBuf::new();
+        for part in trimmed.trim_matches(['\\', '/']).split(['\\', '/']) {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".."
+                || part.contains(':')
+                || part.chars().any(|c| c.is_control())
+                || (cfg!(windows) && ironrdp_cliprdr::is_windows_device_name(part))
+            {
+                return None;
+            }
+            out.push(part);
+        }
+        Some(out)
+    }
+
+    /// 只读模式禁止的访问位（写/追加/删除/改属性/改 ACL/隐式全权）。
+    const READ_ONLY_FORBIDDEN_ACCESS: DesiredAccess = DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE
+        .union(DesiredAccess::FILE_APPEND_DATA_OR_FILE_ADD_SUBDIRECTORY)
+        .union(DesiredAccess::FILE_WRITE_EA)
+        .union(DesiredAccess::FILE_WRITE_ATTRIBUTES)
+        .union(DesiredAccess::DELETE)
+        .union(DesiredAccess::WRITE_DAC)
+        .union(DesiredAccess::WRITE_OWNER)
+        .union(DesiredAccess::ACCESS_SYSTEM_SECURITY)
+        .union(DesiredAccess::MAXIMUM_ALLOWED)
+        .union(DesiredAccess::GENERIC_ALL)
+        .union(DesiredAccess::GENERIC_WRITE);
+
     /// 只读模式下应拒绝的 IRP 分类（纯逻辑，任何平台都能单测）。
     ///
     /// 与 `ironrdp-rdpdr-native` 的 Windows 只读策略保持一致：
     /// - create 带变更访问（写/追加/写 EA/写属性/删除/改 ACL/改 owner/
     ///   `MAXIMUM_ALLOWED`/`GENERIC_ALL`/`GENERIC_WRITE`）、会创建或截断的
-    ///   disposition（根目录的 `FILE_OPEN_IF` 例外，用于浏览）、或 delete-on-close；
+    ///   disposition、或 delete-on-close；
+    /// - `FILE_OPEN_IF`（OPEN_ALWAYS）用于正常只读打开：目标已存在且未请求
+    ///   写/删除访问时允许（资源管理器打开已有文件/目录即此形态），
+    ///   只有目标不存在（会创建）时才拒绝；
     /// - write；
     /// - set information（改名、删除、截断、改属性/时间）。
+    ///
+    /// 此变体假设目标不存在；生产包装层使用 [`read_only_denial_with`] 传入真实存在性。
+    #[allow(dead_code)]
     pub fn read_only_denial(req: &ServerDriveIoRequest) -> Option<NtStatus> {
-        const WRITE_ACCESS: DesiredAccess = DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE
-            .union(DesiredAccess::FILE_APPEND_DATA_OR_FILE_ADD_SUBDIRECTORY)
-            .union(DesiredAccess::FILE_WRITE_EA)
-            .union(DesiredAccess::FILE_WRITE_ATTRIBUTES)
-            .union(DesiredAccess::DELETE)
-            .union(DesiredAccess::WRITE_DAC)
-            .union(DesiredAccess::WRITE_OWNER)
-            .union(DesiredAccess::ACCESS_SYSTEM_SECURITY)
-            .union(DesiredAccess::MAXIMUM_ALLOWED)
-            .union(DesiredAccess::GENERIC_ALL)
-            .union(DesiredAccess::GENERIC_WRITE);
+        read_only_denial_with(req, |_| false)
+    }
+
+    /// 带存在性判断的只读拒绝分类（`path_exists` 接收远端路径）。
+    pub fn read_only_denial_with<F>(
+        req: &ServerDriveIoRequest,
+        mut path_exists: F,
+    ) -> Option<NtStatus>
+    where
+        F: FnMut(&str) -> bool,
+    {
         match req {
             ServerDriveIoRequest::ServerCreateDriveRequest(create) => {
-                // 根目录允许 FILE_OPEN_IF（浏览共享盘本身），与 Windows 后端一致。
                 let is_root = create.path.trim_matches(['\\', '/']).is_empty();
-                let mutating_disposition =
-                    matches!(
-                        create.create_disposition,
-                        CreateDisposition::FILE_SUPERSEDE
-                            | CreateDisposition::FILE_CREATE
-                            | CreateDisposition::FILE_OVERWRITE
-                            | CreateDisposition::FILE_OVERWRITE_IF
-                    ) || (create.create_disposition == CreateDisposition::FILE_OPEN_IF && !is_root);
+                let creates_or_truncates = match create.create_disposition {
+                    CreateDisposition::FILE_SUPERSEDE
+                    | CreateDisposition::FILE_CREATE
+                    | CreateDisposition::FILE_OVERWRITE
+                    | CreateDisposition::FILE_OVERWRITE_IF => true,
+                    CreateDisposition::FILE_OPEN_IF => {
+                        !is_root && !path_exists(&create.path)
+                    }
+                    _ => false,
+                };
                 let delete_on_close = create
                     .create_options
                     .contains(CreateOptions::FILE_DELETE_ON_CLOSE);
-                (create.desired_access.intersects(WRITE_ACCESS)
-                    || mutating_disposition
+                (create.desired_access.intersects(READ_ONLY_FORBIDDEN_ACCESS)
+                    || creates_or_truncates
                     || delete_on_close)
                     .then_some(NtStatus::MEDIA_WRITE_PROTECTED)
             }
@@ -660,14 +721,38 @@ mod native {
 
         fn handle_drive_io_request(
             &mut self,
-            req: ServerDriveIoRequest,
+            mut req: ServerDriveIoRequest,
         ) -> PduResult<Vec<SvcMessage>> {
             self.stats.irps.fetch_add(1, Ordering::Relaxed);
             // nix 后端不强制只读：先在这里拒绝会修改共享目录的 IRP。
-            if self.enforce_read_only {
-                if let Some(status) = read_only_denial(&req) {
-                    self.note_status(status);
-                    return Ok(read_only_response(&req, status)?.into_iter().collect());
+            let denial = if self.enforce_read_only {
+                read_only_denial_with(&req, |path| self.share_path_exists(path))
+            } else {
+                None
+            };
+            if let Some(status) = denial {
+                self.note_status(status);
+                return Ok(read_only_response(&req, status)?.into_iter().collect());
+            }
+            // Windows 原生后端同样把非根 FILE_OPEN_IF 当作变更操作拒绝；若目标已存在
+            // 且没有写/删除访问/delete-on-close，则改写为 FILE_OPEN 以支持正常只读
+            // 打开（同时保留原生后端对 set security/device control 等的只读保护）。
+            #[cfg(windows)]
+            if self.read_only && !self.enforce_read_only {
+                if let ServerDriveIoRequest::ServerCreateDriveRequest(create) = &mut req {
+                    let is_root = create.path.trim_matches(['\\', '/']).is_empty();
+                    if create.create_disposition == CreateDisposition::FILE_OPEN_IF
+                        && !is_root
+                        && !create
+                            .desired_access
+                            .intersects(READ_ONLY_FORBIDDEN_ACCESS)
+                        && !create
+                            .create_options
+                            .contains(CreateOptions::FILE_DELETE_ON_CLOSE)
+                        && self.share_path_exists(&create.path)
+                    {
+                        create.create_disposition = CreateDisposition::FILE_OPEN;
+                    }
                 }
             }
             let messages = self.inner.handle_drive_io_request(req)?;
@@ -720,6 +805,7 @@ mod native {
         let stats = Arc::new(ShareStats::default());
         let backend = ShareBackend::new(
             inner,
+            share.root.clone(),
             Arc::clone(&stats),
             events,
             share.read_only,
@@ -1020,7 +1106,7 @@ mod tests {
 /// 原生后端行为测试（仅 Windows）：只读拒绝、读写可用、目录枚举、错误码。
 #[cfg(all(test, windows))]
 mod backend_tests {
-    use super::native::read_only_denial;
+    use super::native::{read_only_denial, read_only_denial_with, sanitize_remote_relative_path};
     use super::*;
     use ironrdp_rdpdr::backend::{RdpdrBackend as _, RdpdrBackendFactory as _};
     use ironrdp_rdpdr::pdu::efs::{
@@ -1059,19 +1145,26 @@ mod backend_tests {
         enforce_read_only: bool,
     ) -> (ShareBackend, Arc<ShareStats>, mpsc::Receiver<RdpEvent>) {
         let (tx, rx) = mpsc::channel(32);
+        // enforce_read_only=true 时让原生后端保持可写，以单独验证包装层只读闸门。
         let drive = RedirectedDrive::new(
             SHARE_DEVICE_ID,
             SHARE_DISPLAY_NAME,
             root.to_path_buf(),
-            read_only,
+            read_only && !enforce_read_only,
         )
         .expect("测试目录应是合法的重定向根");
         let factory = WindowsRdpdrBackendFactory::new(drive);
         let product = factory.build_rdpdr_backend().expect("构建后端");
         let (inner, _drives) = product.into_parts();
         let stats = Arc::new(ShareStats::default());
-        let mut backend =
-            ShareBackend::new(inner, Arc::clone(&stats), tx, read_only, enforce_read_only);
+        let mut backend = ShareBackend::new(
+            inner,
+            root.to_path_buf(),
+            Arc::clone(&stats),
+            tx,
+            read_only,
+            enforce_read_only,
+        );
         backend.restore_drive(SHARE_DEVICE_ID).expect("激活驱动器");
         (backend, stats, rx)
     }
@@ -1359,6 +1452,65 @@ mod backend_tests {
             let req = create_request(1, path, access, disposition, CreateOptions::empty());
             assert_eq!(read_only_denial(&req), None, "{label}");
         }
+
+        // FILE_OPEN_IF（OPEN_ALWAYS）只读打开：目标已存在允许，目标不存在（会创建）拒绝。
+        let read_access = DesiredAccess::FILE_READ_DATA_OR_FILE_LIST_DIRECTORY;
+        let open_if_file = create_request(
+            1,
+            r"\existing.txt",
+            read_access.clone(),
+            CreateDisposition::FILE_OPEN_IF,
+            CreateOptions::empty(),
+        );
+        assert_eq!(
+            read_only_denial_with(&open_if_file, |path| path.contains("existing")),
+            None,
+            "已存在文件的 FILE_OPEN_IF 只读打开必须允许"
+        );
+        assert_eq!(
+            read_only_denial_with(&open_if_file, |_| false),
+            Some(NtStatus::MEDIA_WRITE_PROTECTED),
+            "目标不存在时 FILE_OPEN_IF 会创建文件，必须拒绝"
+        );
+        let open_if_dir = create_request(
+            1,
+            r"\folder",
+            read_access.clone(),
+            CreateDisposition::FILE_OPEN_IF,
+            CreateOptions::FILE_DIRECTORY_FILE,
+        );
+        assert_eq!(
+            read_only_denial_with(&open_if_dir, |path| path.contains("folder")),
+            None,
+            "已存在目录的 FILE_OPEN_IF 只读打开必须允许"
+        );
+        assert_eq!(
+            read_only_denial_with(&open_if_dir, |_| false),
+            Some(NtStatus::MEDIA_WRITE_PROTECTED)
+        );
+        // 带写/删除访问的 FILE_OPEN_IF 即使目标已存在也拒绝。
+        let write_open_if = create_request(
+            1,
+            r"\existing.txt",
+            DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE,
+            CreateDisposition::FILE_OPEN_IF,
+            CreateOptions::empty(),
+        );
+        assert_eq!(
+            read_only_denial_with(&write_open_if, |_| true),
+            Some(NtStatus::MEDIA_WRITE_PROTECTED)
+        );
+
+        // 路径清洗：只接受共享根内的相对路径。
+        assert_eq!(
+            sanitize_remote_relative_path(r"\a\b.txt"),
+            Some(PathBuf::from("a").join("b.txt"))
+        );
+        assert_eq!(sanitize_remote_relative_path(r"\"), Some(PathBuf::new()));
+        assert_eq!(sanitize_remote_relative_path(r"\..\secret"), None);
+        assert_eq!(sanitize_remote_relative_path(r"\a\..\b"), None);
+        assert_eq!(sanitize_remote_relative_path(r"C:\windows\x"), None);
+        assert_eq!(sanitize_remote_relative_path("//server/share"), None);
         // MAXIMUM_ALLOWED 与 Windows 只读后端一样被拒绝（它隐含全部访问位）。
         let req = create_request(
             1,
@@ -1427,6 +1579,90 @@ mod backend_tests {
         });
         let messages = backend.handle_drive_io_request(read).unwrap();
         assert_eq!(status(&messages), NtStatus::SUCCESS);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 只读共享的正常浏览形态：FILE_OPEN_IF 打开已存在的文件/目录（无写/删除访问）
+    /// 必须成功；目标不存在（将创建）才返回 MEDIA_WRITE_PROTECTED。
+    /// 同时覆盖 Windows 原生只读后端（生产路径）与包装层只读闸门。
+    #[test]
+    fn read_only_open_if_allows_existing_and_denies_creation() {
+        let root = temp_share("open-if");
+        std::fs::write(root.join("existing.txt"), b"hello").unwrap();
+        std::fs::create_dir_all(root.join("subdir")).unwrap();
+        let read_access = DesiredAccess::FILE_READ_DATA_OR_FILE_LIST_DIRECTORY;
+
+        // 生产 Windows 路径（原生只读后端）+ 包装层只读闸门两种形态。
+        for (mut backend, _stats, _rx, label) in [
+            {
+                let (b, s, r) = share_backend(&root, true);
+                (b, s, r, "native")
+            },
+            {
+                let (b, s, r) = share_backend_with(&root, true, true);
+                (b, s, r, "wrapper")
+            },
+        ] {
+            let open_existing = create_request(
+                11,
+                r"\existing.txt",
+                read_access.clone(),
+                CreateDisposition::FILE_OPEN_IF,
+                CreateOptions::empty(),
+            );
+            let messages = backend.handle_drive_io_request(open_existing).unwrap();
+            assert_eq!(
+                status(&messages),
+                NtStatus::SUCCESS,
+                "{label}: 已存在文件的 FILE_OPEN_IF 只读打开应成功"
+            );
+            let file_id = created_file_id(&messages);
+            let _ = backend.handle_drive_io_request(close_request(file_id));
+
+            let open_existing_dir = create_request(
+                12,
+                r"\subdir",
+                read_access.clone(),
+                CreateDisposition::FILE_OPEN_IF,
+                CreateOptions::FILE_DIRECTORY_FILE,
+            );
+            let messages = backend.handle_drive_io_request(open_existing_dir).unwrap();
+            assert_eq!(
+                status(&messages),
+                NtStatus::SUCCESS,
+                "{label}: 已存在目录的 FILE_OPEN_IF 只读打开应成功"
+            );
+            let dir_id = created_file_id(&messages);
+            let _ = backend.handle_drive_io_request(close_request(dir_id));
+
+            let create_missing = create_request(
+                13,
+                r"\would-create.txt",
+                read_access.clone(),
+                CreateDisposition::FILE_OPEN_IF,
+                CreateOptions::empty(),
+            );
+            let messages = backend.handle_drive_io_request(create_missing).unwrap();
+            assert_eq!(
+                status(&messages),
+                NtStatus::MEDIA_WRITE_PROTECTED,
+                "{label}: 不存在目标的 FILE_OPEN_IF 只读打开会创建文件，必须拒绝"
+            );
+
+            let write_existing = create_request(
+                14,
+                r"\existing.txt",
+                DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE,
+                CreateDisposition::FILE_OPEN_IF,
+                CreateOptions::empty(),
+            );
+            let messages = backend.handle_drive_io_request(write_existing).unwrap();
+            assert_eq!(
+                status(&messages),
+                NtStatus::MEDIA_WRITE_PROTECTED,
+                "{label}: 带写访问的 FILE_OPEN_IF 必须拒绝"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
